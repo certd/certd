@@ -80,6 +80,10 @@ const { t } = useI18n();
     height: auto;
   }
 }
+.local-ca-rotate-impact {
+  margin: 0;
+  padding-left: 18px;
+}
 .local-ca-settings {
   width: 100%;
   table-layout: fixed;

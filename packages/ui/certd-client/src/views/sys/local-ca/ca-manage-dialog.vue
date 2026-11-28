@@ -2,7 +2,6 @@
   <a-modal v-model:open="open" :title="t('certd.localCa.manageDialogTitle')" width="min(1400px, calc(100vw - 48px))" :footer="null" destroy-on-close :z-index="1000" class="ca-manage-dialog">
     <div class="ca-manage-dialog__body">
       <div class="ca-manage-dialog__head">
-        <CaSelect v-model="caId" @change="onCaChange" />
         <div v-if="currentCa" class="ca-manage-dialog__ca">
           <a-tag :color="currentCa.caType === 'root' ? 'purple' : 'blue'">
             {{ currentCa.caType === "root" ? t("certd.localCa.caTypeRoot") : t("certd.localCa.caTypeIntermediate") }}
@@ -13,6 +12,12 @@
           <a-tag v-else-if="currentCa.rotatedToId" color="orange">{{ t("certd.localCa.rotatedTag") }}</a-tag>
           <a-tag v-else-if="currentCa.disabled" color="red">{{ t("common.disabled") }}</a-tag>
         </div>
+        <a-space v-if="currentCa" class="ca-manage-dialog__actions" :size="8">
+          <a-button size="small" @click="emitAction('view')">{{ t("certd.localCa.view") }}</a-button>
+          <a-button v-if="canRotate" size="small" @click="emitAction('rotate')">{{ t("certd.localCa.rotateIntermediate") }}</a-button>
+          <a-button v-if="canRevoke" size="small" danger @click="emitAction('revoke')">{{ t("certd.localCa.revokeIntermediate") }}</a-button>
+          <a-button v-if="!currentCa.deleted" size="small" danger @click="emitAction('archive')">{{ t("certd.localCa.archiveCaTitle") }}</a-button>
+        </a-space>
       </div>
       <a-tabs v-model:active-key="activeTab" class="ca-manage-dialog__tabs">
         <a-tab-pane key="acme" :tab="t('certd.localCa.tabAcmeService')">
@@ -33,33 +38,84 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { notification } from "ant-design-vue";
 import { useI18n } from "/src/locales";
-import CaSelect from "./components/ca-select.vue";
 import LocalCaAccess from "./ca-access.vue";
 import AcmeServiceInner from "./tabs/acme-service-inner.vue";
 import IssuedCerts from "./tabs/issued-certs.vue";
 import { useStepUp } from "./use-step-up";
+import { localCaApi } from "./api";
 
 defineOptions({ name: "LocalCaManageDialog" });
 
 const props = defineProps<{
   caId?: number;
+  ca?: any;
   tab?: string;
+}>();
+
+const emit = defineEmits<{
+  loaded: [ca: any];
+  action: [action: "view" | "rotate" | "revoke" | "archive"];
 }>();
 
 const open = defineModel<boolean>("open", { default: false });
 const { t } = useI18n();
 const { openStepUp } = useStepUp();
 const caId = ref<number | undefined>(props.caId);
-const currentCa = ref<any>();
+const currentCa = ref<any>(props.ca);
 const activeTab = ref(props.tab || "acme");
+
+const canRotate = computed(() => currentCa.value?.caType === "intermediate" && !currentCa.value?.disabled && !currentCa.value?.revoked && !currentCa.value?.rotatedToId);
+const canRevoke = computed(() => canRotate.value);
+
+async function loadCa() {
+  if (!caId.value) {
+    currentCa.value = undefined;
+    return;
+  }
+  try {
+    const ca = await localCaApi.GetObj(Number(caId.value));
+    if (ca?.parentId && !ca.parentName) {
+      try {
+        const parent = await localCaApi.GetObj(Number(ca.parentId));
+        ca.parentName = parent?.name || "";
+      } catch {
+        // 上级名称仅用于展示，读取失败时保留空值
+      }
+    }
+    currentCa.value = ca;
+    emit("loaded", ca);
+  } catch (e: any) {
+    notification.error({ message: String(e?.message || e) });
+  }
+}
+
+function emitAction(action: "view" | "rotate" | "revoke" | "archive") {
+  emit("action", action);
+}
 
 watch(
   () => props.caId,
   v => {
     if (v != null) {
       caId.value = v;
+      if (props.ca?.id === v) {
+        currentCa.value = props.ca;
+      } else {
+        currentCa.value = undefined;
+        loadCa();
+      }
+    }
+  }
+);
+
+watch(
+  () => props.ca,
+  ca => {
+    if (ca && Number(ca.id) === Number(caId.value)) {
+      currentCa.value = ca;
     }
   }
 );
@@ -73,14 +129,16 @@ watch(
   }
 );
 
-function onCaChange(ca: any) {
-  currentCa.value = ca;
-}
-
 // 根CA没有权限管理页签，深链或切换后回退到ACME提示页
 watch(currentCa, ca => {
   if (ca?.caType === "root" && activeTab.value === "permissions") {
     activeTab.value = "acme";
+  }
+});
+
+onMounted(() => {
+  if (!currentCa.value && caId.value) {
+    loadCa();
   }
 });
 </script>
@@ -101,8 +159,10 @@ watch(currentCa, ca => {
   &__head {
     flex: none;
     display: flex;
-    flex-direction: column;
-    gap: 6px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
   }
 
   &__ca {
@@ -120,6 +180,11 @@ watch(currentCa, ca => {
     .cn {
       color: var(--text-color-3, #999);
     }
+  }
+
+  &__actions {
+    margin-left: auto;
+    flex-wrap: nowrap;
   }
 
   &__tabs {

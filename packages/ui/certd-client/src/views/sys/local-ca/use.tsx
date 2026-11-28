@@ -1,5 +1,6 @@
 import { dict } from "@fast-crud/fast-crud";
 import { Modal, notification } from "ant-design-vue";
+import dayjs from "dayjs";
 import { useFormDialog } from "/@/use/use-dialog";
 import { useModal } from "/@/use/use-modal";
 import { useI18n } from "/src/locales";
@@ -793,10 +794,93 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
     );
   }
 
+  function rotationInfo(row: any) {
+    const name = String(row?.name || "");
+    const baseName =
+      name
+        .replace(/\s*G\d+$/, "")
+        .replace(/-rotated$/, "")
+        .trim() || name;
+    const match = name.match(/\sG(\d+)$/);
+    const nextGeneration = (match ? Number(match[1]) : 1) + 1;
+    const nextName = `${baseName} G${nextGeneration}`;
+    const notBefore = Number(row?.notBefore) || 0;
+    const notAfter = Number(row?.notAfter) || 0;
+    const validityYears = notBefore > 0 && notAfter > notBefore ? Math.max(1, Math.round((notAfter - notBefore) / (365 * 24 * 3600 * 1000))) : 0;
+    const keyTypeMap: Record<string, string> = {
+      rsa2048: "RSA 2048",
+      rsa3072: "RSA 3072",
+      rsa4096: "RSA 4096",
+      ecdsa256: "ECDSA P-256",
+      ecdsa384: "ECDSA P-384",
+    };
+    let allowedDomains = t("certd.localCa.unlimited");
+    try {
+      const parsed = row?.allowedDomains ? JSON.parse(row.allowedDomains) : [];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        allowedDomains = parsed.join(", ");
+      }
+    } catch {
+      allowedDomains = String(row?.allowedDomains || t("certd.localCa.unlimited"));
+    }
+    const acmeState = !row?.acmeEnabled ? t("certd.localCa.acmeStateOff") : row?.acmeMode === "local" ? t("certd.localCa.acmeStateLocal") : t("certd.localCa.acmeStateStandard");
+    return {
+      nextName,
+      validityYears,
+      keyType: keyTypeMap[row?.keyType] || row?.keyType || "-",
+      allowedDomains,
+      acmeState,
+      notAfter: notAfter > 0 ? dayjs(notAfter).format("YYYY-MM-DD HH:mm:ss") : "-",
+    };
+  }
+
   function openRotateIntermediate(row: any) {
+    const info = rotationInfo(row);
     Modal.confirm({
       title: t("certd.localCa.rotateIntermediateTitle"),
-      content: t("certd.localCa.rotateIntermediateDesc", { name: row.name }),
+      width: 820,
+      content: () => (
+        <div class="local-ca-rotate-confirm">
+          <a-alert type="warning" show-icon class="mb-3" message={t("certd.localCa.rotateIntermediateDesc", { name: row.name })} />
+          <a-row gutter={12}>
+            <a-col span={12}>
+              <a-card size="small" title={t("certd.localCa.rotateOldCa")}>
+                <a-descriptions column={1} size="small">
+                  <a-descriptions-item label={t("certd.localCa.fields.name")}>{row.name}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.parentCa")}>{row.parentName || "-"}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.subjectCn")}>{row.subjectCn || "-"}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.keyType")}>{info.keyType}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.notAfter")}>{info.notAfter}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.maxValidityDays")}>{row.maxValidityDays || t("certd.localCa.unlimited")}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.acmeEnabled")}>{info.acmeState}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.allowedDomains")}>{info.allowedDomains}</a-descriptions-item>
+                </a-descriptions>
+              </a-card>
+            </a-col>
+            <a-col span={12}>
+              <a-card size="small" title={t("certd.localCa.rotateNewCa")}>
+                <a-descriptions column={1} size="small">
+                  <a-descriptions-item label={t("certd.localCa.fields.name")}>{info.nextName}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.parentCa")}>{row.parentName || "-"}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.subjectCn")}>{row.subjectCn || "-"}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.keyType")}>{info.keyType}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.validityYears")}>{info.validityYears > 0 ? `${info.validityYears} ${t("certd.localCa.years")}` : "-"}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.maxValidityDays")}>{row.maxValidityDays || t("certd.localCa.unlimited")}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.acmeEnabled")}>{info.acmeState}</a-descriptions-item>
+                  <a-descriptions-item label={t("certd.localCa.fields.allowedDomains")}>{info.allowedDomains}</a-descriptions-item>
+                </a-descriptions>
+              </a-card>
+            </a-col>
+          </a-row>
+          <a-alert type="info" show-icon class="mt-3" message={t("certd.localCa.rotateImpactTitle")}>
+            <ul class="local-ca-rotate-impact">
+              <li>{t("certd.localCa.rotateImpactLine1")}</li>
+              <li>{t("certd.localCa.rotateImpactLine2")}</li>
+              <li>{t("certd.localCa.rotateImpactLine3")}</li>
+            </ul>
+          </a-alert>
+        </div>
+      ),
       okText: t("certd.localCa.rotateIntermediateOk"),
       cancelText: t("certd.common.cancel"),
       async onOk() {

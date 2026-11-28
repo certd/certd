@@ -44,7 +44,7 @@ function parseAccount(account?: string | AcmeAccountInfo): AcmeAccountInfo | nul
           title: "EAB KID",
           component: { placeholder: "Required when creating an account with a CA that requires EAB" },
           helper:
-            "EAB credentials are required by some CAs.\nZeroSSL: Generate EAB credentials in the [ZeroSSL Developer Center](https://app.zerossl.com/developer).\nGoogle: See the [Google EAB guide](https://certd.docmirror.cn/guide/use/google/).\nSSL.com: Open Account > API Credentials and view the Secret Key and HMAC Key.\nlitessl: Create an EAB on the [litessl EAB page](https://freessl.cn/automation/eab-manager).\nLocal CA: enable ACME for an intermediate CA and create an EAB credential in Local CA Management. Quick-add the custom ACME provider in System Settings > Pipeline Settings (copy the Directory URL from the CA details), then fill in this credential's KID and HMAC Key.",
+            "EAB credentials are required by some CAs.\nZeroSSL: Generate EAB credentials in the [ZeroSSL Developer Center](https://app.zerossl.com/developer).\nGoogle: See the [Google EAB guide](https://certd.docmirror.cn/guide/use/google/).\nSSL.com: Open Account > API Credentials and view the Secret Key and HMAC Key.\nlitessl: Create an EAB on the [litessl EAB page](https://freessl.cn/automation/eab-manager).\nLocal CA: ACME accounts are assigned by administrators in Local CA Management > EAB credentials. Users should not self-generate local CA accounts or self-obtain standard EAB credentials; standard EAB credentials are delivered offline by administrators.",
         },
         eabHmacKey: { title: "EAB HMAC Key", component: { placeholder: "Required when creating an account with a CA that requires EAB" } },
         account: {
@@ -278,7 +278,8 @@ export class AcmeAccountAccess extends BaseAccess {
           return false;
         }
         if (String(provider.sslProvider).startsWith("local-ca-")) {
-          return localAllowed.has(Number(provider.localCaId));
+          // 本地CA账户只允许管理员通过EAB分配；仅保留当前已有账号的CA用于回显/编辑
+          return String(provider.sslProvider) === String(this.caType) && !!this.account && localAllowed.has(Number(provider.localCaId));
         }
         return true;
       })
@@ -292,6 +293,10 @@ export class AcmeAccountAccess extends BaseAccess {
   async onGenerateAccount() {
     if (!this.caType) {
       throw new Error("请先选择颁发机构");
+    }
+    // 本地CA账户只允许管理员通过EAB分配流程创建；普通 access 请求不得自助注册
+    if (String(this.caType).startsWith("local-ca-") && (this.ctx as any)?.allowLocalCaAccountGeneration !== true) {
+      throw new Error("本地CA的ACME账户由管理员在「CA管理 → EAB凭证」中分配，用户不能自助生成");
     }
     if (!this.email) {
       throw new Error("请先填写邮箱");

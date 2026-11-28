@@ -24,6 +24,14 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       });
     };
   }
+  if (context.manageActions) {
+    context.manageActions.value = {
+      view: openView,
+      rotate: openRotateIntermediate,
+      revoke: openRevokeIntermediate,
+      archive: openArchiveCa,
+    };
+  }
 
   const sourceDict = dict({
     data: [
@@ -238,7 +246,7 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
         },
       },
       rowHandle: {
-        width: 150,
+        width: 110,
         fixed: "right",
         dropdown: {
           show: true,
@@ -254,16 +262,6 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
             show: compute(({ row }) => !row.rotatedToId),
             click: async ({ row }) => {
               await context.openManageDialog(row);
-            },
-          },
-          view: {
-            order: 9,
-            type: "link",
-            text: t("certd.localCa.view"),
-            icon: "ph:certificate",
-            dropdown: true,
-            click: async ({ row }) => {
-              await openView(row);
             },
           },
           edit: {
@@ -283,39 +281,6 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
             show: compute(({ row }) => hasActionPermission("write") && row.caType === "root"),
             click: async ({ row }) => {
               await openIntermediate(row);
-            },
-          },
-          rotate: {
-            order: 11,
-            type: "link",
-            text: t("certd.localCa.rotateIntermediate"),
-            icon: "ph:arrows-clockwise",
-            dropdown: true,
-            show: compute(({ row }) => hasActionPermission("write") && row.caType === "intermediate" && !row.disabled && !row.revoked),
-            click: async ({ row }) => {
-              openRotateIntermediate(row);
-            },
-          },
-          revokeIntermediate: {
-            order: 12,
-            type: "link",
-            text: t("certd.localCa.revokeIntermediate"),
-            icon: "ph:prohibit",
-            dropdown: true,
-            show: compute(({ row }) => hasActionPermission("write") && row.caType === "intermediate" && !row.disabled && !row.revoked),
-            click: async ({ row }) => {
-              openRevokeIntermediate(row);
-            },
-          },
-          archive: {
-            order: 13,
-            type: "link",
-            text: t("certd.localCa.archiveCaTitle"),
-            icon: "ph:archive-box",
-            dropdown: true,
-            show: compute(({ row }) => hasActionPermission("write") && !row.deleted),
-            click: async ({ row }) => {
-              openArchiveCa(row);
             },
           },
           remove: {

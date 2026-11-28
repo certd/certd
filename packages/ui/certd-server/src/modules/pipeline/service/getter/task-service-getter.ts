@@ -21,6 +21,7 @@ const serviceNames = ["ocrService", "certInfoService", "customAcmeProviderServic
 // 服务端按插件类型硬编码本地CA能力白名单，不信任插件自声明
 const TRUSTED_LOCAL_CA_PLUGINS: Record<string, string[]> = {
   CertApplyLocalCa: ["localCaGetter", "localCaSignerGetter"],
+  // 本地CA账号注册只读取 internalToken 通过 only-local 门禁，不授予签发或私钥能力
   acmeAccount: ["localCaGetter"],
 };
 export class TaskServiceGetter implements IServiceGetter {

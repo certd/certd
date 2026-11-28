@@ -24,7 +24,7 @@ describe("v10062 pre-EAB account cleanup safety", () => {
         CREATE TABLE cd_acme_authz (id varchar(32) PRIMARY KEY, account_id varchar(32));
         CREATE TABLE cd_acme_challenge (id varchar(32) PRIMARY KEY, account_id varchar(32));
         CREATE TABLE cd_cert_info (id integer PRIMARY KEY);
-        CREATE TABLE cd_cert_revocation (id integer PRIMARY KEY);
+        CREATE TABLE cd_local_ca_cert_revocation (id integer PRIMARY KEY);
         CREATE TABLE cd_acme_eab (id varchar(32) PRIMARY KEY);
       `);
       db.exec(`
@@ -50,7 +50,7 @@ describe("v10062 pre-EAB account cleanup safety", () => {
           ('challenge-bound', 'bound-local'),
           ('challenge-b', 'old-local-b');
         INSERT INTO cd_cert_info (id) VALUES (1);
-        INSERT INTO cd_cert_revocation (id) VALUES (1);
+        INSERT INTO cd_local_ca_cert_revocation (id) VALUES (1);
         INSERT INTO cd_acme_eab (id) VALUES ('eab-1');
       `);
 
@@ -85,7 +85,7 @@ describe("v10062 pre-EAB account cleanup safety", () => {
         ["challenge-bound", "challenge-other"]
       );
       assert.equal(db.prepare("SELECT count(*) c FROM cd_cert_info").get().c, 1);
-      assert.equal(db.prepare("SELECT count(*) c FROM cd_cert_revocation").get().c, 1);
+      assert.equal(db.prepare("SELECT count(*) c FROM cd_local_ca_cert_revocation").get().c, 1);
       assert.equal(db.prepare("SELECT count(*) c FROM cd_acme_eab").get().c, 1);
     } finally {
       db.close();

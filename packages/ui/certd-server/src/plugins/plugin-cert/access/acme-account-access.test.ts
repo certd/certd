@@ -5,6 +5,17 @@ declare const describe: any;
 declare const it: any;
 
 describe("acmeAccount 账户JSON不暴露EAB HMAC Key", () => {
+  it("普通用户路径不能为本地CA自助生成ACME账户", async function (this: any) {
+    const { AcmeAccountAccess } = await esmock("./acme-account-access.js", {
+      "../plugin/cert-plugin/acme.js": { AcmeService: class {} },
+    });
+    const access: any = new AcmeAccountAccess();
+    access.caType = "local-ca-2";
+    access.email = "user@example.com";
+    access.ctx = { serviceGetter: { get: async () => null }, logger: { info() {}, warn() {}, error() {} } };
+    await assert.rejects(() => access.onGenerateAccount(), /管理员|自助生成/);
+  });
+
   it("onGenerateAccount返回的account.eab仅含KID与使用时间，不含hmacKey", async function (this: any) {
     this.timeout(20000);
     class FakeAcmeService {
@@ -29,6 +40,7 @@ describe("acmeAccount 账户JSON不暴露EAB HMAC Key", () => {
     access.eabKid = "eab-kid-1";
     access.eabHmacKey = "SUPER_SECRET_HMAC";
     access.ctx = {
+      allowLocalCaAccountGeneration: true,
       serviceGetter: {
         async get(name: string) {
           if (name === "customAcmeProviderService") {

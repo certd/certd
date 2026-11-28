@@ -61,13 +61,11 @@ export class HandleController extends BaseController {
     }
     const getAccessById = this.accessService.getById.bind(this.accessService);
     const accessGetter = new AccessGetter(userId, projectId, getAccessById);
-    // 内置acmeAccount授权生成local-ca账号时需读取CA内部凭证，仅授予只读能力
-    const isBuiltinAcmeAccount = body.typeName === "acmeAccount";
+    // 能力仍由 TaskServiceGetter 的服务端白名单按 typeName 判定，不在公共入口写特例
     const serviceGetter = this.taskServiceBuilder.create({
       userId,
       projectId,
-      pluginType: isBuiltinAcmeAccount ? body.typeName : undefined,
-      
+      pluginType: body.typeName,
     });
     const accessContext = {
       http,

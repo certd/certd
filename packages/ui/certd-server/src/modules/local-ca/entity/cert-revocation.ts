@@ -1,9 +1,11 @@
 import { Column, Entity, Index, PrimaryGeneratedColumn } from "typeorm";
 
 /**
- * 不可删除的吊销记录：CRL 只依赖此表，证书记录删除后仍保留吊销状态。
+ * 本地CA/ACME 证书吊销记录（非通用证书吊销表）。
+ * 仅记录由本地CA签发或经本地ACME服务直签的证书，供 CRL 长期保留吊销状态；
+ * cert_info 删除后本记录仍需保留，因此不建外键，按 CA + 序列号唯一。
  */
-@Entity("cd_cert_revocation")
+@Entity("cd_local_ca_cert_revocation")
 @Index("index_cert_revocation_ca_serial", ["caId", "serialNumber"], { unique: true })
 export class CertRevocationEntity {
   @PrimaryGeneratedColumn()
