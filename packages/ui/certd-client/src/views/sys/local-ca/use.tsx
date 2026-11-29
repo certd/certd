@@ -511,7 +511,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       notification.warning({ message: t("certd.localCa.selectCaFirst") });
       return;
     }
-    const remainingDays = row.expiresTime ? Math.max(0, Math.round((Number(row.expiresTime) - Date.now()) / 86400000)) : 0;
+    const remainingDays = row.expiresTime ? Math.max(1, Math.ceil((Number(row.expiresTime) - Date.now()) / 86400000)) : 0;
     await openFormDialog({
       title: t("certd.localCa.eabEditTitle"),
       zIndex: 1200,

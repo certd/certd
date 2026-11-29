@@ -87,12 +87,14 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       return;
     }
     if (value === "off") {
-      try {
-        await localCaApi.EnableAcme(row.id, false);
-        notification.success({ message: t("certd.localCa.acmeChanged") });
-      } catch (e: any) {
-        notification.error({ message: String(e?.message || e) });
+      const verified = await openStepUp(t("certd.localCa.acmeStepUpTitle"), t("certd.localCa.acmeDisableStepUpDesc"), async () => {
+        await localCaApi.EnableAcme(row.id, false, getSecretAccessToken());
+      });
+      if (!verified) {
+        await crudExpose.doRefresh();
+        return;
       }
+      notification.success({ message: t("certd.localCa.acmeChanged") });
       await crudExpose.doRefresh();
       return;
     }

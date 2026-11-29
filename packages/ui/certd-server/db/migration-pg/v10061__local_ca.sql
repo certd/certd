@@ -195,19 +195,3 @@ CREATE INDEX "index_cert_revocation_ca_id" ON "cd_local_ca_cert_revocation" ("ca
 ALTER TABLE cd_cert_info ADD COLUMN local_ca_id bigint;
 ALTER TABLE cd_cert_info ADD COLUMN serial_number varchar(100);
 CREATE INDEX "index_cert_info_local_ca" ON "cd_cert_info" ("local_ca_id");
-
-INSERT INTO cd_local_ca_cert_revocation (ca_id, user_id, project_id, cert_info_id, serial_number, revoked_time, reason, expires_time)
-SELECT local_ca_id,
-       MIN(user_id),
-       MIN(project_id),
-       MIN(id),
-       UPPER(serial_number),
-       MAX(COALESCE(revoke_time, 0)),
-       'unspecified',
-       MAX(expires_time)
-FROM cd_cert_info
-WHERE local_ca_id IS NOT NULL
-  AND serial_number IS NOT NULL
-  AND serial_number <> ''
-  AND status = 'revoked'
-GROUP BY local_ca_id, UPPER(serial_number);

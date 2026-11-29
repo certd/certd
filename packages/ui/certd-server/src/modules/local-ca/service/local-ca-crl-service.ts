@@ -5,6 +5,7 @@ import { InjectEntityModel } from "@midwayjs/typeorm";
 import { EntityManager, Repository } from "typeorm";
 import { EncryptService, SysInstallInfo, SysSettingsService, ValidateException } from "@certd/lib-server";
 import { runTransaction } from "../../db/db-transaction.js";
+import { caConfigKey, localCaMutex } from "./local-ca-mutex.js";
 import { LocalCaEntity } from "../entity/local-ca.js";
 import { CertRevocationService } from "./cert-revocation-service.js";
 import { LocalCaAccessService, LocalCaScope } from "./local-ca-access-service.js";
@@ -75,21 +76,44 @@ export class LocalCaCrlService {
         filename: `local-ca-${ca.id}.crl`,
       };
     }
-    if (ca.lastCrlPem && Number(ca.lastCrlTime || 0) > 0) {
-      try {
-        const cached = new x509.X509Crl(ca.lastCrlPem);
-        const nextUpdate = cached.nextUpdate?.getTime() || 0;
-        if (nextUpdate > Date.now() + 60 * 60 * 1000) {
-          return {
-            pem: ca.lastCrlPem,
-            der: Buffer.from(cached.rawData),
-            filename: `local-ca-${ca.id}.crl`,
-          };
-        }
-      } catch (e) {
-        // 缓存损坏则重新生成
-      }
+    const cached = this.readCachedCrl(ca, 60 * 60 * 1000);
+    if (cached) {
+      return cached;
     }
+    // 公网CRL端点不能触发无界重签：同一CA的缓存重建串行执行，等待者复用新缓存。
+    return await localCaMutex.runExclusive(caConfigKey(ca.id), async () => {
+      const latest = await this.repository.findOne({ where: { id: ca.id } });
+      if (!latest) {
+        throw new ValidateException("本地CA不存在");
+      }
+      const fresh = this.readCachedCrl(latest, 60 * 60 * 1000);
+      if (fresh) {
+        return fresh;
+      }
+      return await this.generateCrl(latest);
+    });
+  }
+
+  private readCachedCrl(ca: LocalCaEntity, minValidityMs: number) {
+    if (!ca.lastCrlPem || Number(ca.lastCrlTime || 0) <= 0) {
+      return null;
+    }
+    try {
+      const cached = new x509.X509Crl(ca.lastCrlPem);
+      if ((cached.nextUpdate?.getTime() || 0) > Date.now() + minValidityMs) {
+        return {
+          pem: ca.lastCrlPem,
+          der: Buffer.from(cached.rawData),
+          filename: `local-ca-${ca.id}.crl`,
+        };
+      }
+    } catch (e) {
+      // 缓存损坏则重新生成
+    }
+    return null;
+  }
+
+  private async generateCrl(ca: LocalCaEntity) {
     const privateKeyPem = this.decryptCaPrivateKey(ca);
     // 条件写入失败说明序号已被并发吊销/生成推进，此时不能把本次生成的旧CRL返回给客户端。
     // 重新读取吊销快照后再生成；连续冲突时退回已经成功写入的最新缓存。
@@ -123,20 +147,9 @@ export class LocalCaCrlService {
       logger.warn(`[local-ca] crl cache conflict ca=${ca.id} number=${crlNumber} attempt=${attempt + 1}`);
     }
     const latest = await this.repository.findOne({ where: { id: ca.id } });
-    if (latest?.lastCrlPem && Number(latest.lastCrlTime || 0) > 0) {
-      try {
-        const cached = new x509.X509Crl(latest.lastCrlPem);
-        // 回退缓存同样必须未过期，避免向客户端返回已失效CRL
-        if ((cached.nextUpdate?.getTime() || 0) > Date.now()) {
-          return {
-            pem: latest.lastCrlPem,
-            der: Buffer.from(cached.rawData),
-            filename: `local-ca-${ca.id}.crl`,
-          };
-        }
-      } catch (e) {
-        // 缓存损坏或已过期则继续抛出重试错误
-      }
+    const cached = latest ? this.readCachedCrl(latest, 0) : null;
+    if (cached) {
+      return cached;
     }
     throw new ValidateException("CRL生成失败且没有可用缓存，请稍后重试");
   }
@@ -306,5 +319,4 @@ export class LocalCaCrlService {
       throw new ValidateException("该本地CA已被上级根CA吊销，不能签发");
     }
   }
-
 }

@@ -1156,7 +1156,9 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return { disabledAccounts: result.disabledAccounts, revokedCerts };
   }
 
-  async createAcmeEab(req: Omit<LocalCaScope, "id"> & { caId: number; name: string; maxUses?: number; expiresDays?: number; allowedDomains?: string[]; remark?: string; privileged?: boolean; mode?: "local" | "standard" }) {
+  async createAcmeEab(
+    req: Omit<LocalCaScope, "id"> & { caId: number; name: string; maxUses?: number; expiresDays?: number; allowedDomains?: string[]; remark?: string; privileged?: boolean; mode?: "local" | "standard" }
+  ) {
     return await this.acmeService.createAcmeEab(req);
   }
 
@@ -1563,10 +1565,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (!ca) {
       throw new ValidateException("本地CA不存在");
     }
-    const access = await this.adminRepository.findOne({ where: { caId: req.id, adminUserId: req.userId } });
-    if (!access) {
-      throw new ValidateException("本地CA不存在或无访问权限");
-    }
+    await this.accessService.assertAdminCa(req.id, req.userId);
     const ids = [ca.id];
     const children = await this.find({ where: { parentId: ca.id } });
     ids.push(...children.map(item => item.id));
@@ -1707,9 +1706,14 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
   }
 
   async listArchivedRoots(req: Omit<LocalCaScope, "id">) {
-    const accesses = await this.adminRepository.find({ where: { adminUserId: req.userId } });
-    const ids = accesses.map(item => item.caId);
-    const roots = ids.length ? await this.find({ where: { id: In(ids), deleted: true }, order: { id: "DESC" } }) : [];
+    let roots: LocalCaEntity[];
+    if (this.accessService.isSystemAdmin()) {
+      roots = await this.find({ where: { deleted: true }, order: { id: "DESC" } });
+    } else {
+      const accesses = await this.adminRepository.find({ where: { adminUserId: req.userId } });
+      const ids = accesses.map(item => item.caId);
+      roots = ids.length ? await this.find({ where: { id: In(ids), deleted: true }, order: { id: "DESC" } }) : [];
+    }
     return roots.map(root => {
       let nextUpdate: number | undefined;
       try {
@@ -1735,10 +1739,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
 
   /** 管理员查看已归档CA详情（含证书PEM），用于归档表格的查看详细信息。 */
   async getArchivedCaInfo(req: { id: number; userId: number }) {
-    const access = await this.adminRepository.findOne({ where: { caId: req.id, adminUserId: req.userId } });
-    if (!access) {
-      throw new ValidateException("本地CA不存在或无访问权限");
-    }
+    await this.accessService.assertAdminCa(req.id, req.userId);
     const ca = await this.findOne({ where: { id: req.id, deleted: true } });
     if (!ca) {
       throw new ValidateException("该CA未归档或不存在");

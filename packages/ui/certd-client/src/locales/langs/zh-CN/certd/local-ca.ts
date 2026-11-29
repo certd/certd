@@ -118,6 +118,7 @@ export default {
   eabStepUpDesc: "创建EAB凭证须先完成动态验证码或Passkey验证。",
   acmeStepUpTitle: "验证后启用ACME服务",
   acmeStepUpDesc: "启用ACME服务将开放证书签发入口，须先完成动态验证码或Passkey验证。",
+  acmeDisableStepUpDesc: "停用ACME服务会立即关闭签发入口，须先完成动态验证码或Passkey验证。",
   updateStepUpTitle: "验证后修改CA安全策略",
   updateStepUpDesc: "修改CA安全策略须先完成动态验证码或Passkey验证。",
   archivedRootsTitle: "已归档CA维护",

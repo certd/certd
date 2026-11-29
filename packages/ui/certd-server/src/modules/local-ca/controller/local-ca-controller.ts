@@ -146,9 +146,9 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/intermediate", { description: Constants.per.authOnly, summary: "由根CA签发中间CA" })
   async intermediate(@Body(ALL) body: any) {
-    this.assertStepUp(body.verifyToken, "创建中间CA");
     const userId = this.getUserId();
-    await this.checkCaAccess(body.rootId, "write", true);
+    await this.checkCaAccess(body.rootId);
+    this.assertStepUp(body.verifyToken, "创建中间CA");
     const res = await this.service.generateIntermediateCa({
       rootId: body.rootId,
       userId,
@@ -172,9 +172,9 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/intermediate/rotate", { description: Constants.per.authOnly, summary: "轮换中间CA（生成新中间CA并停用旧CA）" })
   async rotateIntermediate(@Body(ALL) body: any) {
-    this.assertStepUp(body.verifyToken, "轮换中间CA");
     const userId = this.getUserId();
-    await this.checkCaAccess(body.id, "write", true);
+    await this.checkCaAccess(body.id);
+    this.assertStepUp(body.verifyToken, "轮换中间CA");
     const res = await this.service.rotateIntermediateCa({
       id: body.id,
       userId,
@@ -199,7 +199,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/update", { description: Constants.per.authOnly, summary: "修改本地CA信息" })
   async update(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     const sensitive = await this.service.requiresStepUpForUpdate({
       id: body.id,
       userId,
@@ -233,12 +233,11 @@ export class LocalCaController extends CrudController<LocalCaService> {
     return this.ok(true);
   }
 
-  @Post("/acme", { description: Constants.per.authOnly, summary: "启用/停用本地CA的ACME服务" })
+  @Post("/acme", { description: Constants.per.authOnly, summary: "启用/停用本地CA的ACME服务（需2FA/Passkey）" })
   async acme(@Body(ALL) body: any) {
-    if (body.enabled === true || body.validityDays != null) {
-      this.assertStepUp(body.verifyToken, "启用或调整ACME服务");
-    }
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
+    // 启停/调整ACME都会改变签发入口，统一要求二次验证
+    this.assertStepUp(body.verifyToken, body.enabled === false ? "停用ACME服务" : "启用或调整ACME服务");
     await this.service.setAcmeEnabled({
       id: body.id,
       userId,
@@ -253,14 +252,14 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/acme/access/get", { description: Constants.per.authOnly, summary: "查询本地CA的ACME访问控制配置" })
   async getAcmeAccess(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.id, "read");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     return this.ok(await this.service.getAcmeAccess({ id: body.id, caId: body.id, userId, projectId }));
   }
 
   @Post("/acme/access", { description: Constants.per.authOnly, summary: "设置本地CA的ACME访问控制（IP白名单/Basic/自定义头，需2FA/Passkey）" })
   async setAcmeAccess(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     this.assertStepUp(body.verifyToken, "设置ACME访问控制");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write");
     const res = await this.service.setAcmeAccess({
       id: body.id,
       caId: body.id,
@@ -279,8 +278,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/acme/rotateToken", { description: Constants.per.authOnly, summary: "轮换仅本地ACME内部凭证（需CA所有者+2FA/Passkey）" })
   async rotateInternalToken(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     this.assertStepUp(body.verifyToken, "轮换ACME内部凭证");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write", true);
     const res = await this.service.rotateInternalToken({ id: body.id, caId: body.id, userId, projectId });
     this.auditLog({ content: `轮换了本地CA的ACME内部凭证(ID:${body.id})` });
     return this.ok(res);
@@ -289,7 +288,6 @@ export class LocalCaController extends CrudController<LocalCaService> {
   @Post("/eab/assignAccount", { description: Constants.per.authOnly, summary: "使用EAB注册本地ACME账户并分配给用户/项目（需2FA/Passkey）" })
   async assignEabAccount(@Body(ALL) body: any) {
     this.assertSystemAdmin();
-    this.assertStepUp(body.verifyToken, "分配ACME账户");
     const adminUserId = this.getUserId();
     const eabId = String(body.eabId || "").trim();
     if (!eabId) {
@@ -321,6 +319,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
     const targetLabel = targetType === "project" ? `项目#${targetProjectId}` : `用户#${targetUserId}`;
 
     const eab = await this.service.getAcmeEabForAssign(eabId);
+    this.assertStepUp(body.verifyToken, "分配ACME账户");
     // 幂等：同一EAB+同一目标已注册则直接返回，不重复注册、不消耗次数
     const accounts = await this.acmeServerService.listAccounts(eab.caId, adminUserId);
     const existing = (accounts || []).find(acc => {
@@ -489,14 +488,14 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/eab/accounts", { description: Constants.per.authOnly, summary: "查询某EAB注册的ACME账户（按时间，供泄漏处置）" })
   async eabAccounts(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.caId, "read", false, true);
+    const { userId, projectId } = await this.checkCaAccess(body.caId);
     return this.ok(await this.service.listEabAccounts({ caId: body.caId, eabId: body.eabId, userId, projectId }));
   }
 
   @Post("/eab/leakRevoke", { description: Constants.per.authOnly, summary: "EAB泄漏处置：不可恢复禁用EAB并批量停用账户、吊销证书（需2FA/Passkey）" })
   async eabLeakRevoke(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.caId);
     this.assertStepUp(body.verifyToken, "EAB泄漏处置");
-    const { userId, projectId } = await this.checkCaAccess(body.caId, "write", true);
     const res = await this.service.leakRevokeEab({ caId: body.caId, eabId: body.eabId, accountIds: body.accountIds, userId, projectId });
     this.auditLog({ content: `EAB泄漏处置(ID:${body.eabId})，停用账户${res.disabledAccounts}个，吊销证书${res.revokedCerts}张` });
     return this.ok(res);
@@ -504,8 +503,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/intermediate/revoke", { description: Constants.per.authOnly, summary: "吊销中间CA并刷新Root CRL" })
   async revokeIntermediate(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     this.assertStepUp(body.verifyToken, "吊销中间CA");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write", true);
     const res = await this.service.revokeIntermediate({
       id: body.id,
       userId,
@@ -521,9 +520,9 @@ export class LocalCaController extends CrudController<LocalCaService> {
     if (typeof body.disabled !== "boolean") {
       throw new ValidateException("disabled必须是布尔值");
     }
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     // 禁用会立即关闭签发入口，与启用一样属于高危操作，必须二次验证
     this.assertStepUp(body.verifyToken, body.disabled === true ? "禁用本地CA" : "启用本地CA");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write");
     await this.service.setDisabled({
       id: body.id,
       userId,
@@ -537,8 +536,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
   @Post("/archive", { description: Constants.per.authOnly, summary: "归档本地CA（软删除，管理员永久可查）" })
   async archive(@Query("id") id: number, @Body(ALL) body?: { id: number; verifyToken: string; force?: boolean }) {
     const targetId = body?.id ?? id;
+    const { userId, projectId } = await this.checkCaAccess(targetId);
     this.assertStepUp(body?.verifyToken, "归档本地CA");
-    const { userId, projectId } = await this.checkCaAccess(targetId, "write", true);
     await this.service.archiveCa({ id: targetId, userId, projectId, force: body?.force === true });
     this.auditLog({ content: `${body?.force ? "强制" : ""}归档了本地CA(ID:${targetId})` });
     return this.ok(true);
@@ -596,34 +595,34 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/publicKey", { description: Constants.per.authOnly, summary: "获取本地CA公钥" })
   async publicKey(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.id, "read");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     return this.ok(await this.service.getPublicKey({ id: body.id, userId, projectId }));
   }
 
   @Get("/crlInfo", { description: Constants.per.authOnly, summary: "查看本地CA的CRL解析结果" })
   async crlInfo(@Query("id") id: number) {
-    const { userId, projectId } = await this.checkCaAccess(id, "read");
+    const { userId, projectId } = await this.checkCaAccess(id);
     return this.ok(await this.service.getCrlInfo({ id, userId, projectId }));
   }
 
   @Post("/acme/accounts", { description: Constants.per.authOnly, summary: "查询本地ACME账户" })
   async acmeAccounts(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.id, "read");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     return this.ok(await this.acmeServerService.listAccounts(body.id, userId, projectId));
   }
 
   @Post("/acme/accountOrders", { description: Constants.per.authOnly, summary: "查询本地ACME账户订单" })
   async acmeAccountOrders(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.id, "read");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     return this.ok(await this.acmeServerService.listAccountOrders(body.id, body.accountId, userId, projectId));
   }
 
   @Post("/acme/accountStatus", { description: Constants.per.authOnly, summary: "启用/停用本地ACME账户（启用需2FA/Passkey）" })
   async acmeAccountStatus(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     if (body.status === "valid") {
       this.assertStepUp(body.verifyToken, "启用ACME账户");
     }
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write");
     await this.acmeServerService.setAccountStatus(body.id, body.accountId, body.status, userId, projectId);
     await this.service.syncAccessDisabledMarker({ caId: body.id, accountId: body.accountId });
     this.auditLog({ content: `${body.status === "valid" ? "启用" : "停用"}了本地ACME账户(${body.accountId})` });
@@ -632,8 +631,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/eab/create", { description: Constants.per.authOnly, summary: "创建本地ACME的EAB凭证" })
   async createEab(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.caId);
     this.assertStepUp(body.verifyToken, "创建EAB凭证");
-    const { userId, projectId } = await this.checkCaAccess(body.caId, "write");
     const res = await this.service.createAcmeEab({
       caId: body.caId,
       userId,
@@ -652,8 +651,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/eab/update", { description: Constants.per.authOnly, summary: "编辑本地ACME的EAB凭证（需2FA/Passkey）" })
   async updateEab(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.caId);
     this.assertStepUp(body.verifyToken, "编辑ACME凭证");
-    const { userId, projectId } = await this.checkCaAccess(body.caId, "write");
     const res = await this.service.updateAcmeEab({
       caId: body.caId,
       eabId: body.eabId,
@@ -674,9 +673,9 @@ export class LocalCaController extends CrudController<LocalCaService> {
     if (typeof body.disabled !== "boolean") {
       throw new ValidateException("disabled必须是布尔值");
     }
-    this.assertStepUp(body.verifyToken, "变更ACME凭证状态");
     const userId = this.getUserId();
-    await this.checkCaAccess(body.caId, "write");
+    await this.checkCaAccess(body.caId);
+    this.assertStepUp(body.verifyToken, "变更ACME凭证状态");
     const res = await this.service.setAcmeEabDisabled({
       caId: body.caId,
       eabId: body.eabId,
@@ -689,29 +688,29 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/eab/list", { description: Constants.per.authOnly, summary: "查询本地ACME的EAB凭证" })
   async listEab(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.caId, "read", false, true);
+    const { userId, projectId } = await this.checkCaAccess(body.caId);
     return this.ok(await this.service.listAcmeEab({ caId: body.caId, userId, projectId }));
   }
 
   @Post("/certs", { description: Constants.per.authOnly, summary: "查询本地CA签发的证书" })
   async certs(@Body(ALL) body: any) {
-    const { userId, projectId } = await this.checkCaAccess(body.id, "read");
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     const list = await this.service.listIssuedCerts({ id: body.id, userId, projectId });
     return this.ok(list);
   }
 
   @Post("/certBySerial", { description: Constants.per.authOnly, summary: "按序列号查询证书PEM（查看证书信息）" })
   async certBySerial(@Body(ALL) body: any) {
-    const { userId } = await this.checkCaAccess(body.id, "read", false, true);
+    const { userId } = await this.checkCaAccess(body.id);
     const certPem = await this.service.getCertPemBySerial({ id: body.id, userId, serial: body.serial });
     return this.ok({ certPem });
   }
 
   @Post("/revokeCert", { description: Constants.per.authOnly, summary: "吊销本地CA签发的证书" })
   async revokeCert(@Body(ALL) body: any) {
-    this.assertStepUp(body.verifyToken, "吊销本地CA证书");
     // 归档CA保留紧急吊销能力
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write", false, true);
+    const { userId, projectId } = await this.checkCaAccess(body.id);
+    this.assertStepUp(body.verifyToken, "吊销本地CA证书");
     await this.service.revokeIssuedCert({ id: body.id, userId, projectId, certId: body.certId });
     this.auditLog({ content: `吊销了本地CA签发的证书(ID:${body.certId})` });
     return this.ok(true);
@@ -719,7 +718,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/grants/list", { description: Constants.per.authOnly, summary: "查询CA用户授权" })
   async listGrants(@Body(ALL) body: any) {
-    const { userId } = await this.checkCaAccess(body.id, "read", false, true);
+    const { userId } = await this.checkCaAccess(body.id);
     return this.ok(await this.service.listGrants({ id: body.id, userId }));
   }
 
@@ -747,7 +746,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/admins/list", { description: Constants.per.authOnly, summary: "查询CA管理员" })
   async listAdmins(@Body(ALL) body: any) {
-    const { userId } = await this.checkCaAccess(body.id, "read", false, true);
+    const { userId } = await this.checkCaAccess(body.id);
     return this.ok(await this.service.listAdmins({ id: body.id, userId }));
   }
 
@@ -771,7 +770,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
     return this.ok(true);
   }
 
-  private async checkCaAccess(id: number, mode: "read" | "write" = "read", requireOwner = false, includeDeleted = false) {
+  private async checkCaAccess(id: number) {
     // 本地CA管理收敛为系统管理员-only；普通用户仅经授权(grants)使用，不能管理/查看/修改CA设置
     this.assertSystemAdmin();
     const userId = this.getUserId();
@@ -799,7 +798,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
     // 敏感操作要求10秒内的新鲜验证令牌，避免复用旧令牌绕过二次确认
     const fresh = typeof issuedAt === "number" && Date.now() - issuedAt <= 10 * 1000;
     if (!verifyToken || tokenUserId !== this.getUserId() || !fresh) {
-      throw new Error(`为保障安全，${action}前请重新完成 2FA 或 Passkey 验证，并在验证后 10 秒内提交操作`);
+      throw new PermissionException(`为保障安全，${action}前请重新完成 2FA 或 Passkey 验证，并在验证后 10 秒内提交操作`);
     }
     // 一次性消费：敏感操作每次均需新鲜验证，防止10秒窗口内令牌重放
     cache.delete(`secret_access_2fa:${verifyToken}`);
@@ -808,8 +807,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/crl/refresh", { description: Constants.per.authOnly, summary: "显式刷新Root CRL（需2FA/Passkey）" })
   async refreshCrl(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     this.assertStepUp(body.verifyToken, "刷新Root CRL");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write", true);
     const res = await this.service.refreshRootCrl({ id: body.id, userId, projectId });
     this.auditLog({ content: `刷新了Root CRL(ID:${body.id})，CRL序号:${res.crlNumber}` });
     return this.ok(res);
@@ -831,8 +830,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/crl/refreshArchived", { description: Constants.per.authOnly, summary: "刷新已归档Root CA的CRL（需2FA/Passkey）" })
   async refreshArchivedCrl(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     this.assertStepUp(body.verifyToken, "刷新已归档Root CRL");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write", true);
     const res = await this.service.refreshArchivedRootCrl({ id: body.id, userId, projectId });
     this.auditLog({ content: `经step-up验证，刷新了归档Root CRL(ID:${body.id})，CRL序号:${res.crlNumber}` });
     return this.ok(res);
@@ -840,8 +839,8 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Post("/export", { description: Constants.per.authOnly, summary: "导出本地CA证书和私钥（需2FA/Passkey）" })
   async export(@Body(ALL) body: { id: number; verifyToken: string }) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
     this.assertStepUp(body.verifyToken, "导出CA私钥");
-    const { userId, projectId } = await this.checkCaAccess(body.id, "write", true);
     const res = await this.service.exportCa({ id: body.id, userId, projectId });
     this.auditLog({ content: `导出了本地CA证书和私钥(ID:${body.id})` });
     return this.ok(res);
@@ -849,7 +848,7 @@ export class LocalCaController extends CrudController<LocalCaService> {
 
   @Get("/download", { description: Constants.per.authOnly, summary: "下载本地CA证书" })
   async download(@Query("id") id: number) {
-    const { userId, projectId } = await this.checkCaAccess(id, "read");
+    const { userId, projectId } = await this.checkCaAccess(id);
     const { filename, pem } = await this.service.getCaCertPem({ id, userId, projectId });
     this.ctx.set("Content-Disposition", `attachment; filename="${filename}"`);
     this.ctx.type = "application/x-pem-file";

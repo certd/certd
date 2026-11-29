@@ -119,6 +119,7 @@ export default {
   eabStepUpDesc: "Creating an EAB credential requires secondary verification via TOTP or Passkey.",
   acmeStepUpTitle: "Verify before enabling ACME",
   acmeStepUpDesc: "Enabling the ACME service opens certificate issuance. Secondary verification via TOTP or Passkey is required.",
+  acmeDisableStepUpDesc: "Disabling the ACME service immediately closes the issuance endpoint. Secondary verification via TOTP or Passkey is required.",
   updateStepUpTitle: "Verify before changing CA security policy",
   updateStepUpDesc: "Changing the CA security policy requires secondary verification via TOTP or Passkey.",
   archivedRootsTitle: "Archived CA maintenance",

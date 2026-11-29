@@ -33,14 +33,13 @@ export class LocalCaAccessService {
 
   // 移除授权时同步禁用绑定该授权的EAB，避免残留凭证继续可用
 
-
   async findAdminAccess(caId: number, adminUserId: number) {
     return await this.adminRepository.findOne({ where: { caId, adminUserId } });
   }
 
   async getAdminAccess(caId: number, adminUserId: number, requireOwner = false) {
     // 系统管理员可管理任意本地CA，无需CA ACL行；普通用户的管理入口已在controller层收敛拒绝
-    if (this.ctx?.user?.roles?.includes(1)) {
+    if (this.isSystemAdmin()) {
       return { role: "owner" } as LocalCaAdminEntity;
     }
     const access = await this.findAdminAccess(caId, adminUserId);
@@ -51,6 +50,10 @@ export class LocalCaAccessService {
       throw new ValidateException("仅本地CA的创建管理员可以执行该操作");
     }
     return access;
+  }
+
+  isSystemAdmin() {
+    return this.ctx?.user?.roles?.includes(1) === true;
   }
 
   async addAdminAccess(caId: number, adminUserId: number, role = "owner", manager?: EntityManager) {
@@ -211,7 +214,8 @@ export class LocalCaAccessService {
     await this.grantRepository.update({ id: req.grantId, caId: req.caId }, { disabled: req.disabled, updateTime: new Date() });
   }
 
-  async removeGrant(req: { id: number; userId: number; grantId: number }) {    const ca = await this.getOwnedCa({ id: req.id, userId: req.userId }, true);
+  async removeGrant(req: { id: number; userId: number; grantId: number }) {
+    const ca = await this.getOwnedCa({ id: req.id, userId: req.userId }, true);
     const grant = await this.grantRepository.findOne({ where: { id: req.grantId, caId: ca.id } });
     if (!grant) {
       throw new ValidateException("授权不存在");
@@ -271,7 +275,6 @@ export class LocalCaAccessService {
     }
   }
 
-
   /**
    * 轮换中间CA时把旧CA的管理员（不含owner）与有效授权复制到新CA。
    */
@@ -298,5 +301,4 @@ export class LocalCaAccessService {
       );
     }
   }
-
 }
