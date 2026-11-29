@@ -486,7 +486,7 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
           type: "number",
           form: { col: { span: 12 }, component: { min: 0 } },
           search: { show: false },
-          column: { width: 110, render: ({ value }: any) => (Number(value) > 0 ? value : t("certd.localCa.unlimited")) },
+          column: { width: 110, cellRender: ({ value }: any) => (Number(value) > 0 ? value : t("certd.localCa.unlimited")) },
         },
         allowedDomainsText: {
           title: t("certd.localCa.fields.allowedDomains"),
