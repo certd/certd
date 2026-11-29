@@ -734,8 +734,9 @@ export class AcmeServerService {
     if (profile) {
       return profile;
     }
-    // EAB只管注册：已注册账户独立可用，EAB禁用/过期后仍按其原始域名范围与特权签发；
-    // 泄漏处置由管理员批量停用未授权账户并吊销证书，而非靠EAB状态拦截已有账户
+    // EAB只管注册：已注册账户独立可用，EAB禁用/过期后仍按其原始域名范围签发；
+    // 但特权直签必须依赖有效EAB，停用/撤销/过期后不得继续绕过域名所有权校验。
+    // 泄漏处置由管理员批量停用未授权账户并吊销证书，而非靠EAB状态拦截已有账户的普通签发。
     const repository = manager ? manager.getRepository(AcmeEabEntity) : this.eabRepository;
     const bean = await repository.findOne({ where: { id: account.eabId } });
     if (!bean) {
@@ -750,7 +751,8 @@ export class AcmeServerService {
         throw new AcmeProblem("serverInternal", "EAB域名配置损坏", 500);
       }
     }
-    return { id: bean.id, allowedDomains, privileged: bean.privileged === true };
+    const eabActive = bean.disabled !== true && bean.revoked !== true && (!bean.expiresTime || Number(bean.expiresTime) > Date.now());
+    return { id: bean.id, allowedDomains, privileged: eabActive && bean.privileged === true };
   }
 
   private assertDirectIssueAllowed(order: AcmeOrderEntity, profile: { privileged: boolean }) {

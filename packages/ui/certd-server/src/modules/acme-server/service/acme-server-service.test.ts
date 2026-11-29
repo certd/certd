@@ -356,6 +356,19 @@ describe("AcmeServerService finalize authorization", () => {
     await assert.doesNotReject(() => service.assertOrderStillAuthorized({ allowedDomains: null }, account, order));
   });
 
+  it("EAB 禁用后特权账户不得继续直签", async () => {
+    const service: any = new AcmeServerService();
+    service.issuer = { getAcmeEabProfile: async () => null };
+    service.eabRepository = {
+      async findOne() {
+        return { id: "eab-1", allowedDomains: null, privileged: true, disabled: true, revoked: false };
+      },
+    };
+    const profile = await service.assertAccountEabActive({ eabId: "eab-1" });
+    assert.equal(profile.privileged, false);
+    assert.throws(() => service.assertDirectIssueAllowed({ directIssue: true }, profile), /特权已关闭/);
+  });
+
   it("EAB 域名范围收紧后已有订单不能 finalize", async () => {
     const service: any = new AcmeServerService();
     service.issuer = {
