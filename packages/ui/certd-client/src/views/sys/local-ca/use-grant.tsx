@@ -97,53 +97,58 @@ export function useLocalCaGrantDialogs() {
       modeOptions.push({ label: t("certd.localCa.grantModeProject"), value: "project" });
     }
 
+    const columns: any = {
+      mode: {
+        title: t("certd.localCa.grantMode"),
+        type: "dict-radio",
+        dict: dict({
+          data: modeOptions,
+        }),
+        form: {
+          col: { span: 24 },
+          required: true,
+          // 两种模式互斥，切换时清空另一侧已选对象
+          valueChange({ form, value }: any) {
+            if (value === "user") {
+              form.projectId = undefined;
+            } else {
+              form.userId = undefined;
+            }
+          },
+        },
+      },
+      userId: {
+        title: t("certd.localCa.selectUser"),
+        type: "dict-select",
+        dict: dict({ data: userOptions }),
+        form: {
+          show: compute(({ form }) => form.mode !== "project"),
+          col: { span: 24 },
+          component: { showSearch: true, optionFilterProp: "label" },
+        },
+      },
+    };
+    if (projectModeEnabled) {
+      // 非企业模式不创建项目字段，避免用户模式下残留“请选择项目”
+      columns.projectId = {
+        title: t("certd.localCa.selectProject"),
+        type: "dict-select",
+        dict: dict({ data: projectOptions }),
+        form: {
+          show: compute(({ form }) => form.mode === "project"),
+          col: { span: 24 },
+          component: { showSearch: true, optionFilterProp: "label" },
+        },
+      };
+    }
+
     await openFormDialog({
       title: t("certd.localCa.grantAddTitle"),
       zIndex: 1200,
       wrapper: { width: 560 },
       body: () => <a-alert type="info" show-icon message={t(projectModeEnabled ? "certd.localCa.grantHint" : "certd.localCa.grantHintUserOnly")} class="mb-3" />,
       initialForm: { mode: "user", userId: undefined, projectId: undefined },
-      columns: {
-        mode: {
-          title: t("certd.localCa.grantMode"),
-          type: "dict-radio",
-          dict: dict({
-            data: modeOptions,
-          }),
-          form: {
-            col: { span: 24 },
-            required: true,
-            // 两种模式互斥，切换时清空另一侧已选对象
-            valueChange({ form, value }: any) {
-              if (value === "user") {
-                form.projectId = undefined;
-              } else {
-                form.userId = undefined;
-              }
-            },
-          },
-        },
-        userId: {
-          title: t("certd.localCa.selectUser"),
-          type: "dict-select",
-          dict: dict({ data: userOptions }),
-          form: {
-            show: compute(({ form }) => form.mode !== "project"),
-            col: { span: 24 },
-            component: { showSearch: true, optionFilterProp: "label" },
-          },
-        },
-        projectId: {
-          title: t("certd.localCa.selectProject"),
-          type: "dict-select",
-          dict: dict({ data: projectOptions }),
-          form: {
-            show: compute(({ form }) => projectModeEnabled && form.mode === "project"),
-            col: { span: 24 },
-            component: { showSearch: true, optionFilterProp: "label" },
-          },
-        },
-      },
+      columns,
       async onSubmit(form: any) {
         const userMode = form.mode !== "project";
         const options = userMode ? userOptions : projectOptions;
