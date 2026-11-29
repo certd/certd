@@ -85,6 +85,14 @@ function onClick() {
     width: 100%;
     cursor: pointer;
     font-weight: 500;
+    border: 1px solid var(--border-color-2, #d9d9d9);
+    background: var(--component-background, #ffffff);
+    color: var(--text-color, rgba(0, 0, 0, 0.88));
+
+    &:not(:disabled):hover {
+      border-color: var(--primary-color, #1677ff);
+      color: var(--primary-color, #1677ff);
+    }
 
     &:disabled {
       cursor: not-allowed;
@@ -105,6 +113,17 @@ function onClick() {
   .dark & {
     &__line {
       background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.16), transparent);
+    }
+
+    &__btn {
+      border-color: rgba(255, 255, 255, 0.2);
+      background: transparent;
+      color: rgba(255, 255, 255, 0.88);
+
+      &:not(:disabled):hover {
+        border-color: var(--primary-color, #1677ff);
+        color: var(--primary-color, #1677ff);
+      }
     }
   }
 }
