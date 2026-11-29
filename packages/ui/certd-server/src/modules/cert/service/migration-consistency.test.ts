@@ -125,6 +125,8 @@ describe("local CA migration consistency", () => {
       assert.ok(eab?.has("privileged"), `${dialect} cd_acme_eab 缺少 privileged`);
       assert.ok(eab?.has("mode"), `${dialect} cd_acme_eab 缺少 mode`);
       assert.ok(eab?.has("revoked"), `${dialect} cd_acme_eab 缺少 revoked`);
+      assert.ok(parsed.tables.has("cd_local_ca_cert_revocation"), `${dialect} 缺少最终吊销表`);
+      assert.ok(!parsed.tables.has("cd_cert_revocation"), `${dialect} 仍包含旧吊销表名`);
     }
   });
 });
