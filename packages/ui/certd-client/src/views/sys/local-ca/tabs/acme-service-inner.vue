@@ -6,11 +6,15 @@
     </div>
     <div class="acme-service-section">
       <div class="acme-service-section__title">{{ t("certd.localCa.eabManagerTitle") }}</div>
-      <fs-crud class="acme-service-crud" v-bind="eabCrudBinding" />
+      <div class="acme-service-crud">
+        <fs-crud v-bind="eabCrudBinding" />
+      </div>
     </div>
     <div class="acme-service-section">
       <div class="acme-service-section__title">{{ t("certd.localCa.acmeAccounts") }}</div>
-      <fs-crud class="acme-service-crud" v-bind="accountsCrudBinding" />
+      <div class="acme-service-crud">
+        <fs-crud v-bind="accountsCrudBinding" />
+      </div>
     </div>
   </div>
 </template>
@@ -54,7 +58,7 @@ async function refreshAll() {
     return;
   }
   await nextTick();
-  await Promise.all([eabCrudExpose.doRefresh(), accountsCrudExpose.doRefresh()]);
+  await Promise.all([eabCrudExpose.doRefresh({ scrollTop: false }), accountsCrudExpose.doRefresh({ scrollTop: false })]);
 }
 
 watch(() => props.caId, refreshAll);
@@ -95,16 +99,20 @@ onMounted(refreshAll);
     min-height: 260px;
     overflow: hidden;
 
-    // 表格自身负责滚动，避免 fs-crud 布局层再产生一条外层纵向滚动条
-    .fs-container,
-    &.fs-container {
+    // fs-crud 的外层容器撑满固定高度，搜索区和表头留在内部，表格自身滚动
+    > .fs-container,
+    > .fs-crud-container {
+      flex: 1;
       height: 100%;
       min-height: 0;
       padding: 0;
     }
 
-    .fs-crud-container,
-    &.fs-crud-container {
+    .fs-crud-container {
+      min-height: 0;
+    }
+
+    .fs-crud-table {
       min-height: 0;
     }
   }

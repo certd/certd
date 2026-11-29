@@ -12,6 +12,7 @@
 import { computed } from "vue";
 import { useFs } from "@fast-crud/fast-crud";
 import { useI18n } from "/src/locales";
+import { useMounted } from "/@/use/use-mounted";
 import createGrantCrudOptions from "./crud-grant";
 import { useLocalCaGrantDialogs } from "./use-grant";
 
@@ -51,7 +52,11 @@ const context = {
     }),
 };
 
-const { crudBinding, crudRef } = useFs({ createCrudOptions: createGrantCrudOptions, context });
+const { crudBinding, crudRef, crudExpose } = useFs({ createCrudOptions: createGrantCrudOptions, context });
+
+useMounted(async () => {
+  await crudExpose.doRefresh({ scrollTop: false });
+});
 </script>
 
 <style lang="less">
