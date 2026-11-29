@@ -15,12 +15,14 @@
       <a-table-column :title="t('certd.localCa.archivedRootsCrlExpiry')" :width="180">
         <template #default="{ record }">{{ formatTime(record.crlNextUpdate) }}</template>
       </a-table-column>
-      <a-table-column :title="t('certd.localCa.accessActions')" :width="160" align="center">
+      <a-table-column :title="t('certd.localCa.accessActions')" :width="180" align="center">
         <template #default="{ record }">
-          <a-button type="link" size="small" @click="view(record)">{{ t("certd.localCa.view") }}</a-button>
-          <a-button v-if="record.caType === 'root'" type="link" size="small" :loading="refreshingId === record.id" @click="refresh(record)">
-            {{ t("certd.localCa.archivedRootsRefresh") }}
-          </a-button>
+          <div class="local-ca-row-actions">
+            <a-button type="link" size="small" @click="view(record)">{{ t("certd.localCa.view") }}</a-button>
+            <a-button v-if="record.caType === 'root'" type="link" size="small" :loading="refreshingId === record.id" @click="refresh(record)">
+              {{ t("certd.localCa.archivedRootsRefresh") }}
+            </a-button>
+          </div>
         </template>
       </a-table-column>
     </a-table>

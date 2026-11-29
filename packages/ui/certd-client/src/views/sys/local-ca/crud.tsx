@@ -10,7 +10,7 @@ import { getSecretAccessToken } from "/@/views/certd/access/api";
 export default function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
   const { t } = useI18n();
   const { hasActionPermission } = useCrudPermission(context);
-  const { openGenerate, openIntermediate, openImport, openView, openExport, openRevokeIntermediate, openRotateIntermediate, openEnableCa, openArchiveCa, openArchivedRoots, openStepUp } = useLocalCaDialogs(
+  const { openGenerate, openIntermediate, openImport, openView, openExport, openRevokeIntermediate, openRotateIntermediate, openEnableCa, openDisableCa, openArchiveCa, openArchivedRoots, openStepUp } = useLocalCaDialogs(
     crudExpose,
     context.caViewRef
   );
@@ -246,7 +246,8 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
         },
       },
       rowHandle: {
-        width: 110,
+        title: t("certd.localCa.accessActions"),
+        width: 150,
         fixed: "right",
         dropdown: {
           show: true,
@@ -406,13 +407,8 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
                       await openEnableCa(row);
                       return;
                     }
-                    try {
-                      await localCaApi.Disable(row.id, true);
-                      notification.success({ message: t("certd.localCa.disabledSuccess") });
-                    } catch (e: any) {
-                      notification.error({ message: String(e?.message || e) });
-                    }
-                    await crudExpose.doRefresh();
+                    // 禁用会立即影响签发入口，服务端与前端均要求二次验证
+                    await openDisableCa(row);
                   }}
                 />
               );

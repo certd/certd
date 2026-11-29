@@ -47,6 +47,36 @@ describe("LocalCaController ACME访问控制参数透传", () => {
   });
 });
 
+describe("LocalCaController 启停CA二次验证", () => {
+  function createController() {
+    const controller: any = new LocalCaController();
+    const state: any = { stepUps: [], disabled: [] };
+    controller.service = {
+      async setDisabled(req: any) {
+        state.disabled.push(req);
+      },
+    };
+    controller.assertStepUp = (token: string, action: string) => {
+      state.stepUps.push({ token, action });
+    };
+    controller.checkCaAccess = async () => ({ userId: 7, projectId: 3 });
+    controller.auditLog = () => {};
+    controller.ok = (value: any) => value;
+    return { controller, state };
+  }
+
+  it("禁用和启用都必须校验二次验证令牌", async () => {
+    const { controller, state } = createController();
+    await controller.disable({ id: 9, disabled: true, verifyToken: "disable-token" });
+    await controller.disable({ id: 9, disabled: false, verifyToken: "enable-token" });
+    assert.deepEqual(state.stepUps, [
+      { token: "disable-token", action: "禁用本地CA" },
+      { token: "enable-token", action: "启用本地CA" },
+    ]);
+    assert.equal(state.disabled.length, 2);
+  });
+});
+
 describe("LocalCaController EAB用途与分配补偿", () => {
   function createController(service: any = {}) {
     const controller: any = new LocalCaController();

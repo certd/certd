@@ -68,7 +68,30 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       return { records: [], total: 0, currentPage: 1, pageSize: 20 };
     }
     await loadMeta();
-    const records = (await localCaApi.ListAcmeAccounts(caId)) || [];
+    let records = ((await localCaApi.ListAcmeAccounts(caId)) || []).map((item: any) => {
+      let statusKey = item.status === "valid" ? "valid" : "deactivated";
+      if (item.eabRevoked) {
+        statusKey = "risk";
+      }
+      return { ...item, statusKey };
+    });
+    const keyword = String(query.query?.keyword || "")
+      .trim()
+      .toLowerCase();
+    if (keyword) {
+      records = records.filter((item: any) => {
+        const fields = [item.id, item.eabName, item.eabKid, item.contact, ownerLabel(item)];
+        return fields.some(field =>
+          String(field || "")
+            .toLowerCase()
+            .includes(keyword)
+        );
+      });
+    }
+    const statusKey = String(query.query?.statusKey || "");
+    if (statusKey) {
+      records = records.filter((item: any) => item.statusKey === statusKey);
+    }
     return { records, total: records.length, currentPage: query.page?.currentPage || 1, pageSize: records.length || 20 };
   };
 
@@ -233,10 +256,13 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       settings: { plugins: { rowSelection: { enabled: false } } },
       request: { pageRequest },
       toolbar: { show: false },
+      search: { show: true },
       pagination: { show: false },
       table: { rowKey: "id" },
       rowHandle: {
-        width: 230,
+        title: t("certd.localCa.accessActions"),
+        width: 200,
+        fixed: "right",
         buttons: {
           view: { show: false },
           edit: { show: false },
@@ -268,6 +294,27 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
         },
       },
       columns: {
+        keyword: {
+          title: t("certd.localCa.acmeAccountKeyword"),
+          type: "text",
+          form: { show: false },
+          search: { show: true, col: { span: 8 }, component: { placeholder: t("certd.localCa.acmeAccountKeywordPlaceholder") } },
+          column: { show: false },
+        },
+        statusKey: {
+          title: t("certd.localCa.acmeStatus"),
+          type: "dict-select",
+          dict: dict({
+            data: [
+              { label: t("certd.localCa.acmeAccountValid"), value: "valid", color: "green" },
+              { label: t("certd.localCa.acmeAccountDisabled"), value: "deactivated", color: "orange" },
+              { label: t("certd.localCa.acmeAccountRisk"), value: "risk", color: "red" },
+            ],
+          }),
+          form: { show: false },
+          search: { show: true, col: { span: 6 } },
+          column: { show: false },
+        },
         status: {
           title: t("certd.localCa.acmeStatus"),
           type: "text",

@@ -49,8 +49,7 @@ async function onManageAction(action: "view" | "rotate" | "revoke" | "archive") 
     notification.warning({ message: t("certd.localCa.manageActionNotReady") });
     return;
   }
-  // 先关闭管理弹窗，避免确认弹窗叠加在管理弹窗上造成上下误点
-  manageOpen.value = false;
+  // 管理弹窗保持打开：子操作使用更高 z-index 叠加，关闭子弹窗后可继续管理当前CA
   await handler(manageCa.value);
 }
 

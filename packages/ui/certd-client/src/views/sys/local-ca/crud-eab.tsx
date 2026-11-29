@@ -1,6 +1,5 @@
 import { compute, CreateCrudOptionsProps, CreateCrudOptionsRet, dict, UserPageQuery, UserPageRes } from "@fast-crud/fast-crud";
-import { h } from "vue";
-import { Button, notification } from "ant-design-vue";
+import { notification } from "ant-design-vue";
 import dayjs from "dayjs";
 import { useI18n } from "/src/locales";
 import { getSecretAccessToken } from "/@/views/certd/access/api";
@@ -40,7 +39,15 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
     }
     // 服务端按轮换链聚合：旧CA的EAB归最新CA统一管理
     const eabs = await localCaApi.ListEab(caId);
-    let records = eabs || [];
+    let records = (eabs || []).map((item: any) => {
+      let statusKey = "enabled";
+      if (item.revoked) {
+        statusKey = "revoked";
+      } else if (item.disabled) {
+        statusKey = "disabled";
+      }
+      return { ...item, statusKey };
+    });
     const nameKey = String(query.query?.name || "")
       .trim()
       .toLowerCase();
@@ -54,6 +61,10 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
             .toLowerCase()
             .includes(nameKey)
       );
+    }
+    const statusKey = String(query.query?.statusKey || "");
+    if (statusKey) {
+      records = records.filter((item: any) => item.statusKey === statusKey);
     }
     return { records, total: records.length, currentPage: query.page?.currentPage || 1, pageSize: query.page?.pageSize || 20 };
   };
@@ -90,6 +101,7 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       settings: { plugins: { rowSelection: { enabled: false } } },
       request: { pageRequest },
       toolbar: { show: false },
+      search: { show: true },
       pagination: { show: false },
       table: { rowKey: "id" },
       actionbar: {
@@ -106,7 +118,9 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
         },
       },
       rowHandle: {
-        width: 300,
+        title: t("certd.localCa.accessActions"),
+        width: 220,
+        fixed: "right",
         buttons: {
           view: { show: false },
           edit: {
@@ -119,7 +133,14 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
           assignAccount: {
             type: "link",
             text: t("certd.localCa.eabAssignAccount"),
-            show: compute(({ row }) => !row.revoked),
+            // 已满额、已停用或已泄漏的EAB不再提供分配入口；同目标重复分配由服务端幂等返回
+            show: compute(({ row }) => {
+              if (row.revoked || row.disabled) {
+                return false;
+              }
+              const maxUses = Number(row.maxUses || 0);
+              return !(maxUses > 0 && Number(row.usedCount || 0) >= maxUses);
+            }),
             click: async ({ row }) => {
               await context.openAssignAccount(row, () => crudExpose.doRefresh());
             },
@@ -138,6 +159,20 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       },
       columns: {
         name: { title: t("certd.localCa.eabName"), type: "text", search: { show: true, col: { span: 6 } }, column: { width: 150, ellipsis: true } },
+        statusKey: {
+          title: t("certd.localCa.fields.status"),
+          type: "dict-select",
+          dict: dict({
+            data: [
+              { label: t("common.enabled"), value: "enabled", color: "green" },
+              { label: t("common.disabled"), value: "disabled", color: "red" },
+              { label: t("certd.localCa.eabLeaked"), value: "revoked", color: "red" },
+            ],
+          }),
+          form: { show: false },
+          search: { show: true, col: { span: 6 } },
+          column: { show: false },
+        },
         kid: {
           title: "KID",
           type: "text",

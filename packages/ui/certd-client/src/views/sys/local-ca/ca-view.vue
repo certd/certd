@@ -1,5 +1,5 @@
 <template>
-  <a-modal v-model:open="visible" :title="`${t('certd.localCa.viewTitle')} - ${row?.name || ''}`" width="900px">
+  <a-modal v-model:open="visible" :title="`${t('certd.localCa.viewTitle')} - ${row?.name || ''}`" width="900px" :z-index="1200">
     <div v-if="row" class="local-ca-view">
       <a-tabs v-model:active-key="activeTab">
         <a-tab-pane key="settings" :tab="t('certd.localCa.tabSettings')">
@@ -66,7 +66,7 @@
     </template>
   </a-modal>
 
-  <a-modal v-model:open="crlVisible" :title="t('certd.localCa.viewCrl')" width="860px">
+  <a-modal v-model:open="crlVisible" :title="t('certd.localCa.viewCrl')" width="860px" :z-index="1300">
     <a-descriptions bordered :column="2" size="small">
       <a-descriptions-item :label="t('certd.localCa.crlIssuer')" :span="2">{{ crlInfo?.issuer || "-" }}</a-descriptions-item>
       <a-descriptions-item :label="t('certd.localCa.crlThisUpdate')">{{ formatTime(crlInfo?.thisUpdate) }}</a-descriptions-item>
@@ -96,7 +96,7 @@
     </template>
   </a-modal>
 
-  <a-modal v-model:open="acmeHelpVisible" :title="t('certd.localCa.acmeConnectTitle')" width="860px">
+  <a-modal v-model:open="acmeHelpVisible" :title="t('certd.localCa.acmeConnectTitle')" width="860px" :z-index="1300">
     <a-alert type="info" show-icon :message="t('certd.localCa.acmeConnectHint')" class="mb-3" />
     <a-descriptions bordered :column="1" size="small">
       <a-descriptions-item :label="t('certd.localCa.acmeDirectory')">
@@ -153,6 +153,7 @@ async function viewCrlCert(record: any) {
       maskClosable: true,
       okText: t("certd.common.confirm"),
       width: 800,
+      zIndex: 1400,
       content: () => <CertView cert={{ crt: res.certPem, key: "", ic: "", detail: detail.detail }} />,
     });
   } catch (e: any) {

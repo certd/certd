@@ -64,17 +64,24 @@ const { t } = useI18n();
     color: rgba(255, 255, 255, 0.45);
   }
 }
-.page-local-ca .ant-table-tbody td.ant-table-cell:last-child {
+.page-local-ca .ant-table-tbody td.ant-table-cell:last-child,
+.ca-manage-dialog .ant-table-tbody td.ant-table-cell:last-child {
   white-space: nowrap;
   .ant-btn-link {
     padding: 0 4px;
   }
+}
+.page-local-ca .fs-row-handle,
+.ca-manage-dialog .fs-row-handle {
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 .local-ca-row-actions {
   display: flex;
   align-items: center;
   gap: 2px;
   flex-wrap: nowrap;
+  white-space: nowrap;
   .ant-btn {
     padding: 0 4px;
     height: auto;

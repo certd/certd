@@ -67,7 +67,8 @@ onMounted(refreshAll);
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
 
   .acme-service-section {
     flex: none;
@@ -88,8 +89,24 @@ onMounted(refreshAll);
   }
 
   .acme-service-crud {
-    height: 360px;
-    min-height: 280px;
+    display: flex;
+    flex-direction: column;
+    height: 320px;
+    min-height: 260px;
+    overflow: hidden;
+
+    // 表格自身负责滚动，避免 fs-crud 布局层再产生一条外层纵向滚动条
+    .fs-container,
+    &.fs-container {
+      height: 100%;
+      min-height: 0;
+      padding: 0;
+    }
+
+    .fs-crud-container,
+    &.fs-crud-container {
+      min-height: 0;
+    }
   }
 }
 </style>

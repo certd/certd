@@ -13,10 +13,22 @@
           <a-tag v-else-if="currentCa.disabled" color="red">{{ t("common.disabled") }}</a-tag>
         </div>
         <a-space v-if="currentCa" class="ca-manage-dialog__actions" :size="8">
-          <a-button size="small" @click="emitAction('view')">{{ t("certd.localCa.view") }}</a-button>
-          <a-button v-if="canRotate" size="small" @click="emitAction('rotate')">{{ t("certd.localCa.rotateIntermediate") }}</a-button>
-          <a-button v-if="canRevoke" size="small" danger @click="emitAction('revoke')">{{ t("certd.localCa.revokeIntermediate") }}</a-button>
-          <a-button v-if="!currentCa.deleted" size="small" danger @click="emitAction('archive')">{{ t("certd.localCa.archiveCaTitle") }}</a-button>
+          <a-button size="small" type="default" @click="emitAction('view')">
+            <fs-icon icon="ph:eye" />
+            {{ t("certd.localCa.view") }}
+          </a-button>
+          <a-button v-if="canRotate" size="small" type="default" @click="emitAction('rotate')">
+            <fs-icon icon="ph:arrows-clockwise" />
+            {{ t("certd.localCa.rotateIntermediate") }}
+          </a-button>
+          <a-button v-if="canRevoke" size="small" type="default" danger @click="emitAction('revoke')">
+            <fs-icon icon="ph:prohibit" />
+            {{ t("certd.localCa.revokeIntermediate") }}
+          </a-button>
+          <a-button v-if="!currentCa.deleted" size="small" type="default" danger @click="emitAction('archive')">
+            <fs-icon icon="ph:archive-box" />
+            {{ t("certd.localCa.archiveCaTitle") }}
+          </a-button>
         </a-space>
       </div>
       <a-tabs v-model:active-key="activeTab" class="ca-manage-dialog__tabs">
@@ -185,6 +197,10 @@ onMounted(() => {
   &__actions {
     margin-left: auto;
     flex-wrap: nowrap;
+
+    .fs-icon {
+      margin-right: 4px;
+    }
   }
 
   &__tabs {
@@ -204,7 +220,8 @@ onMounted(() => {
 
     .ant-tabs-tabpane {
       flex-direction: column;
-      overflow: auto;
+      // 各页签自己负责内容滚动，避免与内部表格叠加出双滚动条
+      overflow: hidden;
     }
   }
 }

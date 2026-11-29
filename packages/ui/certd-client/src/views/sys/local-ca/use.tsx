@@ -794,6 +794,19 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
     );
   }
 
+  async function openDisableCa(row: any) {
+    await openStepUp(
+      t("certd.localCa.disableCaStepUpTitle"),
+      t("certd.localCa.disableCaStepUpDesc", { name: row.name }),
+      async () => {
+        await localCaApi.Disable(row.id, true, getSecretAccessToken());
+        notification.success({ message: t("certd.localCa.disabledSuccess") });
+        await crudExpose.doRefresh();
+      },
+      () => crudExpose.doRefresh()
+    );
+  }
+
   function rotationInfo(row: any) {
     const name = String(row?.name || "");
     const baseName =
@@ -836,42 +849,29 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
 
   function openRotateIntermediate(row: any) {
     const info = rotationInfo(row);
+    const compareRows = [
+      { key: "name", label: t("certd.localCa.fields.name"), current: row.name || "-", next: info.nextName },
+      { key: "parent", label: t("certd.localCa.fields.parentCa"), current: row.parentName || "-", next: row.parentName || "-" },
+      { key: "subjectCn", label: t("certd.localCa.fields.subjectCn"), current: row.subjectCn || "-", next: row.subjectCn || "-" },
+      { key: "keyType", label: t("certd.localCa.fields.keyType"), current: info.keyType, next: info.keyType },
+      { key: "validity", label: t("certd.localCa.archivedValidity"), current: info.notAfter, next: info.validityYears > 0 ? `${info.validityYears} ${t("certd.localCa.years")}` : "-" },
+      { key: "maxValidityDays", label: t("certd.localCa.fields.maxValidityDays"), current: row.maxValidityDays || t("certd.localCa.unlimited"), next: row.maxValidityDays || t("certd.localCa.unlimited") },
+      { key: "acme", label: t("certd.localCa.fields.acmeEnabled"), current: info.acmeState, next: info.acmeState },
+      { key: "allowedDomains", label: t("certd.localCa.fields.allowedDomains"), current: info.allowedDomains, next: info.allowedDomains },
+    ];
+    const compareColumns = [
+      { title: t("certd.localCa.rotateCompareItem"), dataIndex: "label", key: "label", width: 170 },
+      { title: t("certd.localCa.rotateOldCa"), dataIndex: "current", key: "current" },
+      { title: t("certd.localCa.rotateNewCa"), dataIndex: "next", key: "next" },
+    ];
     Modal.confirm({
       title: t("certd.localCa.rotateIntermediateTitle"),
       width: 820,
+      zIndex: 1300,
       content: () => (
         <div class="local-ca-rotate-confirm">
           <a-alert type="warning" show-icon class="mb-3" message={t("certd.localCa.rotateIntermediateDesc", { name: row.name })} />
-          <a-row gutter={12}>
-            <a-col span={12}>
-              <a-card size="small" title={t("certd.localCa.rotateOldCa")}>
-                <a-descriptions column={1} size="small">
-                  <a-descriptions-item label={t("certd.localCa.fields.name")}>{row.name}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.parentCa")}>{row.parentName || "-"}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.subjectCn")}>{row.subjectCn || "-"}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.keyType")}>{info.keyType}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.notAfter")}>{info.notAfter}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.maxValidityDays")}>{row.maxValidityDays || t("certd.localCa.unlimited")}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.acmeEnabled")}>{info.acmeState}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.allowedDomains")}>{info.allowedDomains}</a-descriptions-item>
-                </a-descriptions>
-              </a-card>
-            </a-col>
-            <a-col span={12}>
-              <a-card size="small" title={t("certd.localCa.rotateNewCa")}>
-                <a-descriptions column={1} size="small">
-                  <a-descriptions-item label={t("certd.localCa.fields.name")}>{info.nextName}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.parentCa")}>{row.parentName || "-"}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.subjectCn")}>{row.subjectCn || "-"}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.keyType")}>{info.keyType}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.validityYears")}>{info.validityYears > 0 ? `${info.validityYears} ${t("certd.localCa.years")}` : "-"}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.maxValidityDays")}>{row.maxValidityDays || t("certd.localCa.unlimited")}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.acmeEnabled")}>{info.acmeState}</a-descriptions-item>
-                  <a-descriptions-item label={t("certd.localCa.fields.allowedDomains")}>{info.allowedDomains}</a-descriptions-item>
-                </a-descriptions>
-              </a-card>
-            </a-col>
-          </a-row>
+          <a-table class="local-ca-rotate-table" columns={compareColumns} dataSource={compareRows} pagination={false} size="small" bordered rowKey="key" />
           <a-alert type="info" show-icon class="mt-3" message={t("certd.localCa.rotateImpactTitle")}>
             <ul class="local-ca-rotate-impact">
               <li>{t("certd.localCa.rotateImpactLine1")}</li>
@@ -903,6 +903,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       content: t("certd.localCa.revokeIntermediateDesc", { name: row.name }),
       okText: t("certd.localCa.revokeIntermediateOk"),
       okType: "danger",
+      zIndex: 1300,
       async onOk() {
         await openStepUp(t("certd.localCa.revokeIntermediateTitle"), t("certd.localCa.revokeIntermediateStepUp"), async () => {
           const res = await localCaApi.RevokeIntermediate(row.id, getSecretAccessToken());
@@ -928,6 +929,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       okText: t("certd.localCa.archiveCaOk"),
       okType: "danger",
       cancelText: t("certd.common.cancel"),
+      zIndex: 1300,
       async onOk() {
         await openStepUp(t("certd.localCa.archiveCaStepUpTitle"), t("certd.localCa.archiveCaDesc", { name: row.name }), async () => {
           try {
@@ -941,6 +943,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
                   okText: t("certd.localCa.forceArchiveOk"),
                   okType: "danger",
                   cancelText: t("certd.common.cancel"),
+                  zIndex: 1400,
                   onOk: () => resolve(true),
                   onCancel: () => resolve(false),
                 });
@@ -969,6 +972,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       maskClosable: true,
       okText: t("certd.common.close"),
       width: 1100,
+      zIndex: 1200,
       content: () => <LocalCaArchivedRoots runStepUp={(action: () => Promise<void>) => openStepUp(t("certd.localCa.archivedRootsTitle"), t("certd.localCa.archivedRootsRefreshStepUp"), action)} />,
     });
   }
@@ -1078,17 +1082,28 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
           return false;
         }
         let res: any;
+        let assignFailed = false;
         const verified = await openStepUp(t("certd.localCa.eabAssignStepUpTitle"), t("certd.localCa.eabAssignStepUpDesc"), async () => {
-          res = await localCaApi.AssignEabAccount({
-            eabId: row.id,
-            targetType: isEnterprise ? "project" : "user",
-            ...(isEnterprise ? { targetProjectId: Number(form.targetId) } : { targetUserId: Number(form.targetId) }),
-            email: form.email,
-            name: form.name,
-            ensureGrant: form.ensureGrant !== false,
-          });
+          try {
+            res = await localCaApi.AssignEabAccount({
+              eabId: row.id,
+              targetType: isEnterprise ? "project" : "user",
+              ...(isEnterprise ? { targetProjectId: Number(form.targetId) } : { targetUserId: Number(form.targetId) }),
+              email: form.email,
+              name: form.name,
+              ensureGrant: form.ensureGrant !== false,
+            });
+          } catch (e: any) {
+            if (/最大注册账户数/.test(String(e?.message || ""))) {
+              assignFailed = true;
+              notification.warning({ message: t("certd.localCa.eabAssignCapacityReached") });
+              onDone?.();
+              return;
+            }
+            throw e;
+          }
         });
-        if (!verified) {
+        if (!verified || assignFailed || !res) {
           return false;
         }
         if (res?.alreadyAssigned) {
@@ -1112,6 +1127,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
     openRevokeIntermediate,
     openRotateIntermediate,
     openEnableCa,
+    openDisableCa,
     openArchiveCa,
     openStepUp,
     openArchivedRoots,

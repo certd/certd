@@ -516,14 +516,13 @@ export class LocalCaController extends CrudController<LocalCaService> {
     return this.ok(res);
   }
 
-  @Post("/disable", { description: Constants.per.authOnly, summary: "禁用/启用本地CA" })
+  @Post("/disable", { description: Constants.per.authOnly, summary: "禁用/启用本地CA（需2FA/Passkey）" })
   async disable(@Body(ALL) body: any) {
     if (typeof body.disabled !== "boolean") {
       throw new ValidateException("disabled必须是布尔值");
     }
-    if (body.disabled === false) {
-      this.assertStepUp(body.verifyToken, "启用本地CA");
-    }
+    // 禁用会立即关闭签发入口，与启用一样属于高危操作，必须二次验证
+    this.assertStepUp(body.verifyToken, body.disabled === true ? "禁用本地CA" : "启用本地CA");
     const { userId, projectId } = await this.checkCaAccess(body.id, "write");
     await this.service.setDisabled({
       id: body.id,
