@@ -1878,11 +1878,6 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     await fs.promises.chmod(filePath, 0o600);
     logger.info(`[local-ca] private key exported ca=${ca.id} admin=${req.userId} ttl=24h`);
     return { filename, path: filePath, expiresAt: Date.now() + 24 * 3600 * 1000 };
-    logger.info(`[local-ca] private key exported ca=${ca.id} admin=${req.userId}`);
-    return {
-      filename,
-      path: filePath,
-    };
   }
 
   async setDisabled(req: LocalCaScope & { disabled: boolean }) {
