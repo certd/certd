@@ -5,7 +5,7 @@
       <span class="passkey-verify-button__or">{{ dividerText || t("certd.auth.passkeyVerifyOr") }}</span>
       <span class="passkey-verify-button__line"></span>
     </div>
-    <a-button class="passkey-verify-button__btn" :loading="loading" :disabled="disabled || !supported" block @click="onClick">
+    <a-button class="passkey-verify-button__btn" type="default" size="large" :loading="loading" :disabled="disabled || !supported" block @click="onClick">
       <Fingerprint :size="18" class="passkey-verify-button__icon" />
       <span>{{ label || t("certd.auth.passkeyVerify") }}</span>
     </a-button>
@@ -82,20 +82,12 @@ function onClick() {
     align-items: center;
     justify-content: center;
     gap: 8px;
-    height: 40px;
-    border-radius: 8px;
-    border: 1px solid var(--border-color-2, #d9d9d9);
-    background: var(--component-background, #ffffff);
-    color: var(--text-color, #1f2937);
+    width: 100%;
+    cursor: pointer;
     font-weight: 500;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-    transition: all 0.2s ease;
 
-    &:not(:disabled):hover {
-      color: var(--primary-color, #1677ff);
-      border-color: var(--primary-color, #1677ff);
-      background: var(--component-background, #ffffff);
-      box-shadow: 0 2px 8px rgba(22, 119, 255, 0.12);
+    &:disabled {
+      cursor: not-allowed;
     }
   }
 
@@ -113,15 +105,6 @@ function onClick() {
   .dark & {
     &__line {
       background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.16), transparent);
-    }
-
-    &__btn {
-      border-color: rgba(255, 255, 255, 0.2);
-      background: rgba(255, 255, 255, 0.04);
-
-      &:not(:disabled):hover {
-        background: rgba(22, 119, 255, 0.14);
-      }
     }
   }
 }
