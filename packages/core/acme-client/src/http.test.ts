@@ -39,6 +39,13 @@ describe("acme-client directory egress policy", () => {
     const client = makeClient("https://ca.example.com/directory", { enabled: true, mappings: { "https://other.example.com": "https://proxy.example.com" } });
     assert.throws(() => client.assertResourceSameOrigin("newAccount", "https://evil.example.com/new-account"), /不同源/);
   });
+  it("兼容不带协议的 host 级 reverseProxy 映射", () => {
+    const client = makeClient("https://acme-v02.api.letsencrypt.org/directory", {
+      enabled: true,
+      mappings: { "acme-v02.api.letsencrypt.org": "le.px.example.com" },
+    });
+    assert.equal(client.mapUrl("https://acme-v02.api.letsencrypt.org/acme/new-nonce"), "https://le.px.example.com/acme/new-nonce");
+  });
 });
 
 describe("acme-client URL Mapping 严格同源", () => {

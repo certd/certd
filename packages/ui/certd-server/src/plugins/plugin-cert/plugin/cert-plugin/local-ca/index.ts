@@ -391,6 +391,10 @@ export class CertApplyLocalCa extends CertApplyPlugin {
       needEAB: true,
       reverseProxy: this.mode === "local-acme" ? "" : this.reverseProxy || "",
       extraHeaders,
+      // 本地CA是受控内网服务：固定同源与禁止重定向，同时允许内网HTTP-01/DNS权威解析
+      strictResourceOrigin: true,
+      maxRedirects: 0,
+      allowPrivateNetworks: true,
     } as any;
   }
 

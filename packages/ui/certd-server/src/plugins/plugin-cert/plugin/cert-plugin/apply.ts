@@ -708,18 +708,20 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     const subDomainsGetter = await this.ctx.serviceGetter.get<ISubDomainsGetter>("subDomainsGetter");
     const domainParser = new DomainParser(subDomainsGetter, this.logger);
 
+    const provider = this.acmeProvider as any;
+    const builtInProvider = provider?.builtIn === true;
     this.acme = new AcmeService({
       userId: this.ctx.user.id,
       userContext: this.userContext,
       logger: this.logger,
       sslProvider: this.sslProvider,
       // 自定义ACME：Directory URL 来自系统「流水线设置」中的配置；内置颁发机构走内置端点
-      directoryUrl: this.acmeProvider?.builtIn ? undefined : this.acmeProvider?.directoryUrl,
+      directoryUrl: provider?.builtIn ? undefined : provider?.directoryUrl,
       eab,
       skipLocalVerify: this.skipLocalVerify,
       useMappingProxy: this.useProxy,
       // 颁发机构配置了反向代理地址时优先使用，否则使用任务上填写的反向代理
-      reverseProxy: this.acmeProvider?.reverseProxy || this.reverseProxy,
+      reverseProxy: provider?.reverseProxy || this.reverseProxy,
       privateKeyType: this.privateKeyType,
       signal: this.ctx.signal,
       maxCheckRetryCount: this.maxCheckRetryCount,
@@ -727,7 +729,11 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       subDomainsGetter: subDomainsGetter,
       waitDnsDiffuseTime: this.waitDnsDiffuseTime,
       dnsServers: await this.resolveDnsServers(),
-      extraHeaders: (this.acmeProvider as any)?.extraHeaders,
+      extraHeaders: provider?.extraHeaders,
+      // 已配置时以 provider 为准；未配置时保留第三方ACME原有兼容行为，内置CA使用严格策略
+      strictResourceOrigin: provider?.strictResourceOrigin ?? builtInProvider,
+      maxRedirects: provider?.maxRedirects ?? 21,
+      allowPrivateNetworks: provider?.allowPrivateNetworks === true,
     });
     return this.acme;
   }

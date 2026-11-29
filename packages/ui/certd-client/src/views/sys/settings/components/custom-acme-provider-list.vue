@@ -34,6 +34,9 @@ export type CustomAcmeProviderForm = {
   builtIn?: boolean;
   localCaId?: number;
   enabled?: boolean;
+  strictResourceOrigin?: boolean;
+  maxRedirects?: number;
+  allowPrivateNetworks?: boolean;
 };
 
 const props = defineProps<{
@@ -116,6 +119,34 @@ function buildColumns(editing: CustomAcmeProviderForm | null) {
         },
       },
     },
+    strictResourceOrigin: {
+      title: t("certd.sys.settings.customAcmeStrictOrigin"),
+      form: {
+        show: hideForLocked,
+        value: false,
+        helper: t("certd.sys.settings.customAcmeStrictOriginHelper"),
+        component: { name: "a-switch", vModel: "checked" },
+      },
+    },
+    maxRedirects: {
+      title: t("certd.sys.settings.customAcmeMaxRedirects"),
+      type: "number",
+      form: {
+        show: hideForLocked,
+        value: 21,
+        component: { min: 0, max: 50 },
+        helper: t("certd.sys.settings.customAcmeMaxRedirectsHelper"),
+      },
+    },
+    allowPrivateNetworks: {
+      title: t("certd.sys.settings.customAcmeAllowPrivateNetworks"),
+      form: {
+        show: hideForLocked,
+        value: false,
+        helper: t("certd.sys.settings.customAcmeAllowPrivateNetworksHelper"),
+        component: { name: "a-switch", vModel: "checked" },
+      },
+    },
   };
 }
 
@@ -147,7 +178,15 @@ async function openEditor(index?: number) {
     title: dialogTitle,
     body: dialogBody,
     columns: buildColumns(editing),
-    initialForm: editing ? { ...editing, needEAB: editing.needEAB ?? false } : { needEAB: false },
+    initialForm: editing
+      ? {
+          ...editing,
+          needEAB: editing.needEAB ?? false,
+          strictResourceOrigin: editing.strictResourceOrigin ?? false,
+          maxRedirects: editing.maxRedirects ?? 21,
+          allowPrivateNetworks: editing.allowPrivateNetworks ?? false,
+        }
+      : { needEAB: false, strictResourceOrigin: false, maxRedirects: 21, allowPrivateNetworks: false },
     onSubmit: async (form: any) => {
       // 内置/同步条目：仅更新反向代理地址，其他字段（含 localCaId/enabled）保留
       if (isLocked) {
@@ -174,6 +213,9 @@ async function openEditor(index?: number) {
         directoryUrl: form.directoryUrl,
         reverseProxy: form.reverseProxy || "",
         needEAB: form.needEAB === true,
+        strictResourceOrigin: form.strictResourceOrigin === true,
+        maxRedirects: Number(form.maxRedirects ?? 21),
+        allowPrivateNetworks: form.allowPrivateNetworks === true,
         builtIn: false,
       };
       if (editing) {

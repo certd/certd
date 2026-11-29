@@ -143,6 +143,12 @@ type AcmeServiceOptions = {
   directoryUrl?: string;
   /** 附加到每个ACME请求的自定义头（如本地CA仅本地模式的内部凭证） */
   extraHeaders?: Record<string, string>;
+  /** 第三方ACME兼容开关：目录资源是否必须与目录同源，默认true */
+  strictResourceOrigin?: boolean;
+  /** 第三方ACME兼容开关：最大重定向次数，默认跟随公共客户端策略 */
+  maxRedirects?: number;
+  /** 仅受控内网CA开启：允许挑战访问私网/回环地址 */
+  allowPrivateNetworks?: boolean;
 };
 
 export class AcmeService {
@@ -288,6 +294,9 @@ export class AcmeService {
       signal: this.options.signal,
       logger: this.logger,
       extraHeaders: this.options.extraHeaders,
+      strictResourceOrigin: this.options.strictResourceOrigin,
+      maxRedirects: this.options.maxRedirects,
+      allowPrivateNetworks: this.options.allowPrivateNetworks,
     });
 
     if (conf.accountUrl == null) {
@@ -337,6 +346,9 @@ export class AcmeService {
       signal: this.options.signal,
       logger: this.logger,
       extraHeaders: this.options.extraHeaders,
+      strictResourceOrigin: this.options.strictResourceOrigin,
+      maxRedirects: this.options.maxRedirects,
+      allowPrivateNetworks: this.options.allowPrivateNetworks,
     });
   }
 
@@ -672,6 +684,9 @@ export class AcmeService {
       urlMapping,
       logger: this.logger,
       extraHeaders: this.options.extraHeaders,
+      strictResourceOrigin: this.options.strictResourceOrigin,
+      maxRedirects: this.options.maxRedirects,
+      allowPrivateNetworks: this.options.allowPrivateNetworks,
     });
     // 使用证书私钥签名吊销请求（JWS header 携带证书公钥 jwk，而非账号 kid）
     await client.revokeCertificate(cert.crt, {}, { includeJwsKid: false });

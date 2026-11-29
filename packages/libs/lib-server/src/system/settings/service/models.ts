@@ -91,6 +91,12 @@ export type CustomAcmeProvider = {
   needEAB?: boolean;
   // 是否内置颁发机构（内置不允许修改删除）
   builtIn?: boolean;
+  // 目录资源是否必须与 Directory 同源；未配置时由服务端按 provider 类型决定
+  strictResourceOrigin?: boolean;
+  // 单个 ACME 请求最大重定向次数；未配置时使用客户端默认策略
+  maxRedirects?: number;
+  // 是否允许 ACME 挑战访问私网/回环地址；仅受控内网 CA 开启
+  allowPrivateNetworks?: boolean;
   // 其他参数后期扩展
   [key: string]: any;
 };

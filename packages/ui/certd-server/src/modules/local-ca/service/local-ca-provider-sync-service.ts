@@ -85,6 +85,9 @@ export class LocalCaProviderSyncService {
       reverseProxy: existing?.reverseProxy || "",
       localCaId: ca.id,
       enabled: existing?.enabled ?? true,
+      strictResourceOrigin: true,
+      maxRedirects: 0,
+      allowPrivateNetworks: true,
     };
   }
 
