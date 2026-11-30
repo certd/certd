@@ -79,6 +79,7 @@ export default {
   certIssueDirect: "本地直签",
   certIssueAcme: "ACME签发",
   certGroupCount: "证书数",
+  certKeyword: "关键字",
   certKeywordPlaceholder: "搜索域名/序列号",
   certFilterAll: "全部状态",
   certStatusExpired: "已过期",

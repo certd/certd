@@ -80,6 +80,7 @@ export default {
   certIssueDirect: "Direct",
   certIssueAcme: "ACME",
   certGroupCount: "Certs",
+  certKeyword: "Keyword",
   certKeywordPlaceholder: "Search domain/serial",
   certFilterAll: "All statuses",
   certStatusExpired: "Expired",

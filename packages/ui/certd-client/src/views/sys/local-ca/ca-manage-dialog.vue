@@ -34,7 +34,7 @@
       <a-tabs v-model:active-key="activeTab" class="ca-manage-dialog__tabs">
         <a-tab-pane key="acme" :tab="t('certd.localCa.tabAcmeService')">
           <template v-if="caId && currentCa">
-            <AcmeServiceInner v-if="currentCa.caType === 'intermediate' && currentCa.acmeEnabled" :key="'acme-' + caId" :ca-id="caId" />
+            <AcmeServiceInner v-if="currentCa.caType === 'intermediate' && currentCa.acmeEnabled" :key="'acme-' + caId" :ca-id="caId" :ca="currentCa" />
             <a-empty v-else :description="currentCa.caType === 'root' ? t('certd.localCa.acmeRootCaHint') : t('certd.localCa.acmeNotEnabledHint')" />
           </template>
         </a-tab-pane>
@@ -43,6 +43,12 @@
         </a-tab-pane>
         <a-tab-pane v-if="currentCa?.caType === 'intermediate'" key="permissions" :tab="t('certd.localCa.permissions')">
           <LocalCaAccess v-if="caId" :key="'perm-' + caId" :ca-id="caId" :ca-type="currentCa?.caType" :run-step-up="openStepUp" />
+        </a-tab-pane>
+        <a-tab-pane v-if="currentCa?.caType === 'intermediate'" key="eab" :tab="t('certd.localCa.eabManagerTitle')">
+          <EabManager v-if="caId" :key="'eab-' + caId" :ca-id="caId" />
+        </a-tab-pane>
+        <a-tab-pane v-if="currentCa?.caType === 'intermediate'" key="accounts" :tab="t('certd.localCa.acmeAccounts')">
+          <AcmeAccounts v-if="caId" :key="'accounts-' + caId" :ca-id="caId" />
         </a-tab-pane>
       </a-tabs>
     </div>
@@ -56,6 +62,8 @@ import { useI18n } from "/src/locales";
 import LocalCaAccess from "./ca-access.vue";
 import AcmeServiceInner from "./tabs/acme-service-inner.vue";
 import IssuedCerts from "./tabs/issued-certs.vue";
+import EabManager from "./tabs/eab-manager.vue";
+import AcmeAccounts from "./tabs/acme-accounts.vue";
 import { useStepUp } from "./use-step-up";
 import { localCaApi } from "./api";
 
@@ -143,7 +151,7 @@ watch(
 
 // 根CA没有权限管理页签，深链或切换后回退到ACME提示页
 watch(currentCa, ca => {
-  if (ca?.caType === "root" && activeTab.value === "permissions") {
+  if (ca?.caType === "root" && ["permissions", "eab", "accounts"].includes(activeTab.value)) {
     activeTab.value = "acme";
   }
 });
@@ -209,6 +217,11 @@ onMounted(() => {
     display: flex;
     flex-direction: column;
     margin-top: 8px;
+
+    .ant-tabs-nav {
+      flex: none;
+      margin-bottom: 0;
+    }
 
     .ant-tabs-content-holder,
     .ant-tabs-content,
