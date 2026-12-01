@@ -247,29 +247,43 @@ async function openAiTestDialog() {
 }
 async function loadPipelines() {
   if (pipelineOptions.value.length) return;
-  const res: any = await pipelineApi.GetList({ page: { offset: 0, limit: 100 }, query: { type: "cert" } });
+  const res: any = await pipelineApi.GetList({ page: { offset: 0, limit: 100 } });
   const rows = res?.records || res?.data || [];
-  pipelineOptions.value = rows
-    .filter((p: any) => p.lastVars?.certExpiresTime || p.certExpiresTime)
-    .map((p: any) => ({
+  pipelineOptions.value = rows.map((p: any) => {
+    const hasCert = Boolean(p.lastVars?.certExpiresTime || p.certExpiresTime);
+    return {
       ...p,
       id: p.id,
-      title: `${p.title || "未命名流水线"}（已有证书）`,
-    }));
+      title: `${p.title || "未命名流水线"}${hasCert ? "（已有证书）" : ""}`,
+    };
+  });
 }
 function createPipelineCrudOptions() {
   return {
     crudOptions: {
       request: {
         async pageRequest(query: any) {
-          const res: any = await pipelineApi.GetList({ ...query, query: { ...(query.query || {}), type: "cert" } });
-          const records = (res?.records || []).filter((item: any) => item.lastVars?.certExpiresTime || item.certExpiresTime);
-          return { ...res, records, total: records.length };
+          const res: any = await pipelineApi.GetList(query);
+          return {
+            ...res,
+            records: res?.records || [],
+            total: res?.total ?? (res?.records || []).length,
+          };
         },
       },
       columns: {
         title: { title: "流水线名称", type: "text", column: { width: 420 } },
-        "lastVars.certExpiresTime": { title: "证书过期时间", type: "datetime", column: { width: 180 } },
+        certExpiresTime: {
+          title: "证书过期时间",
+          type: "datetime",
+          column: {
+            width: 180,
+            cellRender: ({ row }) => {
+              const value = row.lastVars?.certExpiresTime || row.certExpiresTime;
+              return value ? dayjs(value).format("YYYY-MM-DD HH:mm:ss") : "-";
+            },
+          },
+        },
       },
       table: { scroll: { x: 650 } },
     },
