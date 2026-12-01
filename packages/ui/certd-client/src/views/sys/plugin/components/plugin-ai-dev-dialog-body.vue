@@ -247,7 +247,7 @@ async function openAiTestDialog() {
 }
 async function loadPipelines() {
   if (pipelineOptions.value.length) return;
-  const res: any = await pipelineApi.GetList({ page: { offset: 0, limit: 100 } });
+  const res: any = await pipelineApi.GetList({ page: { offset: 0, limit: 100 }, query: {} });
   const rows = res?.records || res?.data || [];
   pipelineOptions.value = rows.map((p: any) => {
     const hasCert = Boolean(p.lastVars?.certExpiresTime || p.certExpiresTime);
