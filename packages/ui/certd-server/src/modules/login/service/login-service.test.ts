@@ -350,3 +350,43 @@ describe("LoginService 两步验证会话原子消费", () => {
     await assert.rejects(() => service.loginByTwoFactor({ loginId, verifyCode: "123456" }), /超时/);
   });
 });
+
+describe("LoginService Passkey 主登录站点开关", () => {
+  function createService(passkeyEnabled: boolean) {
+    const service = new LoginService();
+    service.sysSettingsService = {
+      async getPublicSettings() {
+        return { passkeyEnabled } as any;
+      },
+    } as any;
+    const calls: string[] = [];
+    service.passkeyService = {
+      async generateAuthenticationOptions() {
+        calls.push("generate");
+        return { challenge: "ch" };
+      },
+      async loginByPasskey() {
+        calls.push("login");
+        return { id: 7, username: "u7", status: 1 };
+      },
+    } as any;
+    service.generateToken = (async (user: any) => ({ token: "t", expire: 1, userId: user.id, username: user.username })) as any;
+    return { service, calls };
+  }
+
+  it("站点关闭 Passkey 时拒绝生成选项和主登录", async () => {
+    const { service, calls } = createService(false);
+    await assert.rejects(() => service.generatePasskeyLoginOptions({} as any), /未启用Passkey/);
+    await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, {} as any), /未启用Passkey/);
+    assert.deepEqual(calls, []);
+  });
+
+  it("站点开启 Passkey 时生成选项并完成主登录", async () => {
+    const { service, calls } = createService(true);
+    const options: any = await service.generatePasskeyLoginOptions({} as any);
+    assert.equal(options.challenge, "ch");
+    const token: any = await service.loginByPasskey({ credential: { id: "c" }, challenge: "ch" }, {} as any);
+    assert.equal(token.userId, 7);
+    assert.deepEqual(calls, ["generate", "login"]);
+  });
+});

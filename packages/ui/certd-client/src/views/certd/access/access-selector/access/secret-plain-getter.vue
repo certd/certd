@@ -8,7 +8,7 @@ import { computed, inject, ref } from "vue";
 import { notification } from "ant-design-vue";
 import { useFormDialog } from "/@/use/use-dialog";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
-import { isPasskeyCancelledError } from "/@/utils/util.passkey";
+import { base64UrlToUint8Array, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 defineOptions({
   name: "SecretPlainGetter",
 });
@@ -29,11 +29,6 @@ const { openFormDialog } = useFormDialog();
 const passkeyLoading = ref(false);
 let closeVerifyDialog: (() => void) | null = null;
 const passkeySupported = typeof window !== "undefined" && "PublicKeyCredential" in window && "credentials" in navigator;
-
-function base64UrlToUint8Array(value: string) {
-  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
-  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-}
 
 async function loadPlainSecret() {
   if (!props.accessId) {
@@ -67,7 +62,7 @@ async function handlePasskeyVerify() {
     if (!credential) {
       throw new Error("Passkey 验证已取消");
     }
-    await accessApi.VerifyPasskeySecretAccess(credential, options.challenge);
+    await accessApi.VerifyPasskeySecretAccess(serializePasskeyAuthenticationCredential(credential), options.challenge);
     await loadPlainSecret();
     notification.success({ message: "Passkey 验证成功" });
     // 直接关闭弹窗，避免被动态验证码的必填校验卡住

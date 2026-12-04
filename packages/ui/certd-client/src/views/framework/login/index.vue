@@ -107,7 +107,7 @@ import { useI18n } from "/@/locales";
 import { LanguageToggle } from "/@/vben/layouts";
 import CaptchaInput from "/@/components/captcha/captcha-input.vue";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
-import { isPasskeyCancelledError } from "/@/utils/util.passkey";
+import { base64UrlToUint8Array, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 import { useRoute } from "vue-router";
 import OauthFooter from "/@/views/framework/oauth/oauth-footer.vue";
 import * as oauthApi from "../oauth/api";
@@ -223,13 +223,6 @@ const handleFinishFailed = (errors: any) => {
 
 const twoFactorPasskeyAvailable = computed(() => settingStore.sysPublic.passkeyEnabled === true && settingStore.isPlus && passkeySupported);
 
-function base64UrlToUint8Array(value: string) {
-  const base64 = String(value || "")
-    .replace(/-/g, "+")
-    .replace(/_/g, "/");
-  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-}
-
 const handleTwoFactorPasskeyLogin = async () => {
   if (!twoFactor.loginId) {
     return;
@@ -254,7 +247,7 @@ const handleTwoFactorPasskeyLogin = async () => {
     }
     await userStore.loginByTwoFactorPasskey({
       loginId: twoFactor.loginId,
-      credential,
+      credential: serializePasskeyAuthenticationCredential(credential),
       challenge: options.challenge,
     });
     if (queryBindCode.value) {

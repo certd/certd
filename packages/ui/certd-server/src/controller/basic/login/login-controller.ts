@@ -4,7 +4,6 @@ import { AddonService, BaseController, Constants, SysPublicSettings, SysSettings
 import { CodeService } from "../../../modules/basic/service/code-service.js";
 import { checkComm } from "@certd/plus-core";
 import { CaptchaService } from "../../../modules/basic/service/captcha-service.js";
-import { PasskeyService } from "../../../modules/login/service/passkey-service.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
 @Provide()
@@ -22,9 +21,6 @@ export class LoginController extends BaseController {
 
   @Inject()
   captchaService: CaptchaService;
-
-  @Inject()
-  passkeyService: PasskeyService;
 
   getAuditType(): string {
     return AuditType.login.value;
@@ -130,9 +126,9 @@ export class LoginController extends BaseController {
     }
   }
 
-  @Post("/passkey/generateAuthentication", { description: Constants.per.guest })
+  @Post("/passkey/generateAuthentication", { description: Constants.per.guest, summary: "生成Passkey登录选项" })
   public async generateAuthentication() {
-    const options = await this.passkeyService.generateAuthenticationOptions(this.ctx);
+    const options = await this.loginService.generatePasskeyLoginOptions(this.ctx);
 
     return this.ok(options);
   }

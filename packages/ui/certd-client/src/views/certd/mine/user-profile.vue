@@ -174,7 +174,7 @@ import { useRouter } from "vue-router";
 import { useUserStore } from "/@/store/user";
 import { useFormDialog } from "/@/use/use-dialog";
 import { TwoFactorSettingsGet } from "./security/api";
-import { isPasskeyCancelledError } from "/@/utils/util.passkey";
+import { base64UrlToUint8Array, bufferToBase64Url, isPasskeyCancelledError } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 
@@ -354,15 +354,6 @@ async function reactivatePasskey(passkey: any) {
   await loadPasskeys();
 }
 
-const toBase64Url = (buffer: ArrayBuffer) => {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
-
 async function registerPasskey() {
   if (!passkeySupported.value) {
     Modal.error({ title: "错误", content: "浏览器不支持Passkey" });
@@ -396,39 +387,22 @@ async function doRegisterPasskey(deviceName: string, verifyCode: string): Promis
     const options = res;
     const verifyToken = res.verifyToken;
 
-    // navigator.credentials.query({
-    //   publicKey: options,
-    // });
-
-    // const excludeCredentials = passkeys.value.map(item => ({
-    //   id: new TextEncoder().encode(item.passkeyId),
-    //   type: "public-key",
-    // }));
-
-    console.log("passkey register options:", options, JSON.stringify(options));
     const publicKey = {
-      challenge: Uint8Array.from(atob(options.challenge.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)),
+      challenge: base64UrlToUint8Array(options.challenge),
       rp: options.rp,
       pubKeyCredParams: options.pubKeyCredParams,
       timeout: options.timeout || 60000,
-      // attestation: options.attestation,
-      // excludeCredentials: excludeCredentials,
-      // extensions: options.extensions,
-      // authenticatorSelection: options.authenticatorSelection,
-      // hints: options.hints,
       user: {
-        id: new TextEncoder().encode(options.userId + ""),
-        name: userInfo.value.username + "@" + deviceName,
-        displayName: deviceName,
+        id: base64UrlToUint8Array(options.user.id),
+        name: options.user.name,
+        displayName: options.user.displayName,
       },
-      // 关键配置在这里 👇
       authenticatorSelection: {
-        residentKey: "required", // 或 "preferred"，请求创建可发现凭证
-        requireResidentKey: true, // 为兼容旧浏览器，设置与 residentKey 相同的值
-        userVerification: "preferred", // 用户验证策略
+        residentKey: "required",
+        requireResidentKey: true,
+        userVerification: "preferred",
       },
     };
-    console.log("passkey register publicKey:", publicKey, JSON.stringify(publicKey));
     const credential = await (navigator.credentials as any).create({
       publicKey,
     });
@@ -440,16 +414,14 @@ async function doRegisterPasskey(deviceName: string, verifyCode: string): Promis
     const response = {
       id: credential.id,
       type: credential.type,
-      rawId: toBase64Url(credential.rawId),
+      rawId: bufferToBase64Url(credential.rawId),
       response: {
-        attestationObject: toBase64Url(credential.response.attestationObject),
-        clientDataJSON: toBase64Url(credential.response.clientDataJSON),
+        attestationObject: bufferToBase64Url(credential.response.attestationObject),
+        clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
       },
     };
-    console.log("credential", credential, response);
 
-    const verifyRes: any = await api.verifyPasskeyRegistration(response, options.challenge, deviceName, verifyToken);
-    console.log("verifyRes:", verifyRes, JSON.stringify(verifyRes));
+    await api.verifyPasskeyRegistration(response, options.challenge, deviceName, verifyToken);
     await loadPasskeys();
     return true;
   } catch (e: any) {

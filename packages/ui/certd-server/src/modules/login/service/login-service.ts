@@ -370,7 +370,14 @@ export class LoginService {
     return this.generateToken(info);
   }
 
+  /** 主登录Passkey选项：站点关闭Passkey后必须整体拒绝，不能只靠前端隐藏入口。 */
+  async generatePasskeyLoginOptions(ctx: any) {
+    await this.assertPasskeyLoginEnabled();
+    return await this.passkeyService.generateAuthenticationOptions(ctx);
+  }
+
   async loginByPasskey(req: { credential: any; challenge: string }, ctx: any) {
+    await this.assertPasskeyLoginEnabled();
     const { credential, challenge } = req;
     const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
     return this.generateToken(user);

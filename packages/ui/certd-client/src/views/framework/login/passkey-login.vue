@@ -13,7 +13,7 @@ import { notification } from "ant-design-vue";
 import { request } from "/src/api/service";
 import * as UserApi from "/src/store/user/api.user";
 import { useUserStore } from "/src/store/user";
-import { isPasskeyCancelledError } from "/@/utils/util.passkey";
+import { base64UrlToUint8Array, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 const settingStore = useSettingStore();
@@ -46,28 +46,24 @@ const handlePasskeyLogin = async () => {
     });
     const options = optionsResponse;
 
-    console.log("passkey authentication options:", options, JSON.stringify(options));
     const credential = await (navigator.credentials as any).get({
       publicKey: {
-        challenge: Uint8Array.from(atob(options.challenge.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)),
+        challenge: base64UrlToUint8Array(options.challenge),
         rpId: options.rpId,
-        allowCredentials: options.allowCredentials || [],
+        allowCredentials: (options.allowCredentials || []).map((item: any) => ({
+          ...item,
+          id: base64UrlToUint8Array(item.id),
+        })),
         timeout: options.timeout || 60000,
-        authenticatorSelection: {
-          residentKey: "required",
-          requireResidentKey: true,
-          userVerification: "preferred",
-        },
       },
     });
 
-    console.log("passkey authentication credential:", credential, JSON.stringify(credential));
     if (!credential) {
       throw new Error("Passkey认证失败");
     }
 
     const loginRes: any = await UserApi.loginByPasskey({
-      credential,
+      credential: serializePasskeyAuthenticationCredential(credential),
       challenge: options.challenge,
     });
 

@@ -4,3 +4,53 @@ export function isPasskeyCancelledError(e: any) {
   const message = String(e?.message || "");
   return name === "NotAllowedError" || name === "AbortError" || /timed out or was not allowed|cancelled|canceled/i.test(message);
 }
+
+export function base64UrlToUint8Array(value: string) {
+  const base64 = String(value || "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+}
+
+export function bufferToBase64Url(value: ArrayBuffer | Uint8Array) {
+  const bytes = new Uint8Array(value);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/**
+ * 认证结果必须显式转成 JSON 再提交：PublicKeyCredential 的属性在原型上，
+ * 旧浏览器直接 JSON.stringify 会得到空对象。新浏览器优先使用标准 toJSON()。
+ */
+export function serializePasskeyAuthenticationCredential(credential: any) {
+  if (!credential) {
+    return credential;
+  }
+  if (typeof credential.toJSON === "function") {
+    return credential.toJSON();
+  }
+  const response = credential.response || {};
+  const result: any = {
+    id: credential.id,
+    rawId: credential.id,
+    type: credential.type,
+    response: {
+      clientDataJSON: bufferToBase64Url(response.clientDataJSON),
+      authenticatorData: bufferToBase64Url(response.authenticatorData),
+      signature: bufferToBase64Url(response.signature),
+    },
+  };
+  if (response.userHandle) {
+    result.response.userHandle = bufferToBase64Url(response.userHandle);
+  }
+  if (credential.authenticatorAttachment) {
+    result.authenticatorAttachment = credential.authenticatorAttachment;
+  }
+  if (typeof credential.getClientExtensionResults === "function") {
+    result.clientExtensionResults = credential.getClientExtensionResults();
+  }
+  return result;
+}
