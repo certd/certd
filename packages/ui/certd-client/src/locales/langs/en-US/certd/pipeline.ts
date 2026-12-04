@@ -117,6 +117,8 @@ export default {
     taskLog: "Task Log",
     noLogs: "No logs (this node was not triggered or has no log records for this run)",
     aiAnalyze: "AI Analysis",
+    aiAssistant: "Certd Assistant",
+    aiAssistantTimeout: "The assistant connection timed out. Select AI Analysis to try again.",
     rerun: "Rerun",
     downloadLogs: "Download Logs",
     close: "Close",

@@ -44,11 +44,17 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
     return res;
   };
 
-  const selectedRowKey = ref([props.modelValue]);
+  const rowSelectionType: "radio" | "checkbox" = props.multiple ? "checkbox" : "radio";
+  const value = props.modelValue;
+  const selectedRowKeys = ref<(number | string)[]>(Array.isArray(value) ? value : value ? [value] : []);
 
-  const onSelectChange = (changed: any) => {
-    selectedRowKey.value = changed;
-    ctx.emit("update:modelValue", changed[0]);
+  const onSelectChange = (keys: (number | string)[]) => {
+    selectedRowKeys.value = keys;
+    if (props.multiple) {
+      ctx.emit("update:modelValue", keys);
+    } else {
+      ctx.emit("update:modelValue", keys[0]);
+    }
   };
   const { myProjectDict } = useDicts();
   const typeRef = ref("aliyun");
@@ -88,14 +94,17 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
           x: 800,
         },
         rowSelection: {
-          type: "radio",
-          selectedRowKeys: selectedRowKey,
+          type: rowSelectionType,
+          selectedRowKeys,
+          preserveSelectedRowKeys: true,
           onChange: onSelectChange,
         },
-        customRow: (record: any) => {
+        customRow: (record: { id: number | string }) => {
           return {
             onClick: () => {
-              onSelectChange([record.id]);
+              if (!props.multiple) {
+                onSelectChange([record.id]);
+              }
             }, // 点击行
           };
         },

@@ -116,6 +116,8 @@ export default {
     taskLog: "任务日志",
     noLogs: "暂无日志（该节点本次运行未触发或没有日志记录）",
     aiAnalyze: "AI分析",
+    aiAssistant: "Certd 小助手",
+    aiAssistantTimeout: "小助手连接超时，请再次点击 AI分析。",
     rerun: "重新运行",
     downloadLogs: "下载日志",
     close: "关闭",

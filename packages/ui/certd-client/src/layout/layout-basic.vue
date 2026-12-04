@@ -8,7 +8,7 @@ import TutorialButton from "/@/components/tutorial/index.vue";
 import { useSettingStore } from "/@/store/settings";
 import PageFooter from "./components/footer/index.vue";
 import { useRouter } from "vue-router";
-import MaxKBChat from "/@/components/ai/index.vue";
+import WeKnoraChat from "/@/components/ai/index.vue";
 import { useI18n } from "vue-i18n";
 import { useProjectStore } from "../store/project";
 
@@ -79,9 +79,9 @@ function goCertdClient() {
   window.open("https://github.com/certd/certd-client");
 }
 const settingsStore = useSettingStore();
-const chatBox = ref();
+const chatBox = ref<InstanceType<typeof WeKnoraChat>>();
 const openChat = (q: string) => {
-  chatBox.value.openChat({ q });
+  return chatBox.value?.openChat({ q });
 };
 provide("fn:ai.open", openChat);
 
@@ -114,7 +114,7 @@ const projectStore = useProjectStore();
       <div v-if="!settingStore.isComm" class="hover:bg-accent ml-1 mr-2 cursor-pointer rounded-full hidden md:block">
         <fs-button shape="circle" type="text" icon="ion:logo-github" :text="null" @click="goGithub" />
       </div>
-      <MaxKBChat v-if="settingsStore.sysPublic.aiChatEnabled !== false" ref="chatBox" />
+      <WeKnoraChat v-if="settingsStore.sysPublic.aiChatEnabled !== false" ref="chatBox" />
     </template>
     <template #footer>
       <PageFooter></PageFooter>

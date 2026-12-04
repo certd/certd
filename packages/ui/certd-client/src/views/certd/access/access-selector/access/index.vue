@@ -5,7 +5,7 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, onMounted, watch } from "vue";
+import { defineComponent, onMounted, watch, type PropType } from "vue";
 import { useFs } from "@fast-crud/fast-crud";
 import createCrudOptions from "./crud";
 import { createAccessApi } from "/@/views/certd/access/api";
@@ -25,7 +25,14 @@ export default defineComponent({
       type: String,
       default: "",
     },
-    modelValue: {},
+    multiple: {
+      type: Boolean,
+      default: false,
+    },
+    modelValue: {
+      type: [Number, String, Array] as PropType<number | string | (number | string)[] | null>,
+      default: null,
+    },
   },
   emits: ["update:modelValue"],
   setup(props, ctx) {
