@@ -119,8 +119,8 @@ defineExpose({ openChat });
   }
 
   .weknora-chat-launcher {
-    width: 64px;
-    height: 64px;
+    width: 50px;
+    height: 50px;
     border-radius: 50%;
     background: #117ed1;
     color: white;
