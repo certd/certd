@@ -390,3 +390,71 @@ describe("LoginService Passkey 主登录站点开关", () => {
     assert.deepEqual(calls, ["generate", "login"]);
   });
 });
+
+describe("LoginService Passkey主登录限流", () => {
+  function createService() {
+    const service = new LoginService();
+    service.sysSettingsService = {
+      async getPublicSettings() {
+        return { passkeyEnabled: true } as any;
+      },
+    } as any;
+    service.passkeyService = {
+      async generateAuthenticationOptions() {
+        return { challenge: "ch" };
+      },
+      async loginByPasskey() {
+        throw new Error("Passkey不存在");
+      },
+    } as any;
+    service.userService = {
+      async info() {
+        return { id: 1, username: "u", status: 1 };
+      },
+    } as any;
+    service.generateToken = (async () => ({ token: "t", expire: 1, userId: 1, username: "u" })) as any;
+    return service;
+  }
+
+  it("同一IP连续失败达到上限后拒绝", async () => {
+    const service = createService();
+    const ctx = { ip: "10.0.0.1" };
+    for (let i = 0; i < 50; i++) {
+      await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx), /Passkey不存在/);
+    }
+    await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx), /次数过多/);
+  });
+
+  it("成功登录后清除失败计数", async () => {
+    const service = createService();
+    const ctx = { ip: "10.0.0.2" };
+    for (let i = 0; i < 49; i++) {
+      await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx), /Passkey不存在/);
+    }
+    service.passkeyService = {
+      async loginByPasskey() {
+        return { id: 1, username: "u", status: 1 };
+      },
+    } as any;
+    await service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx);
+
+    service.passkeyService = {
+      async loginByPasskey() {
+        throw new Error("Passkey不存在");
+      },
+    } as any;
+    await assert.rejects(
+      () => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx),
+      (e: any) => !/次数过多/.test(String(e?.message))
+    );
+  });
+
+  it("同一IP生成Challenge超过上限后拒绝", async () => {
+    const service = createService();
+    const ctx = { ip: "10.0.0.3" };
+    for (let i = 0; i < 60; i++) {
+      await service.generatePasskeyLoginOptions(ctx);
+    }
+    await assert.rejects(() => service.generatePasskeyLoginOptions(ctx), /过于频繁/);
+  });
+});

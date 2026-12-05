@@ -400,7 +400,7 @@ async function doRegisterPasskey(deviceName: string, verifyCode: string): Promis
       authenticatorSelection: {
         residentKey: "required",
         requireResidentKey: true,
-        userVerification: "preferred",
+        userVerification: "required",
       },
     };
     const credential = await (navigator.credentials as any).create({

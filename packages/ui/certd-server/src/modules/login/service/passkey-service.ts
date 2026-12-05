@@ -1,5 +1,5 @@
 import { cache, logger } from "@certd/basic";
-import { AuthException, BaseService, SysSettingsService, SysSiteInfo } from "@certd/lib-server";
+import { AuthException, BaseService, SysInstallInfo, SysSettingsService, SysSiteInfo } from "@certd/lib-server";
 import { isComm } from "@certd/plus-core";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
@@ -55,6 +55,21 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       rpName = siteInfo.title || rpName;
     }
 
+    // 优先使用站点绑定的固定地址，避免Host/Origin被请求头改写导致rpId漂移
+    const installInfo = await this.sysSettingsService.getSetting<SysInstallInfo>(SysInstallInfo).catch(() => null);
+    if (installInfo?.bindUrl) {
+      try {
+        const bind = new URL(installInfo.bindUrl);
+        return {
+          rpName,
+          rpId: bind.hostname,
+          origin: bind.origin,
+        };
+      } catch {
+        // 绑定地址异常时回退请求来源，避免登录完全不可用
+      }
+    }
+
     const origin = ctx.headers.origin || ctx.origin;
     const rpId = origin ? new URL(origin).hostname : ctx.hostname;
 
@@ -82,7 +97,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       preferredAuthenticatorType: "localDevice",
       authenticatorSelection: {
         authenticatorAttachment: "cross-platform",
-        userVerification: "preferred",
+        userVerification: "required",
         residentKey: "preferred",
         requireResidentKey: false,
       },
@@ -119,7 +134,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       expectedChallenge: challenge,
       expectedOrigin: origin,
       expectedRPID: rpId,
-      requireUserVerification: false,
+      requireUserVerification: true,
     };
     try {
       verification = await verifyRegistrationResponse(verifyReq);
@@ -171,7 +186,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       rpID: rpId,
       timeout: 60000,
       allowCredentials,
-      userVerification: opts.userVerification ?? "preferred", //'required' | 'preferred' | 'discouraged';
+      userVerification: opts.userVerification ?? "required", //'required' | 'preferred' | 'discouraged';
     });
 
     // challenge 必须绑定用户和用途，并一次性使用，防止跨场景重放
@@ -259,7 +274,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       expectedChallenge: challenge,
       expectedOrigin: origin,
       expectedRPID,
-      requireUserVerification: opts.requireUserVerification ?? false,
+      requireUserVerification: opts.requireUserVerification ?? true,
       credential: {
         id: passkey.passkeyId,
         publicKey: new Uint8Array(Buffer.from(passkey.publicKey, "base64")),

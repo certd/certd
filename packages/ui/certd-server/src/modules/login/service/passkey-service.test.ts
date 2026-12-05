@@ -31,6 +31,55 @@ function createService() {
   return service;
 }
 
+describe("PasskeyService 默认安全策略", () => {
+  it("注册选项和主登录选项默认要求用户验证", async () => {
+    const service = createService();
+    service.userService = {
+      async info() {
+        return { nickName: "nick" };
+      },
+    } as any;
+
+    const registration: any = await service.generateRegistrationOptions(1, "alice", "127.0.0.1", {} as any);
+    assert.equal(registration.authenticatorSelection.userVerification, "required");
+
+    const authentication: any = await service.generateAuthenticationOptions({} as any);
+    assert.equal(authentication.userVerification, "required");
+  });
+
+  it("rpId和origin优先使用站点绑定地址，避免被请求头改写", async () => {
+    const service = new PasskeyService();
+    service.sysSettingsService = {
+      async getSetting() {
+        return { bindUrl: "https://cert.example.com:8443/app" };
+      },
+    } as any;
+
+    const info = await service.getRpInfo({
+      headers: { origin: "https://evil.example.net" },
+      hostname: "evil.example.net",
+    } as any);
+    assert.equal(info.rpId, "cert.example.com");
+    assert.equal(info.origin, "https://cert.example.com:8443");
+  });
+
+  it("未配置站点绑定地址时回退请求来源", async () => {
+    const service = new PasskeyService();
+    service.sysSettingsService = {
+      async getSetting() {
+        return { bindUrl: "" };
+      },
+    } as any;
+
+    const info = await service.getRpInfo({
+      headers: { origin: "https://cert.example.com" },
+      hostname: "cert.example.com",
+    } as any);
+    assert.equal(info.rpId, "cert.example.com");
+    assert.equal(info.origin, "https://cert.example.com");
+  });
+});
+
 describe("PasskeyService 查看密钥 step-up", () => {
   it("challenge 绑定用户和用途，用途/用户不匹配或重复使用都会拒绝", async () => {
     const service = createService();

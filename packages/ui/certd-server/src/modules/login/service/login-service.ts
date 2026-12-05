@@ -17,6 +17,10 @@ import { InviteService } from "@certd/commercial-core";
 import { EntityManager } from "typeorm";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
+const PASSKEY_LOGIN_MAX_FAILURES = 50;
+const PASSKEY_LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const PASSKEY_CHALLENGE_LIMIT = 60;
+const PASSKEY_CHALLENGE_WINDOW_MS = 5 * 60 * 1000;
 
 /**
  */
@@ -370,16 +374,35 @@ export class LoginService {
     return this.generateToken(info);
   }
 
+  private getPasskeyClientKey(ctx: any) {
+    return String(ctx?.ip || ctx?.request?.ip || "unknown");
+  }
+
   /** 主登录Passkey选项：站点关闭Passkey后必须整体拒绝，不能只靠前端隐藏入口。 */
   async generatePasskeyLoginOptions(ctx: any) {
     await this.assertPasskeyLoginEnabled();
+    const limitKey = `passkey_challenge:${this.getPasskeyClientKey(ctx)}`;
+    const count = cache.increment(limitKey, { ttl: PASSKEY_CHALLENGE_WINDOW_MS });
+    if (count > PASSKEY_CHALLENGE_LIMIT) {
+      throw new CommonException("Passkey登录请求过于频繁，请稍后再试");
+    }
     return await this.passkeyService.generateAuthenticationOptions(ctx);
   }
 
   async loginByPasskey(req: { credential: any; challenge: string }, ctx: any) {
     await this.assertPasskeyLoginEnabled();
-    const { credential, challenge } = req;
-    const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
-    return this.generateToken(user);
+    const failKey = `passkey_login_fail:${this.getPasskeyClientKey(ctx)}`;
+    if (Number(cache.get(failKey) || 0) >= PASSKEY_LOGIN_MAX_FAILURES) {
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
+    try {
+      const { credential, challenge } = req;
+      const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
+      cache.delete(failKey);
+      return this.generateToken(user);
+    } catch (e) {
+      cache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+      throw e;
+    }
   }
 }
