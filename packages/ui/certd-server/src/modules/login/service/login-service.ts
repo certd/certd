@@ -18,7 +18,10 @@ import { EntityManager } from "typeorm";
 import { resolveClientIp } from "../../acme-server/protocol/acme-access.js";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
+const LOGIN_IP_FAIL_MAX = 100;
+const LOGIN_IP_FAIL_WINDOW_MS = 15 * 60 * 1000;
 const PASSKEY_LOGIN_MAX_FAILURES = 50;
+const PASSKEY_IP_MAX_FAILURES = 100;
 const PASSKEY_LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
 const PASSKEY_CHALLENGE_LIMIT = 60;
 const PASSKEY_CHALLENGE_WINDOW_MS = 5 * 60 * 1000;
@@ -57,8 +60,22 @@ export class LoginService {
   @Inject()
   inviteService: InviteService;
 
+  private normalizeLoginIdentity(value: any) {
+    return String(value ?? "")
+      .trim()
+      .toLowerCase()
+      .slice(0, 128) || "-";
+  }
+
+  private resolveRequestIp(ctx: any): string | null {
+    const socketIp = ctx?.req?.socket?.remoteAddress || ctx?.request?.socket?.remoteAddress || ctx?.socket?.remoteAddress || ctx?.ip;
+    const xff = ctx?.get?.("x-forwarded-for") || ctx?.headers?.["x-forwarded-for"];
+    const trusted = Array.isArray(this.trustProxyCidrs) && this.trustProxyCidrs.length ? this.trustProxyCidrs : ["127.0.0.0/8", "::1/128"];
+    return resolveClientIp(String(socketIp || ""), xff, trusted) || null;
+  }
+
   checkIsBlocked(username: string) {
-    const blockDurationKey = `login_block_duration:${username}`;
+    const blockDurationKey = `login_fail:duration:${this.normalizeLoginIdentity(username)}`;
     const value = securityCache.get(blockDurationKey);
     if (value) {
       const ttl = securityCache.getRemainingTTL(blockDurationKey);
@@ -68,15 +85,25 @@ export class LoginService {
   }
 
   clearCacheOnSuccess(username: string) {
-    securityCache.delete(`login_error_times:${username}`);
-    securityCache.delete(`login_block_times:${username}`);
-    securityCache.delete(`login_block_duration:${username}`);
+    const identity = this.normalizeLoginIdentity(username);
+    securityCache.delete(`login_fail:error:${identity}`);
+    securityCache.delete(`login_fail:block:${identity}`);
+    securityCache.delete(`login_fail:duration:${identity}`);
   }
 
-  addErrorTimes(username: string, errorMessage: string, userId?: number) {
-    const errorTimesKey = `login_error_times:${username}`;
-    const blockTimesKey = `login_block_times:${username}`;
-    const blockDurationKey = `login_block_duration:${username}`;
+  addErrorTimes(username: string, errorMessage: string, userId?: number, ctx?: any) {
+    const identity = this.normalizeLoginIdentity(username);
+    const ip = this.resolveRequestIp(ctx);
+    if (ip) {
+      const ipFailKey = `login_fail:ip:${ip}`;
+      const ipFailures = securityCache.increment(ipFailKey, { ttl: LOGIN_IP_FAIL_WINDOW_MS });
+      if (ipFailures > LOGIN_IP_FAIL_MAX) {
+        throw new LoginErrorException("登录失败次数过多，请稍后再试", 0, userId);
+      }
+    }
+    const errorTimesKey = `login_fail:error:${identity}`;
+    const blockTimesKey = `login_fail:block:${identity}`;
+    const blockDurationKey = `login_fail:duration:${identity}`;
     let blockTimes = securityCache.get(blockTimesKey);
     // let maxWaitMin = 2;
     const maxRetryTimes = blockTimes > 1 ? 3 : 5;
@@ -131,7 +158,7 @@ export class LoginService {
     return newUser;
   }
 
-  async loginBySmsCode(req: { mobile: string; phoneCode: string; smsCode: string; randomStr: string; inviteCode?: string }) {
+  async loginBySmsCode(req: { mobile: string; phoneCode: string; smsCode: string; randomStr: string; inviteCode?: string }, ctx?: any) {
     this.checkIsBlocked(req.mobile);
 
     const smsChecked = await this.codeService.checkSmsCode({
@@ -143,7 +170,7 @@ export class LoginService {
 
     const { mobile, phoneCode } = req;
     if (!smsChecked) {
-      this.addErrorTimes(mobile, "手机验证码错误");
+      this.addErrorTimes(mobile, "手机验证码错误", undefined, ctx);
     }
     let info = await this.userService.findOne({ phoneCode, mobile: mobile });
     if (info == null) {
@@ -159,7 +186,7 @@ export class LoginService {
     return this.onLoginSuccess(info);
   }
 
-  async loginByPassword(req: { username: string; password: string; phoneCode: string }) {
+  async loginByPassword(req: { username: string; password: string; phoneCode: string }, ctx?: any) {
     const publicSettings = await this.sysSettingsService.getPublicSettings();
     if (publicSettings.oauthOnly && process.uptime() >= PASSWORD_LOGIN_GRACE_PERIOD_SECONDS) {
       throw new CommonException(`当前站点仅允许第三方登录，如果需要使用密码登录，请在服务重启后的前10分钟内登录`);
@@ -180,7 +207,7 @@ export class LoginService {
     }
     const right = await this.userService.checkPassword(password, info.password, info.passwordVersion);
     if (!right) {
-      this.addErrorTimes(username, "用户名或密码错误", info.id);
+      this.addErrorTimes(username, "用户名或密码错误", info.id, ctx);
     }
     this.clearCacheOnSuccess(username);
     return this.onLoginSuccess(info);
@@ -380,11 +407,7 @@ export class LoginService {
   }
 
   private getPasskeyClientKey(ctx: any) {
-    // 仅信任TCP来源在trustProxyCidrs内的X-Forwarded-For；其他来源直接使用socket IP
-    const socketIp = ctx?.req?.socket?.remoteAddress || ctx?.request?.socket?.remoteAddress || ctx?.socket?.remoteAddress || ctx?.ip;
-    const xff = ctx?.get?.("x-forwarded-for") || ctx?.headers?.["x-forwarded-for"];
-    const trusted = Array.isArray(this.trustProxyCidrs) && this.trustProxyCidrs.length ? this.trustProxyCidrs : ["127.0.0.0/8", "::1/128"];
-    const ip = resolveClientIp(String(socketIp || ""), xff, trusted);
+    const ip = this.resolveRequestIp(ctx);
     if (!ip) {
       throw new CommonException("无法识别客户端IP，已拒绝Passkey请求");
     }
@@ -407,13 +430,21 @@ export class LoginService {
 
   private async withPasskeyFailureLimit<T>(scope: string, ctx: any, userId: number | undefined, action: () => Promise<T>, identity?: string): Promise<T> {
     const failKey = this.getPasskeyLimitKey(`${scope}:fail`, ctx, userId, identity);
+    const ipFailKey = this.getPasskeyLimitKey(`${scope}:ipfail`, ctx);
     // 先原子占用尝试次数再执行验证，避免并发请求同时通过get检查后突破上限
+    const ipAttempts = securityCache.increment(ipFailKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+    if (ipAttempts > PASSKEY_IP_MAX_FAILURES) {
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
     const attempts = securityCache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
     if (attempts > PASSKEY_LOGIN_MAX_FAILURES) {
+      securityCache.decrement(ipFailKey);
       throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
     }
     const result = await action();
     securityCache.delete(failKey);
+    // IP总量桶按失败计：成功请求释放本次预占
+    securityCache.decrement(ipFailKey);
     return result;
   }
 

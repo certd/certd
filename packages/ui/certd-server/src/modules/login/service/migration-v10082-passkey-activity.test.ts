@@ -50,6 +50,9 @@ describe("v10082 Passkey activity backfill", () => {
       db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time) VALUES (?, ?, ?)").run(1, oldRegistered, recentSql);
       db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time, last_used_at) VALUES (?, ?, ?, ?)").run(2, oldRegistered, recentSql, 111);
       db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time, last_active_at, disabled) VALUES (?, ?, ?, ?, ?)").run(3, oldRegistered, recentSql, 222, 1);
+      const oldUpdate = new Date(now - 60 * DAY);
+      const oldUpdateSql = oldUpdate.toISOString().slice(0, 19).replace("T", " ");
+      db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time) VALUES (?, ?, ?)").run(4, oldRegistered, oldUpdateSql);
 
       db.exec(fs.readFileSync(migrationFile, "utf8"));
 
@@ -65,6 +68,10 @@ describe("v10082 Passkey activity backfill", () => {
       const row3: any = db.prepare("SELECT * FROM sys_passkey WHERE id = 3").get();
       assert.equal(row3.last_active_at, 222, "已有last_active_at不能被覆盖");
       assert.equal(row3.disabled, 1, "迁移不能改变停用状态");
+
+      const row4: any = db.prepare("SELECT * FROM sys_passkey WHERE id = 4").get();
+      assert.equal(row4.last_used_at, Math.floor(oldUpdate.getTime() / 1000) * 1000);
+      assert.ok(row4.last_active_at < now - 30 * DAY, "长期未使用的历史记录应保持旧活动时间");
     } finally {
       db.close();
     }

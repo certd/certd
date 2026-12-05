@@ -107,7 +107,7 @@
                 <div class="passkey-info">
                   <div class="passkey-name">
                     {{ passkey.deviceName }}
-                    <a-tag v-if="passkey.disabled" color="red" class="ml-2">已停用（30天未使用）</a-tag>
+                    <a-tag v-if="passkey.disabled" color="red" class="ml-2">已停用</a-tag>
                   </div>
                   <div class="passkey-meta flex items-center">
                     <span class="meta-item flex items-center">

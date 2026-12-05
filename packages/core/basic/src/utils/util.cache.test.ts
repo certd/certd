@@ -94,6 +94,21 @@ describe("LocalCache security state operations", () => {
     assert.equal(store.get("totp:1"), 3);
   });
 
+  it("登录失败分区耗尽不影响2FA会话分区", () => {
+    const store = new PartitionedLocalCache<number>({
+      defaultMax: 1,
+      clearInterval: 60 * 60 * 1000,
+      partitions: [
+        { prefix: "login_fail:", max: 1 },
+        { prefix: "login_2fa_code:", max: 1 },
+      ],
+    });
+    store.set("login_fail:ip:1", 100, 60000);
+    assert.throws(() => store.set("login_fail:error:user", 1, 60000), SecurityCacheCapacityError);
+    store.set("login_2fa_code:abc", 1, 60000);
+    assert.equal(store.get("login_2fa_code:abc"), 1);
+  });
+
   it("大量不同key压力下不静默丢失已有安全状态", () => {
     const store = new LocalCache<number>({ max: 100, clearInterval: 60 * 60 * 1000 });
     for (let i = 0; i < 100; i++) {

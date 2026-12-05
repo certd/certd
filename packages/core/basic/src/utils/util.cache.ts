@@ -138,6 +138,22 @@ export class LocalCache<V = any> {
     return next;
   }
 
+  /** 同步原子自减；计数归零时删除key。 */
+  decrement(key: string): number {
+    const entry = this.cache.get(key);
+    if (!entry || Date.now() > entry.expiresAt) {
+      this.cache.delete(key);
+      return 0;
+    }
+    const next = Number(entry.value) - 1;
+    if (next <= 0) {
+      this.cache.delete(key);
+      return 0;
+    }
+    entry.value = next as unknown as V;
+    return next;
+  }
+
   getRemainingTTL(key: string): number {
     const entry = this.cache.get(key);
     if (!entry) {
@@ -217,6 +233,10 @@ export class PartitionedLocalCache<V = any> {
     return this.resolve(key).increment(key, ttl, delta);
   }
 
+  decrement(key: string): number {
+    return this.resolve(key).decrement(key);
+  }
+
   getRemainingTTL(key: string): number {
     return this.resolve(key).getRemainingTTL(key);
   }
@@ -250,9 +270,10 @@ export const securityCache = new PartitionedLocalCache<any>({
     { prefix: "passkey:authentication:secretAccess:", max: 3000 },
     { prefix: "passkey:registration:", max: 3000 },
     { prefix: "passkey_registration_token:", max: 2000 },
-    { prefix: "passkey_rate:", max: 8000 },
-    { prefix: "login_", max: 9000 },
-    { prefix: "two_factor_", max: 9000 },
+    { prefix: "passkey_rate:", max: 6000 },
+    { prefix: "login_fail:", max: 9000 },
+    { prefix: "login_2fa_code:", max: 4000 },
+    { prefix: "two_factor_", max: 8000 },
     { prefix: "secret_access_2fa", max: 3000 },
   ],
 });
