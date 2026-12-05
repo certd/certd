@@ -41,37 +41,6 @@ export class RegisterController extends BaseController {
     return AuditType.login.value;
   }
 
-  private publicMethods(pub: any) {
-    return {
-      username: pub.usernameRegisterEnabled !== false,
-      email: pub.emailRegisterEnabled === true,
-      mobile: pub.mobileRegisterEnabled === true,
-    };
-  }
-
-  /**
-   * 注册页可用性：关闭 / 受邀 token 无效 / 已过期 / 已使用，全部统一返回 closed，
-   * 不暴露 token 具体状态，避免形成枚举 oracle。
-   */
-  @Post("/register/status", { description: Constants.per.guest, summary: "注册可用性" })
-  public async registerStatus(@Body("inviteToken") inviteToken: string, @RequestIP() remoteIp: string) {
-    const pub = await this.sysSettingsService.getPublicSettings();
-    const mode = resolveRegisterMode(pub);
-    this.registerInviteService.assertRateLimit(remoteIp, "status");
-    // 打开注册页时惰性清理“已过期/已禁用且未使用”的邀请链接（服务内 60s 节流）
-    await this.registerInviteService.cleanupInvalid().catch(() => undefined);
-    if (mode === "open") {
-      return this.ok({ mode: "open", canRegister: true, methods: this.publicMethods(pub) });
-    }
-    if (mode === "invite") {
-      const usable = await this.registerInviteService.findUsableByToken(inviteToken);
-      if (usable) {
-        return this.ok({ mode: "invite", canRegister: true, methods: this.publicMethods(pub) });
-      }
-    }
-    return this.ok({ mode: "closed", canRegister: false, methods: { username: false, email: false, mobile: false } });
-  }
-
   @Post("/register", { description: Constants.per.guest, summary: "用户注册" })
   public async register(
     @Body(ALL)

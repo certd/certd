@@ -60,14 +60,6 @@ export async function register(user: RegisterReq): Promise<UserInfoRes> {
   });
 }
 
-/** 注册可用性：关闭/受邀 token 无效统一返回 canRegister=false（不区分原因）。 */
-export async function registerStatus(data: { inviteToken?: string }): Promise<{ mode: string; canRegister: boolean; methods: { username: boolean; email: boolean; mobile: boolean } }> {
-  return await request({
-    url: "/register/status",
-    method: "post",
-    data,
-  });
-}
 export async function forgotPassword(data: ForgotPasswordReq): Promise<any> {
   return await request({
     url: "/forgotPassword",

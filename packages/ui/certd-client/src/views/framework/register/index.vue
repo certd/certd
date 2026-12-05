@@ -118,7 +118,7 @@ import { notification } from "ant-design-vue";
 import CaptchaInput from "/@/components/captcha/captcha-input.vue";
 import { useRouter, useRoute } from "vue-router";
 import { inviteUtils } from "/@/utils/util.invite";
-import { registerStatus } from "/@/store/user/api.user";
+import { loadAllSettings } from "/@/store/settings/api.basic";
 import { useI18n } from "vue-i18n";
 export default defineComponent({
   name: "RegisterPage",
@@ -145,8 +145,8 @@ export default defineComponent({
     const userStore = useUserStore();
     onMounted(async () => {
       try {
-        const res = await registerStatus({ inviteToken });
-        canRegister.value = res?.canRegister === true;
+        const res = await loadAllSettings(inviteToken);
+        canRegister.value = res?.registerStatus?.canRegister === true;
       } catch {
         canRegister.value = false;
       }

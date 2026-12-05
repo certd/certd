@@ -1,10 +1,11 @@
-import { Config, Controller, Get, Inject, Provide } from "@midwayjs/core";
+import { Config, Controller, Get, Inject, Provide, Query, RequestIP } from "@midwayjs/core";
 import { BaseController, Constants, SysHeaderMenus, SysInstallInfo, SysPublicSettings, SysSettingsService, SysSiteEnv, SysSiteInfo, SysSuiteSetting } from "@certd/lib-server";
 import { AppKey, getPlusInfo, isComm } from "@certd/plus-core";
 import { SysInviteCommissionSetting } from "@certd/commercial-core";
 import { cloneDeep } from "lodash-es";
 import { getVersion } from "../../utils/version.js";
 import { http, logger } from "@certd/basic";
+import { RegisterInviteService, resolveRegisterMode } from "../../modules/login/service/register-invite-service.js";
 
 /**
  */
@@ -21,6 +22,9 @@ export class BasicSettingsController extends BaseController {
 
   @Config("agent")
   agentConfig: SysSiteEnv["agent"];
+
+  @Inject()
+  registerInviteService: RegisterInviteService;
 
   public async getSysPublic() {
     return await this.sysSettingsService.getSetting(SysPublicSettings);
@@ -85,9 +89,31 @@ export class BasicSettingsController extends BaseController {
     return this.ok(info);
   }
 
+  private async getRegisterStatus(sysPublic: any, inviteToken?: string, remoteIp?: string) {
+    const mode = resolveRegisterMode(sysPublic);
+    const methods = {
+      username: sysPublic.usernameRegisterEnabled !== false,
+      email: sysPublic.emailRegisterEnabled === true,
+      mobile: sysPublic.mobileRegisterEnabled === true,
+    };
+    if (mode === "open") {
+      return { mode, canRegister: true, methods };
+    }
+    if (mode === "invite" && inviteToken) {
+      this.registerInviteService.assertRateLimit(remoteIp || "unknown", "status");
+      await this.registerInviteService.cleanupInvalid().catch(() => undefined);
+      const usable = await this.registerInviteService.findUsableByToken(inviteToken);
+      if (usable) {
+        return { mode, canRegister: true, methods };
+      }
+    }
+    return { mode, canRegister: false, methods: { username: false, email: false, mobile: false } };
+  }
+
   @Get("/all", { description: Constants.per.guest })
-  async getAllSettings() {
+  async getAllSettings(@Query("inviteToken") inviteToken?: string, @RequestIP() remoteIp?: string) {
     const sysPublic = await this.getSysPublic();
+    const registerStatus = await this.getRegisterStatus(sysPublic, inviteToken, remoteIp);
     const installInfo = await this.getInstallInfo();
     let siteInfo = {};
     if (isComm()) {
@@ -109,6 +135,7 @@ export class BasicSettingsController extends BaseController {
       headerMenus,
       suiteSetting,
       inviteSetting,
+      registerStatus,
       app: {
         time: new Date().getTime(),
         version,
