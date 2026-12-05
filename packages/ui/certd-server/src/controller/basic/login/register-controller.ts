@@ -5,6 +5,7 @@ import { CodeService } from "../../../modules/basic/service/code-service.js";
 import { checkComm, checkPlus } from "@certd/plus-core";
 import { LoginService } from "../../../modules/login/service/login-service.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
+import { RegisterInviteService, resolveRegisterMode } from "../../../modules/login/service/register-invite-service.js";
 
 export type RegisterReq = {
   type: RegisterType;
@@ -17,6 +18,7 @@ export type RegisterReq = {
   validateCode: string;
   captcha: any;
   inviteCode?: string;
+  inviteToken?: string;
 };
 
 /**
@@ -32,6 +34,9 @@ export class RegisterController extends BaseController {
   @Inject()
   sysSettingsService: SysSettingsService;
 
+  @Inject()
+  registerInviteService: RegisterInviteService;
+
   getAuditType(): string {
     return AuditType.login.value;
   }
@@ -42,17 +47,49 @@ export class RegisterController extends BaseController {
     body: RegisterReq,
     @RequestIP() remoteIp: string
   ) {
-    const sysPublicSettings = await this.sysSettingsService.getPublicSettings();
-    if (sysPublicSettings.registerEnabled === false) {
-      throw new Error("当前站点已禁止自助注册功能");
+    const pub = await this.sysSettingsService.getPublicSettings();
+    const mode = resolveRegisterMode(pub);
+    // 限流对所有注册尝试生效（含错误 token），防止暴力枚举
+    this.registerInviteService.assertRateLimit(remoteIp, "register");
+    if (mode === "closed") {
+      throw new Error("未开放注册");
+    }
+    let inviteToken = "";
+    if (mode === "invite") {
+      inviteToken = String(body.inviteToken || "").trim();
+      const usable = await this.registerInviteService.findUsableByToken(inviteToken);
+      if (!usable) {
+        // 与“关闭注册”表现一致，避免区分错误 token / 过期 / 已使用
+        throw new Error("未开放注册");
+      }
     }
 
     if (body.username && ["admin", "certd"].includes(body.username)) {
       throw new Error("用户名不能为保留字");
     }
 
+    const doRegister = async (registerUser: any) => {
+      // 受邀模式下在“创建用户”同一事务内原子消费 token：并发只能成功一次，失败则整体回滚
+      const withTx =
+        mode === "invite"
+          ? async (tx: any) => {
+              const usedUserName = registerUser.username || registerUser.mobile || registerUser.email || "";
+              const ok = await this.registerInviteService.consume({
+                token: inviteToken,
+                usedUserId: registerUser.id,
+                usedUserName,
+                manager: tx,
+              });
+              if (!ok) {
+                throw new Error("未开放注册");
+              }
+            }
+          : undefined;
+      return await this.loginService.register(body.type, registerUser, body.inviteCode, withTx);
+    };
+
     if (body.type === "username") {
-      if (sysPublicSettings.usernameRegisterEnabled === false) {
+      if (pub.usernameRegisterEnabled === false) {
         throw new Error("当前站点已禁止用户名注册功能");
       }
       if (!body.username) {
@@ -64,11 +101,11 @@ export class RegisterController extends BaseController {
         username: body.username,
         password: body.password,
       } as any;
-      const newUser = await this.loginService.register(body.type, registerUser, body.inviteCode);
+      const newUser = await doRegister(registerUser);
       this.auditLog({ userId: newUser.id, username: body.username, content: `用户「${body.username}」注册成功` });
       return this.ok(newUser);
     } else if (body.type === "mobile") {
-      if (sysPublicSettings.mobileRegisterEnabled === false) {
+      if (pub.mobileRegisterEnabled === false) {
         throw new Error("当前站点已禁止手机号注册功能");
       }
       checkComm();
@@ -85,11 +122,11 @@ export class RegisterController extends BaseController {
         mobile: body.mobile,
         password: body.password,
       } as any;
-      const newUser = await this.loginService.register(body.type, registerUser, body.inviteCode);
+      const newUser = await doRegister(registerUser);
       this.auditLog({ userId: newUser.id, username: body.mobile, content: `用户「${body.mobile}」注册成功` });
       return this.ok(newUser);
     } else if (body.type === "email") {
-      if (sysPublicSettings.emailRegisterEnabled === false) {
+      if (pub.emailRegisterEnabled === false) {
         throw new Error("当前站点已禁止Email注册功能");
       }
       checkPlus();
@@ -103,7 +140,7 @@ export class RegisterController extends BaseController {
         email: body.email,
         password: body.password,
       } as any;
-      const newUser = await this.loginService.register(body.type, registerUser, body.inviteCode);
+      const newUser = await doRegister(registerUser);
       this.auditLog({ userId: newUser.id, username: body.email, content: `用户「${body.email}」注册成功` });
       return this.ok(newUser);
     }
