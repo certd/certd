@@ -1,16 +1,19 @@
 import { BaseNotification, IsNotification, NotificationBody, NotificationInput } from "@certd/pipeline";
 
+import { resolveServerChanSendUrl } from "./url.js";
+
 @IsNotification({
   name: "serverchan",
-  title: "Server酱ᵀ",
-  desc: "https://sct.ftqq.com/",
-  i18n: { "en-US": { title: "ServerChan Notification", desc: "Send pipeline notifications using ServerChan." } },
+  title: "Server酱ᵀ / Max",
+  desc: "https://sct.ftqq.com/ | https://doc.max.ft07.com/",
+  i18n: { "en-US": { title: "ServerChan Notification", desc: "Send pipeline notifications using ServerChan (Turbo / 3 / Max)." } },
   needPlus: true,
 })
 export class ServerChanNotification extends BaseNotification {
   @NotificationInput({
     title: "服务地址",
     value: "https://sctapi.ftqq.com",
+    helper: "Turbo 版默认地址；填写 Server酱 Max (scx-...) 或 Server酱³ (sctp...) SendKey 时会自动路由到对应官方接口",
     required: true,
   })
   endpoint = "https://sctapi.ftqq.com";
@@ -18,9 +21,9 @@ export class ServerChanNotification extends BaseNotification {
   @NotificationInput({
     title: "SendKey",
     component: {
-      placeholder: "https://sctapi.ftqq.com/<SENDKEY>.send",
+      placeholder: "SCT... / sctp... / scx-...",
     },
-    helper: "https://sct.ftqq.com/ 微信扫码获取",
+    helper: "支持 Server酱 Turbo (SCT...)、Server酱³ (sctp...) 及 Server酱 Max (scx-...)，区分大小写；[Max 文档](https://doc.max.ft07.com/)",
     required: true,
   })
   sendKey = "";
@@ -57,11 +60,9 @@ export class ServerChanNotification extends BaseNotification {
   skipSslVerify: boolean;
 
   async send(body: NotificationBody) {
-    if (!this.sendKey) {
-      throw new Error("sendKey不能为空");
-    }
+    const url = resolveServerChanSendUrl(this.sendKey, this.endpoint);
     await this.http.request({
-      url: `${this.endpoint}/${this.sendKey}.send`,
+      url,
       method: "POST",
       data: {
         text: body.title,

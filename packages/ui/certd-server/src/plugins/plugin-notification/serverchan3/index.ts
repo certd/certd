@@ -1,18 +1,21 @@
 import { BaseNotification, IsNotification, NotificationBody, NotificationInput } from "@certd/pipeline";
 
+import { resolveServerChan3TargetUrl } from "../serverchan/url.js";
+
 @IsNotification({
   name: "serverchan3",
-  title: "Server酱³",
-  desc: "https://doc.sc3.ft07.com/serverchan3",
-  i18n: { "en-US": { title: "ServerChan 3 Notification", desc: "Send pipeline notifications using ServerChan 3." } },
+  title: "Server酱³ / Max",
+  desc: "https://doc.sc3.ft07.com/serverchan3 | https://doc.max.ft07.com/",
+  i18n: { "en-US": { title: "ServerChan 3 / Max Notification", desc: "Send pipeline notifications using ServerChan 3 or ServerChan Max." } },
   needPlus: true,
 })
 export class ServerChan3Notification extends BaseNotification {
   @NotificationInput({
-    title: "ApiURL",
+    title: "ApiURL / SendKey",
     component: {
-      placeholder: "https://uid.push.ft07.com/send/sendKey.send",
+      placeholder: "SendKey (sctp.../scx-...) 或完整 ApiURL，如 https://uid.max.ft07.com/scx-xxx.send",
     },
+    helper: "支持直接填写 Server酱³ (sctp...) / Server酱 Max (scx-...) SendKey（自动路由，区分大小写），或填写完整 ApiURL；[Max 文档](https://doc.max.ft07.com/)",
     required: true,
   })
   apiURL = "";
@@ -48,11 +51,9 @@ export class ServerChan3Notification extends BaseNotification {
   skipSslVerify: boolean;
 
   async send(body: NotificationBody) {
-    if (!this.apiURL) {
-      throw new Error("sendKey不能为空");
-    }
+    const url = resolveServerChan3TargetUrl(this.apiURL);
     await this.http.request({
-      url: `${this.apiURL}`,
+      url,
       method: "POST",
       data: {
         text: body.title,
