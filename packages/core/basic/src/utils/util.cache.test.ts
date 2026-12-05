@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { AtomicLruCache, LocalCache, SecurityCacheCapacityError, cache, securityCache } from "./util.cache.js";
+import { AtomicLruCache, LocalCache, PartitionedLocalCache, SecurityCacheCapacityError, cache, securityCache } from "./util.cache.js";
 
 describe("AtomicLruCache.take", () => {
   it("一次性取走值并删除，第二次返回undefined", () => {
@@ -77,6 +77,21 @@ describe("LocalCache security state operations", () => {
     store.set("next", 2, 60000);
     assert.equal(store.get("next"), 2);
     assert.equal(store.get("expired"), undefined);
+  });
+
+  it("分区容量互不影响，避免单一状态占满全局额度", () => {
+    const store = new PartitionedLocalCache<number>({
+      defaultMax: 1,
+      clearInterval: 60 * 60 * 1000,
+      partitions: [
+        { prefix: "challenge:", max: 1 },
+        { prefix: "totp:", max: 1 },
+      ],
+    });
+    store.set("challenge:1", 1, 60000);
+    assert.throws(() => store.set("challenge:2", 2, 60000), SecurityCacheCapacityError);
+    store.set("totp:1", 3, 60000);
+    assert.equal(store.get("totp:1"), 3);
   });
 
   it("大量不同key压力下不静默丢失已有安全状态", () => {

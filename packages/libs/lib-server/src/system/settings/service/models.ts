@@ -59,6 +59,8 @@ export class SysPublicSettings extends BaseSettings {
   oauthEnabled?: boolean = false;
   oauthOnly?: boolean = false;
   passkeyEnabled?: boolean = false;
+  // 独立生命周期安全选项：开启后30天未使用的Passkey自动停用，默认关闭避免误锁定
+  passkeyUnusedDisableEnabled?: boolean = false;
   oauthAutoRedirect?: boolean = false;
   oauthAutoRegister?: boolean = false;
   oauthProviders: Record<

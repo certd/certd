@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { logger, securityCache } from "@certd/basic";
 import { PasskeyService } from "./passkey-service.js";
 
-function createService() {
+function createService(opts: { autoDisable?: boolean } = {}) {
   const service = new PasskeyService();
+  service.sysSettingsService = {
+    async getPublicSettings() {
+      return { passkeyUnusedDisableEnabled: opts.autoDisable !== false } as any;
+    },
+  } as any;
   service.getRpInfo = async () => {
     return { rpName: "Certd", rpId: "example.com", origin: "https://example.com" };
   };
@@ -208,7 +213,7 @@ describe("PasskeyService 查看密钥 step-up", () => {
           expectedUserId: 1,
           purpose: "login",
         }),
-      /场景不匹配/
+      /场景不匹配|已过期/
     );
 
     await assert.rejects(
@@ -318,6 +323,42 @@ describe("PasskeyService 30天未使用停用与激活", () => {
     assert.ok(updates[0].where.lastActiveAt, "停用必须复核最近活跃时间");
   });
 
+  it("关闭自动停用选项时不修改或拒绝旧Passkey", async () => {
+    const service = createService({ autoDisable: false });
+    const updates: any[] = [];
+    const oldPasskey = {
+      id: 1,
+      userId: 1,
+      passkeyId: "cred-1",
+      disabled: false,
+      lastUsedAt: Date.now() - 31 * 24 * 60 * 60 * 1000,
+      publicKey: Buffer.from("invalid-key").toString("base64"),
+      counter: 0,
+      transports: null,
+      rpId: "example.com",
+    };
+    (service as any).find = async () => [oldPasskey];
+    (service.repository as any).findOne = async () => oldPasskey;
+    (service.repository as any).update = async (where: any, set: any) => {
+      updates.push({ where, set });
+      return { affected: 1 };
+    };
+
+    await service.autoDisableExpiredPasskeys(1);
+    assert.equal(updates.length, 0);
+
+    securityCache.set("passkey:authentication:secretAccess:no-auto-disable", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    await assert.rejects(
+      () =>
+        service.verifyAuthenticationResponse({ id: "cred-1" }, "no-auto-disable", {} as any, {
+          expectedUserId: 1,
+          purpose: "secretAccess",
+          requireUserVerification: true,
+        }),
+      (e: any) => !/30天|已停用/.test(String(e?.message))
+    );
+  });
+
   it("非法lastActiveAt仍会按原始值条件停用", async () => {
     const service = createService();
     const updates: any[] = [];
@@ -344,7 +385,7 @@ describe("PasskeyService 30天未使用停用与激活", () => {
       transports: null,
       rpId: "example.com",
     });
-    securityCache.set("passkey:authentication:disabled-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    securityCache.set("passkey:authentication:secretAccess:disabled-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
     await assert.rejects(
       () =>
         service.verifyAuthenticationResponse({ id: "cred-1" }, "disabled-passkey", {} as any, {
@@ -374,7 +415,7 @@ describe("PasskeyService 30天未使用停用与激活", () => {
       disabled = true;
       return { affected: 1 } as any;
     };
-    securityCache.set("passkey:authentication:expired-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    securityCache.set("passkey:authentication:secretAccess:expired-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
     await assert.rejects(
       () =>
         service.verifyAuthenticationResponse({ id: "cred-1" }, "expired-passkey", {} as any, {
@@ -536,7 +577,7 @@ describe("PasskeyService 30天未使用停用与激活", () => {
       transports: null,
       rpId: "example.com",
     });
-    securityCache.set("passkey:authentication:reactivated", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    securityCache.set("passkey:authentication:secretAccess:reactivated", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
     await assert.rejects(
       () =>
         service.verifyAuthenticationResponse({ id: "cred-1" }, "reactivated", {} as any, {

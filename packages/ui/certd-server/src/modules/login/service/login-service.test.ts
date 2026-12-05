@@ -239,7 +239,7 @@ describe("LoginService 两步验证 Passkey", () => {
         return { challenge: "challenge-1" };
       },
     } as any;
-    const options: any = await service.generateTwoFactorPasskeyOptions("login-passkey-1", {} as any);
+    const options: any = await service.generateTwoFactorPasskeyOptions("login-passkey-1", { ip: "10.2.0.10" } as any);
     assert.equal(options.challenge, "challenge-1");
     assert.deepEqual(captured, { userId: 11, purpose: "login2fa", userVerification: "required" });
     securityCache.delete("login_2fa_code:login-passkey-1");
@@ -256,7 +256,7 @@ describe("LoginService 两步验证 Passkey", () => {
     } as any;
     service.userService = { async info(id: number) { return { id, username: "u12", status: 1 }; } } as any;
     service.generateToken = async (user: any) => ({ token: "t", expire: 1, userId: user.id, username: user.username }) as any;
-    const token: any = await service.loginByTwoFactorPasskey({ loginId: "login-passkey-2", credential: { id: "c" }, challenge: "ch" }, {} as any);
+    const token: any = await service.loginByTwoFactorPasskey({ loginId: "login-passkey-2", credential: { id: "c" }, challenge: "ch" }, { ip: "10.2.0.10" } as any);
     assert.equal(token.userId, 12);
     assert.deepEqual(verifyOpts, { expectedUserId: 12, purpose: "login2fa", requireUserVerification: true });
     assert.equal(securityCache.get("login_2fa_code:login-passkey-2"), undefined);
@@ -264,7 +264,7 @@ describe("LoginService 两步验证 Passkey", () => {
 
   it("登录会话过期时拒绝", async () => {
     const service = await createPlusService();
-    await assert.rejects(() => service.generateTwoFactorPasskeyOptions("missing-login", {} as any), /超时/);
+    await assert.rejects(() => service.generateTwoFactorPasskeyOptions("missing-login", { ip: "10.2.0.10" } as any), /超时/);
   });
 });
 
@@ -303,8 +303,8 @@ describe("LoginService 两步验证会话原子消费", () => {
       return { token: "t", expire: 1, userId: user.id, username: user.username };
     }) as any;
     const results = await Promise.allSettled([
-      service.loginByTwoFactorPasskey({ loginId, credential: { id: "c1" }, challenge: "ch-1" }, {} as any),
-      service.loginByTwoFactorPasskey({ loginId, credential: { id: "c2" }, challenge: "ch-2" }, {} as any),
+      service.loginByTwoFactorPasskey({ loginId, credential: { id: "c1" }, challenge: "ch-1" }, { ip: "10.2.0.10" } as any),
+      service.loginByTwoFactorPasskey({ loginId, credential: { id: "c2" }, challenge: "ch-2" }, { ip: "10.2.0.10" } as any),
     ]);
     assert.equal(results.filter(item => item.status === "fulfilled").length, 1);
     assert.equal(issued, 1, "最多只能签发一次JWT");
@@ -316,15 +316,15 @@ describe("LoginService 两步验证会话原子消费", () => {
     const loginId = "consumed-passkey-session";
     securityCache.set(`login_2fa_code:${loginId}`, 32, { ttl: 60000 });
     service.passkeyService = { async verifyAuthenticationResponse() {} } as any;
-    await service.loginByTwoFactorPasskey({ loginId, credential: { id: "c1" }, challenge: "ch" }, {} as any);
-    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: { id: "c1" }, challenge: "ch2" }, {} as any), /超时|失效/);
+    await service.loginByTwoFactorPasskey({ loginId, credential: { id: "c1" }, challenge: "ch" }, { ip: "10.2.0.10" } as any);
+    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: { id: "c1" }, challenge: "ch2" }, { ip: "10.2.0.10" } as any), /超时|失效/);
   });
 
   it("Passkey登录关闭时拒绝", async () => {
     const service = await createPlusService();
     service.sysSettingsService = { async getPublicSettings() { return { passkeyEnabled: false } as any; } } as any;
     securityCache.set("login_2fa_code:disabled-passkey", 33, { ttl: 60000 });
-    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId: "disabled-passkey", credential: {}, challenge: "ch" }, {} as any), /未启用Passkey/);
+    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId: "disabled-passkey", credential: {}, challenge: "ch" }, { ip: "10.2.0.10" } as any), /未启用Passkey/);
     securityCache.delete("login_2fa_code:disabled-passkey");
   });
 
@@ -337,7 +337,7 @@ describe("LoginService 两步验证会话原子消费", () => {
       async verifyAuthenticationResponse() {},
     } as any;
     service.generateToken = (LoginService.prototype as any).generateToken;
-    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: { id: "c" }, challenge: "ch" }, {} as any), /禁用/);
+    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: { id: "c" }, challenge: "ch" }, { ip: "10.2.0.10" } as any), /禁用/);
     assert.equal(securityCache.get(`login_2fa_code:${loginId}`), undefined);
   });
 
@@ -376,16 +376,16 @@ describe("LoginService Passkey 主登录站点开关", () => {
 
   it("站点关闭 Passkey 时拒绝生成选项和主登录", async () => {
     const { service, calls } = createService(false);
-    await assert.rejects(() => service.generatePasskeyLoginOptions({} as any), /未启用Passkey/);
-    await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, {} as any), /未启用Passkey/);
+    await assert.rejects(() => service.generatePasskeyLoginOptions({ ip: "10.2.0.10" } as any), /未启用Passkey/);
+    await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, { ip: "10.2.0.10" } as any), /未启用Passkey/);
     assert.deepEqual(calls, []);
   });
 
   it("站点开启 Passkey 时生成选项并完成主登录", async () => {
     const { service, calls } = createService(true);
-    const options: any = await service.generatePasskeyLoginOptions({} as any);
+    const options: any = await service.generatePasskeyLoginOptions({ ip: "10.2.0.10" } as any);
     assert.equal(options.challenge, "ch");
-    const token: any = await service.loginByPasskey({ credential: { id: "c" }, challenge: "ch" }, {} as any);
+    const token: any = await service.loginByPasskey({ credential: { id: "c" }, challenge: "ch" }, { ip: "10.2.0.10" } as any);
     assert.equal(token.userId, 7);
     assert.deepEqual(calls, ["generate", "login"]);
   });
@@ -563,5 +563,29 @@ describe("LoginService 两步验证Passkey限流", () => {
     const fulfilled = results.filter(item => item.status === "fulfilled").length;
     assert.equal(fulfilled <= 60, true);
     assert.equal(results.some(item => item.status === "rejected" && /频繁/.test(String(item.reason?.message))), true);
+  });
+});
+
+describe("LoginService Passkey客户端IP解析", () => {
+  it("只采信可信代理的XFF，非可信来源回退socket IP", () => {
+    const service = new LoginService();
+    (service as any).trustProxyCidrs = ["10.0.0.0/8"];
+
+    const trusted = (service as any).getPasskeyClientKey({
+      req: { socket: { remoteAddress: "10.0.0.2" } },
+      headers: { "x-forwarded-for": "203.0.113.9" },
+    });
+    assert.equal(trusted, "203.0.113.9");
+
+    const untrusted = (service as any).getPasskeyClientKey({
+      req: { socket: { remoteAddress: "203.0.113.9" } },
+      headers: { "x-forwarded-for": "1.2.3.4" },
+    });
+    assert.equal(untrusted, "203.0.113.9");
+  });
+
+  it("无法识别IP时拒绝，不使用全站unknown桶", () => {
+    const service = new LoginService();
+    assert.throws(() => (service as any).getPasskeyClientKey({}), /无法识别客户端IP/);
   });
 });

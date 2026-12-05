@@ -40,6 +40,7 @@ export type SysPublicSetting = {
   smsLoginEnabled?: boolean;
   defaultLoginType?: string;
   passkeyEnabled?: boolean;
+  passkeyUnusedDisableEnabled?: boolean;
   selfServicePasswordRetrievalEnabled?: boolean;
 
   limitUserPipelineCount?: number;

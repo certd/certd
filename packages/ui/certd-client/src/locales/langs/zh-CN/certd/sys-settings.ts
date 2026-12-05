@@ -113,6 +113,8 @@ export default {
   enablePasskey: "启用Passkey登录",
   passkeyHostnameNotSame: "当前域名与主绑定域名不同",
   passkeyEnabledHelper: "1、站点必须启用https \n2、passkey的rpId以主绑定域名为准，当前主域名:{0} \n3、站点域名不能变，否则会导致已注册的passkey失效。",
+  passkeyUnusedDisable: "30天未使用自动停用",
+  passkeyUnusedDisableHelper: "独立安全选项，默认关闭。开启后超过30天未使用的Passkey将自动停用，用户需通过TOTP 2FA重新激活；未开启TOTP的用户可能无法自行恢复。",
   email: {
     templates: "邮件模板",
     templateType: "模板类型",

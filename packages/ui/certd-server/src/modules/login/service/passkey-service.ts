@@ -87,8 +87,16 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     }
   }
 
-  /** 30天未使用的Passkey自动停用；需TOTP 2FA重新激活。 */
+  private async isUnusedDisableEnabled() {
+    const settings: any = await this.sysSettingsService.getPublicSettings();
+    return settings?.passkeyUnusedDisableEnabled === true;
+  }
+
+  /** 30天未使用的Passkey自动停用；默认关闭，需管理员独立开启；开启后需TOTP 2FA重新激活。 */
   async autoDisableExpiredPasskeys(userId: number) {
+    if (!(await this.isUnusedDisableEnabled())) {
+      return;
+    }
     const list = await this.find({ where: { userId, disabled: false } });
     const candidates = list.filter(item => this.isUnusedTooLong(item));
     // 条件更新：仅当记录仍停用可写且生命周期时间未被并发认证/激活推进时才停用
@@ -257,12 +265,14 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       userVerification: opts.userVerification ?? "required", //'required' | 'preferred' | 'discouraged';
     });
 
-    // challenge 必须绑定用户和用途，并一次性使用，防止跨场景重放
+    // challenge 必须绑定用户和用途，并一次性使用，防止跨场景重放；
+    // key中带用途，配合分区限制隔离登录/2FA/查看密钥等场景的容量耗尽影响
+    const purpose = opts.purpose ?? "login";
     securityCache.set(
-      `passkey:authentication:${options.challenge}`,
+      `passkey:authentication:${purpose}:${options.challenge}`,
       {
         userId: opts.userId ?? null,
-        purpose: opts.purpose ?? "login",
+        purpose,
       },
       {
         ttl: 2 * 60 * 1000,
@@ -284,12 +294,12 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       requireUserVerification?: boolean;
     } = {}
   ) {
-    const challengeKey = `passkey:authentication:${challenge}`;
+    const purpose = opts.purpose ?? "login";
+    const challengeKey = `passkey:authentication:${purpose}:${challenge}`;
     const challengeData = securityCache.get(challengeKey);
     if (!challengeData) {
       throw new AuthException("Passkey验证已过期，请重试");
     }
-    const purpose = opts.purpose ?? "login";
     if (challengeData.purpose !== purpose) {
       throw new AuthException("Passkey验证场景不匹配");
     }
@@ -320,7 +330,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     if (passkey.disabled) {
       throw new AuthException("Passkey已停用，请先通过TOTP 2FA验证重新激活");
     }
-    if (this.isUnusedTooLong(passkey)) {
+    if ((await this.isUnusedDisableEnabled()) && this.isUnusedTooLong(passkey)) {
       const where: any = { id: passkey.id, disabled: false };
       where.lastActiveAt = passkey.lastActiveAt == null ? IsNull() : passkey.lastActiveAt;
       await this.repository.update(where, { disabled: true, updateTime: new Date() } as any);

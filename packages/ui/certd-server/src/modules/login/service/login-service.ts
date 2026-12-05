@@ -15,6 +15,7 @@ import { OauthBoundService } from "./oauth-bound-service.js";
 import { PasskeyService } from "./passkey-service.js";
 import { InviteService } from "@certd/commercial-core";
 import { EntityManager } from "typeorm";
+import { resolveClientIp } from "../../acme-server/protocol/acme-access.js";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
 const PASSKEY_LOGIN_MAX_FAILURES = 50;
@@ -36,6 +37,8 @@ export class LoginService {
   codeService: CodeService;
   @Config("auth.jwt")
   private jwt: any;
+  @Config("koa.trustProxyCidrs")
+  private trustProxyCidrs: string[] = ["127.0.0.0/8", "::1/128"];
 
   @Inject()
   sysSettingsService: SysSettingsService;
@@ -377,12 +380,21 @@ export class LoginService {
   }
 
   private getPasskeyClientKey(ctx: any) {
-    return String(ctx?.ip || ctx?.request?.ip || "unknown");
+    // 仅信任TCP来源在trustProxyCidrs内的X-Forwarded-For；其他来源直接使用socket IP
+    const socketIp = ctx?.req?.socket?.remoteAddress || ctx?.request?.socket?.remoteAddress || ctx?.socket?.remoteAddress || ctx?.ip;
+    const xff = ctx?.get?.("x-forwarded-for") || ctx?.headers?.["x-forwarded-for"];
+    const trusted = Array.isArray(this.trustProxyCidrs) && this.trustProxyCidrs.length ? this.trustProxyCidrs : ["127.0.0.0/8", "::1/128"];
+    const ip = resolveClientIp(String(socketIp || ""), xff, trusted);
+    if (!ip) {
+      throw new CommonException("无法识别客户端IP，已拒绝Passkey请求");
+    }
+    return ip;
   }
 
-  private getPasskeyLimitKey(scope: string, ctx: any, userId?: number) {
+  private getPasskeyLimitKey(scope: string, ctx: any, userId?: number, identity?: string) {
     const userPart = userId != null ? `:${userId}` : "";
-    return `passkey_rate:${scope}:${this.getPasskeyClientKey(ctx)}${userPart}`;
+    const identityPart = identity ? `:${String(identity).slice(0, 128)}` : "";
+    return `passkey_rate:${scope}:${this.getPasskeyClientKey(ctx)}${userPart}${identityPart}`;
   }
 
   private assertPasskeyChallengeLimit(scope: string, ctx: any, userId?: number) {
@@ -393,8 +405,8 @@ export class LoginService {
     }
   }
 
-  private async withPasskeyFailureLimit<T>(scope: string, ctx: any, userId: number | undefined, action: () => Promise<T>): Promise<T> {
-    const failKey = this.getPasskeyLimitKey(`${scope}:fail`, ctx, userId);
+  private async withPasskeyFailureLimit<T>(scope: string, ctx: any, userId: number | undefined, action: () => Promise<T>, identity?: string): Promise<T> {
+    const failKey = this.getPasskeyLimitKey(`${scope}:fail`, ctx, userId, identity);
     // 先原子占用尝试次数再执行验证，避免并发请求同时通过get检查后突破上限
     const attempts = securityCache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
     if (attempts > PASSKEY_LOGIN_MAX_FAILURES) {
@@ -418,6 +430,6 @@ export class LoginService {
       const { credential, challenge } = req;
       const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
       return this.generateToken(user);
-    });
+    }, req.credential?.id);
   }
 }

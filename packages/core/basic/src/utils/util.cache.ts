@@ -39,6 +39,7 @@ export const cache = new AtomicLruCache<string, any>({
 });
 
 export class SecurityCacheCapacityError extends Error {
+  code?: number;
   constructor(message = "安全缓存容量已满") {
     super(message);
     this.name = "SecurityCacheCapacityError";
@@ -163,12 +164,95 @@ export class LocalCache<V = any> {
   }
 }
 
+export interface CachePartitionConfig {
+  prefix: string;
+  max: number;
+}
+
+/** 按前缀分区容量，避免单一攻击面耗尽全局安全缓存导致其他认证功能不可用。 */
+export class PartitionedLocalCache<V = any> {
+  private partitions: { prefix: string; store: LocalCache<V> }[];
+  private defaultStore: LocalCache<V>;
+
+  constructor(opts: { partitions: CachePartitionConfig[]; defaultMax: number; clearInterval?: number }) {
+    this.partitions = opts.partitions
+      .map(item => ({
+        prefix: item.prefix,
+        store: new LocalCache<V>({ max: item.max, clearInterval: opts.clearInterval }),
+      }))
+      .sort((a, b) => b.prefix.length - a.prefix.length);
+    this.defaultStore = new LocalCache<V>({ max: opts.defaultMax, clearInterval: opts.clearInterval });
+  }
+
+  private resolve(key: string) {
+    const partition = this.partitions.find(item => key.startsWith(item.prefix));
+    return partition?.store ?? this.defaultStore;
+  }
+
+  get(key: string): V | undefined {
+    return this.resolve(key).get(key);
+  }
+
+  has(key: string): boolean {
+    return this.resolve(key).has(key);
+  }
+
+  set(key: string, value: V, ttl?: number | { ttl?: number }) {
+    this.resolve(key).set(key, value, ttl);
+  }
+
+  delete(key: string): boolean {
+    return this.resolve(key).delete(key);
+  }
+
+  take(key: string): V | undefined {
+    return this.resolve(key).take(key);
+  }
+
+  setIfAbsent(key: string, value: V, ttl?: number | { ttl?: number }): boolean {
+    return this.resolve(key).setIfAbsent(key, value, ttl);
+  }
+
+  increment(key: string, ttl?: number | { ttl?: number }, delta = 1): number {
+    return this.resolve(key).increment(key, ttl, delta);
+  }
+
+  getRemainingTTL(key: string): number {
+    return this.resolve(key).getRemainingTTL(key);
+  }
+
+  clear() {
+    this.partitions.forEach(item => item.store.clear());
+    this.defaultStore.clear();
+  }
+
+  clearExpires() {
+    this.partitions.forEach(item => item.store.clearExpires());
+    this.defaultStore.clearExpires();
+  }
+}
+
 /**
  * 认证安全状态专用存储：
  * - 不参与普通业务 LRU 的容量淘汰，只按 TTL 清理，避免 Challenge/TOTP 防重放/登录会话被提前驱逐。
- * - 达到上限时拒绝新key（SecurityCacheCapacityError），不淘汰仍然有效的认证状态。
+ * - 按用途分区设置上限，满载时拒绝新key（SecurityCacheCapacityError），不淘汰仍然有效的认证状态。
+ * - 分区避免登录失败计数等单一攻击面占满全局容量，导致 Challenge/2FA会话不可用。
  * - 当前为进程内 Map，take/setIfAbsent/increment 的原子性仅在单进程内成立。
  * - 多实例部署时各实例状态不共享，当前版本要求认证服务单实例运行；
  *   共享实现需由 Redis GETDEL/Lua 等提供跨进程原子语义。
  */
-export const securityCache = new LocalCache<any>({ clearInterval: 60 * 1000, max: 50000 });
+export const securityCache = new PartitionedLocalCache<any>({
+  clearInterval: 60 * 1000,
+  defaultMax: 2000,
+  partitions: [
+    { prefix: "passkey:authentication:login:", max: 6000 },
+    { prefix: "passkey:authentication:login2fa:", max: 5000 },
+    { prefix: "passkey:authentication:secretAccess:", max: 3000 },
+    { prefix: "passkey:registration:", max: 3000 },
+    { prefix: "passkey_registration_token:", max: 2000 },
+    { prefix: "passkey_rate:", max: 8000 },
+    { prefix: "login_", max: 9000 },
+    { prefix: "two_factor_", max: 9000 },
+    { prefix: "secret_access_2fa", max: 3000 },
+  ],
+});
