@@ -391,19 +391,6 @@ describe("LoginService Passkey 主登录站点开关", () => {
   });
 });
 
-describe("LoginService 登录失败IP总量桶", () => {
-  it("同一IP大量不同身份达到上限后拒绝且不再创建身份key", () => {
-    const service = new LoginService();
-    (service as any).trustProxyCidrs = ["10.0.0.0/8"];
-    const ctx = { req: { socket: { remoteAddress: "10.3.0.1" } } };
-    for (let i = 0; i < 100; i++) {
-      assert.throws(() => service.addErrorTimes(`identity-${i}`, "bad", undefined, ctx));
-    }
-    assert.throws(() => service.addErrorTimes("identity-overflow", "bad", undefined, ctx), /登录失败次数过多/);
-    assert.equal(securityCache.get("login_fail:error:identity-overflow"), undefined);
-  });
-});
-
 describe("LoginService Passkey主登录限流", () => {
   function createService() {
     const service = new LoginService();

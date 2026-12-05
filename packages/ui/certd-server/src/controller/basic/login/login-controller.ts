@@ -38,7 +38,7 @@ export class LoginController extends BaseController {
       await this.captchaService.doValidate({ form: body.captcha, must: false, captchaAddonId: settings.captchaAddonId, req: { remoteIp } });
     }
     try {
-      const token = await this.loginService.loginByPassword(body, this.ctx);
+      const token = await this.loginService.loginByPassword(body);
       this.writeTokenCookie(token);
       this.auditLog({ userId: token.userId, username: token.username, content: `用户「${body.username}」登录成功` });
       return this.ok(token);
@@ -63,16 +63,13 @@ export class LoginController extends BaseController {
     checkComm();
 
     try {
-      const token = await this.loginService.loginBySmsCode(
-        {
-          phoneCode: body.phoneCode,
-          mobile: body.mobile,
-          smsCode: body.smsCode,
-          randomStr: body.randomStr,
-          inviteCode: body.inviteCode,
-        },
-        this.ctx
-      );
+      const token = await this.loginService.loginBySmsCode({
+        phoneCode: body.phoneCode,
+        mobile: body.mobile,
+        smsCode: body.smsCode,
+        randomStr: body.randomStr,
+        inviteCode: body.inviteCode,
+      });
 
       this.writeTokenCookie(token);
       this.auditLog({ userId: token.userId, username: token.username, content: `用户「${body.mobile}」短信登录成功` });
