@@ -25,6 +25,42 @@ export function bufferToBase64Url(value: ArrayBuffer | Uint8Array) {
  * 认证结果必须显式转成 JSON 再提交：PublicKeyCredential 的属性在原型上，
  * 旧浏览器直接 JSON.stringify 会得到空对象。新浏览器优先使用标准 toJSON()。
  */
+/** 服务端注册选项只转换Base64URL字段，其余策略原样交给浏览器。 */
+export function buildPasskeyRegistrationPublicKey(options: any) {
+  return {
+    ...options,
+    challenge: base64UrlToUint8Array(options.challenge),
+    user: {
+      ...options.user,
+      id: base64UrlToUint8Array(options.user.id),
+    },
+    excludeCredentials: (options.excludeCredentials || []).map((item: any) => ({
+      ...item,
+      id: base64UrlToUint8Array(item.id),
+    })),
+  };
+}
+
+/** 认证选项保持服务端的userVerification等策略，仅转换凭证ID。 */
+export function buildPasskeyAuthenticationPublicKey(options: any) {
+  const publicKey: any = {
+    challenge: base64UrlToUint8Array(options.challenge),
+    rpId: options.rpId,
+    allowCredentials: (options.allowCredentials || []).map((item: any) => ({
+      ...item,
+      id: base64UrlToUint8Array(item.id),
+    })),
+    timeout: options.timeout || 60000,
+  };
+  if (options.userVerification) {
+    publicKey.userVerification = options.userVerification;
+  }
+  if (options.extensions) {
+    publicKey.extensions = options.extensions;
+  }
+  return publicKey;
+}
+
 export function serializePasskeyAuthenticationCredential(credential: any) {
   if (!credential) {
     return credential;

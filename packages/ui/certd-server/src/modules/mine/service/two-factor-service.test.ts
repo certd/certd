@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import esmock from "esmock";
 
-async function createService(opts: { enabled?: boolean; validCode?: string } = {}) {
+async function createService(opts: { enabled?: boolean; verified?: boolean; secret?: string | null; validCode?: string } = {}) {
   const { TwoFactorService } = await esmock("./two-factor-service.js", {
     "@certd/pipeline": {
       async importRuntime() {
@@ -22,7 +22,11 @@ async function createService(opts: { enabled?: boolean; validCode?: string } = {
   service.userSettingsService = {
     async getSetting() {
       return {
-        authenticator: { enabled: opts.enabled !== false, verified: opts.enabled !== false, secret: "secret" },
+        authenticator: {
+          enabled: opts.enabled !== false,
+          verified: opts.verified !== false,
+          secret: opts.secret === undefined ? "secret" : opts.secret,
+        },
       };
     },
     async saveSetting() {},
@@ -64,6 +68,24 @@ describe("TwoFactorService OTP安全校验", () => {
   it("未开启TOTP时拒绝作为Passkey管理二次认证", async () => {
     const service = await createService({ enabled: false });
     await assert.rejects(() => service.assertAuthenticatorEnabled(203), /请先开启并验证TOTP 2FA/);
+  });
+
+  it("正式认证必须同时满足enabled、verified和secret", async () => {
+    const cases = [
+      { enabled: false, verified: false, secret: null },
+      { enabled: false, verified: true, secret: "secret" },
+      { enabled: true, verified: false, secret: "secret" },
+      { enabled: true, verified: true, secret: null },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const service = await createService(item);
+      await assert.rejects(() => service.verifyAuthenticatorCode(300 + index, "123456"), /请先开启并验证TOTP 2FA/);
+    }
+  });
+
+  it("enabled、verified和secret齐全时允许继续验证", async () => {
+    const service = await createService({ enabled: true, verified: true, secret: "secret", validCode: "112233" });
+    await service.verifyAuthenticatorCode(310, "112233");
   });
 
   it("保存TOTP时同样受失败锁定与重放保护", async () => {

@@ -107,7 +107,7 @@ import { useI18n } from "/@/locales";
 import { LanguageToggle } from "/@/vben/layouts";
 import CaptchaInput from "/@/components/captcha/captcha-input.vue";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
-import { base64UrlToUint8Array, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 import { useRoute } from "vue-router";
 import OauthFooter from "/@/views/framework/oauth/oauth-footer.vue";
 import * as oauthApi from "../oauth/api";
@@ -231,16 +231,7 @@ const handleTwoFactorPasskeyLogin = async () => {
   try {
     const options: any = await UserApi.generateTwoFactorPasskeyAuthentication({ loginId: twoFactor.loginId });
     const credential = await (navigator.credentials as any).get({
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rpId: options.rpId,
-        allowCredentials: (options.allowCredentials || []).map((item: any) => ({
-          ...item,
-          id: base64UrlToUint8Array(item.id),
-        })),
-        timeout: options.timeout || 60000,
-        userVerification: "required",
-      },
+      publicKey: buildPasskeyAuthenticationPublicKey(options),
     });
     if (!credential) {
       throw new Error("Passkey验证已取消");

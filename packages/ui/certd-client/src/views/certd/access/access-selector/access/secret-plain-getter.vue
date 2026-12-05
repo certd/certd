@@ -8,7 +8,7 @@ import { computed, inject, ref } from "vue";
 import { notification } from "ant-design-vue";
 import { useFormDialog } from "/@/use/use-dialog";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
-import { base64UrlToUint8Array, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 defineOptions({
   name: "SecretPlainGetter",
 });
@@ -48,16 +48,7 @@ async function handlePasskeyVerify() {
   try {
     const options = await accessApi.GeneratePasskeyAuthentication();
     const credential = await (navigator.credentials as any).get({
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rpId: options.rpId,
-        allowCredentials: (options.allowCredentials || []).map((credential: any) => ({
-          ...credential,
-          id: base64UrlToUint8Array(credential.id),
-        })),
-        timeout: options.timeout || 60000,
-        userVerification: "required",
-      },
+      publicKey: buildPasskeyAuthenticationPublicKey(options),
     });
     if (!credential) {
       throw new Error("Passkey 验证已取消");

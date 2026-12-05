@@ -1,4 +1,4 @@
-import { cache, logger } from "@certd/basic";
+import { logger, securityCache } from "@certd/basic";
 import { AuthException, BaseService, SysInstallInfo, SysSettingsService, SysSiteInfo } from "@certd/lib-server";
 import { isComm } from "@certd/plus-core";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
@@ -25,14 +25,66 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     return this.repository;
   }
 
-  private resolveLastActiveAt(passkey: any): number {
-    const updateTime = passkey.updateTime ? new Date(passkey.updateTime).getTime() : 0;
-    return Number(passkey.lastActiveAt || passkey.lastUsedAt || updateTime || passkey.registeredAt || (passkey.createTime ? new Date(passkey.createTime).getTime() : 0)) || 0;
+  private parseTimestamp(value: any): number | null {
+    if (value == null || value === "") {
+      return null;
+    }
+    let time: number;
+    if (value instanceof Date) {
+      time = value.getTime();
+    } else {
+      const numeric = Number(value);
+      if (Number.isFinite(numeric)) {
+        time = numeric;
+      } else {
+        time = new Date(value).getTime();
+      }
+    }
+    if (!Number.isFinite(time) || time <= 0) {
+      return null;
+    }
+    // 未来时间视为异常，避免错误数据让Passkey永久绕过自动停用
+    if (time > Date.now() + 5 * 60 * 1000) {
+      return null;
+    }
+    return time;
+  }
+
+  /** 活跃时间只取生命周期字段，不使用普通updateTime，避免普通更新刷新活跃时间。 */
+  private resolveLastActiveAt(passkey: any): number | null {
+    const candidates = [passkey.lastActiveAt, passkey.lastUsedAt, passkey.registeredAt, passkey.createTime];
+    for (const item of candidates) {
+      const time = this.parseTimestamp(item);
+      if (time != null) {
+        return time;
+      }
+    }
+    return null;
   }
 
   private isUnusedTooLong(passkey: any): boolean {
     const last = this.resolveLastActiveAt(passkey);
-    return last > 0 && Date.now() - last > PASSKEY_UNUSED_TTL_MS;
+    // 时间字段全部无效时fail-closed，按未使用超期处理
+    if (last == null) {
+      return true;
+    }
+    return Date.now() - last > PASSKEY_UNUSED_TTL_MS;
+  }
+
+  private parseTransports(value: string | null | undefined): string[] | undefined {
+    if (!value) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(value);
+      if (!Array.isArray(parsed)) {
+        return undefined;
+      }
+      const transports = parsed.filter((item: any) => typeof item === "string");
+      return transports.length > 0 ? transports : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** 30天未使用的Passkey自动停用；需TOTP 2FA重新激活。 */
@@ -42,8 +94,8 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     // 条件更新：仅当记录仍停用可写且生命周期时间未被并发认证/激活推进时才停用
     for (const item of candidates) {
       const where: any = { id: item.id, disabled: false };
-      const activeAt = Number(item.lastActiveAt);
-      where.lastActiveAt = activeAt > 0 ? activeAt : IsNull();
+      // 使用原始值做并发条件：非法字符串也要能命中并停用，不能因Number转换失败跳过
+      where.lastActiveAt = item.lastActiveAt == null ? IsNull() : item.lastActiveAt;
       await this.repository.update(where, { disabled: true, updateTime: new Date() } as any);
     }
   }
@@ -93,12 +145,9 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
         id: item.passkeyId,
         type: "public-key",
       };
-      if (item.transports) {
-        try {
-          descriptor.transports = JSON.parse(item.transports);
-        } catch {
-          // 历史脏数据不影响注册流程
-        }
+      const transports = this.parseTransports(item.transports);
+      if (transports) {
+        descriptor.transports = transports;
       }
       return descriptor;
     });
@@ -120,8 +169,8 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
         requireResidentKey: false,
       },
     });
-    logger.info("[passkey] 注册选项:", JSON.stringify(options));
-    cache.set(`passkey:registration:${options.challenge}`, userId, {
+    logger.info(`[passkey] 生成注册选项 userId=${userId} rpId=${rpId}`);
+    securityCache.set(`passkey:registration:${options.challenge}`, userId, {
       ttl: 5 * 60 * 1000,
     });
 
@@ -131,14 +180,14 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
   }
 
   async verifyRegistrationResponse(userId: number, response: any, challenge: string, ctx: any) {
-    const storedUserId = cache.get(`passkey:registration:${challenge}`);
+    const storedUserId = securityCache.get(`passkey:registration:${challenge}`);
     if (!storedUserId) {
       throw new AuthException("注册验证已过期，请重新发起");
     }
     if (storedUserId !== userId) {
       throw new AuthException("注册验证失败");
     }
-    const consumedUserId = cache.take(`passkey:registration:${challenge}`);
+    const consumedUserId = securityCache.take(`passkey:registration:${challenge}`);
     if (consumedUserId == null || consumedUserId !== userId) {
       throw new AuthException("注册验证已过期，请重新发起");
     }
@@ -157,9 +206,8 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     try {
       verification = await verifyRegistrationResponse(verifyReq);
     } catch (error) {
-      // 后端验证时
-      logger.error("[passkey] 注册验证失败:", JSON.stringify(verifyReq));
-      throw new AuthException(`注册验证失败:${error.message || error}`);
+      logger.error(`[passkey] 注册验证失败 userId=${userId} credentialId=${response?.id || "-"} error=${error?.name || "Error"} message=${error?.message || error}`);
+      throw new AuthException(`注册验证失败:${error?.message || error}`);
     }
     if (!verification.verified) {
       throw new AuthException("注册验证失败");
@@ -194,8 +242,9 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       });
       for (const passkey of passkeys) {
         const credential: any = { id: passkey.passkeyId, type: "public-key" };
-        if (passkey.transports) {
-          credential.transports = JSON.parse(passkey.transports);
+        const transports = this.parseTransports(passkey.transports);
+        if (transports) {
+          credential.transports = transports;
         }
         allowCredentials.push(credential);
       }
@@ -209,7 +258,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     });
 
     // challenge 必须绑定用户和用途，并一次性使用，防止跨场景重放
-    cache.set(
+    securityCache.set(
       `passkey:authentication:${options.challenge}`,
       {
         userId: opts.userId ?? null,
@@ -236,7 +285,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     } = {}
   ) {
     const challengeKey = `passkey:authentication:${challenge}`;
-    const challengeData = cache.get(challengeKey);
+    const challengeData = securityCache.get(challengeKey);
     if (!challengeData) {
       throw new AuthException("Passkey验证已过期，请重试");
     }
@@ -248,8 +297,8 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       throw new AuthException("Passkey验证用户不匹配");
     }
     // 校验绑定关系后原子take：同一challenge在同一进程内最多被一个请求消费（不依赖先GET后DELETE）
-    // 注意：当前cache为进程内LRU；多实例部署需共享缓存提供GETDEL/Lua等跨进程原子消费
-    const consumed = cache.take(challengeKey);
+    // securityCache为进程内安全状态存储；多实例部署不共享，需共享缓存提供GETDEL/Lua等跨进程原子消费
+    const consumed = securityCache.take(challengeKey);
     if (!consumed) {
       throw new AuthException("Passkey验证已过期，请重试");
     }
@@ -273,8 +322,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     }
     if (this.isUnusedTooLong(passkey)) {
       const where: any = { id: passkey.id, disabled: false };
-      const activeAt = Number(passkey.lastActiveAt);
-      where.lastActiveAt = activeAt > 0 ? activeAt : IsNull();
+      where.lastActiveAt = passkey.lastActiveAt == null ? IsNull() : passkey.lastActiveAt;
       await this.repository.update(where, { disabled: true, updateTime: new Date() } as any);
       throw new AuthException("Passkey超过30天未使用已自动停用，请先通过TOTP 2FA验证重新激活");
     }
@@ -368,10 +416,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
 
   /** TOTP验证通过后重新激活已停用Passkey。 */
   async reactivatePasskey(userId: number, passkeyId: number) {
-    const updated = await this.repository.update(
-      { id: passkeyId, userId, disabled: true },
-      { disabled: false, lastActiveAt: Date.now(), updateTime: new Date() } as any
-    );
+    const updated = await this.repository.update({ id: passkeyId, userId, disabled: true }, { disabled: false, lastActiveAt: Date.now(), updateTime: new Date() } as any);
     if (!updated.affected) {
       throw new AuthException("Passkey不存在或当前状态不可激活");
     }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { AtomicLruCache } from "./util.cache.js";
+import { AtomicLruCache, LocalCache, cache, securityCache } from "./util.cache.js";
 
 describe("AtomicLruCache.take", () => {
   it("一次性取走值并删除，第二次返回undefined", () => {
@@ -34,5 +34,31 @@ describe("AtomicLruCache atomic operations", () => {
       cache.increment("f", { ttl: 60000 });
     }
     assert.equal(cache.get("f"), 5);
+  });
+});
+
+describe("LocalCache security state operations", () => {
+  it("take、setIfAbsent、increment 保持单进程原子语义", () => {
+    const store = new LocalCache<any>();
+    assert.equal(store.setIfAbsent("code", 1, 60000), true);
+    assert.equal(store.setIfAbsent("code", 2, 60000), false);
+    assert.equal(store.take("code"), 1);
+    assert.equal(store.take("code"), undefined);
+
+    for (let i = 0; i < 5; i++) {
+      store.increment("fail", 60000);
+    }
+    assert.equal(store.get("fail"), 5);
+    assert.ok(store.getRemainingTTL("fail") > 0);
+  });
+
+  it("普通LRU容量淘汰不会删除安全状态", () => {
+    securityCache.set("unit:security-state", "challenge", 60000);
+    for (let i = 0; i < 1100; i++) {
+      cache.set(`unit:business-cache:${i}`, i, { ttl: 60000 });
+    }
+    assert.equal(securityCache.get("unit:security-state"), "challenge");
+    assert.equal(cache.get("unit:business-cache:0"), undefined, "普通缓存应已发生容量淘汰");
+    securityCache.delete("unit:security-state");
   });
 });

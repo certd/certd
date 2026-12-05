@@ -120,7 +120,11 @@
                     </span>
                     <span class="meta-item flex items-center">
                       <fs-icon icon="ion:time-outline" class="meta-icon" />
-                      最近使用：<fs-time-humanize :model-value="passkey.lastUsedAt || passkey.updateTime" />
+                      最近使用：
+                      <template v-if="passkey.lastUsedAt">
+                        <fs-time-humanize :model-value="passkey.lastUsedAt" />
+                      </template>
+                      <template v-else>从未使用</template>
                     </span>
                   </div>
                 </div>
@@ -174,7 +178,7 @@ import { useRouter } from "vue-router";
 import { useUserStore } from "/@/store/user";
 import { useFormDialog } from "/@/use/use-dialog";
 import { TwoFactorSettingsGet } from "./security/api";
-import { base64UrlToUint8Array, bufferToBase64Url, isPasskeyCancelledError } from "/@/utils/util.passkey";
+import { buildPasskeyRegistrationPublicKey, bufferToBase64Url, isPasskeyCancelledError } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 
@@ -387,22 +391,7 @@ async function doRegisterPasskey(deviceName: string, verifyCode: string): Promis
     const options = res;
     const verifyToken = res.verifyToken;
 
-    const publicKey = {
-      challenge: base64UrlToUint8Array(options.challenge),
-      rp: options.rp,
-      pubKeyCredParams: options.pubKeyCredParams,
-      timeout: options.timeout || 60000,
-      user: {
-        id: base64UrlToUint8Array(options.user.id),
-        name: options.user.name,
-        displayName: options.user.displayName,
-      },
-      authenticatorSelection: {
-        residentKey: "required",
-        requireResidentKey: true,
-        userVerification: "required",
-      },
-    };
+    const publicKey = buildPasskeyRegistrationPublicKey(options);
     const credential = await (navigator.credentials as any).create({
       publicKey,
     });

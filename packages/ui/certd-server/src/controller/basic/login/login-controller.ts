@@ -154,7 +154,8 @@ export class LoginController extends BaseController {
       this.auditLog({ userId: token.userId, username: token.username, content: `用户「${token.username}」Passkey登录成功` });
       return this.ok(token);
     } catch (err: any) {
-      this.auditLog({ userId: err.userId, username: body.credential, content: `用户「${body.credential}」Passkey登录失败：${err.message}` });
+      const credentialId = body?.credential?.id || "-";
+      this.auditLog({ userId: err.userId, username: credentialId, content: `Passkey登录失败 credentialId=${credentialId}：${err.message}` });
       throw err;
     }
   }

@@ -5,7 +5,7 @@ import { UserService } from "../../../modules/sys/authority/service/user-service
 import { TwoFactorService } from "../../../modules/mine/service/two-factor-service.js";
 import { ApiTags } from "@midwayjs/swagger";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
-import { cache, utils } from "@certd/basic";
+import { securityCache, utils } from "@certd/basic";
 
 @Provide()
 @Controller("/api/mine/passkey")
@@ -42,7 +42,7 @@ export class MinePasskeyController extends BaseController {
 
     const options = await this.passkeyService.generateRegistrationOptions(userId, user.username, remoteIp, this.ctx);
     const verifyToken = utils.id.simpleNanoId(32);
-    cache.set(`passkey_registration_token:${verifyToken}`, userId, { ttl: 5 * 60 * 1000 });
+    securityCache.set(`passkey_registration_token:${verifyToken}`, userId, { ttl: 5 * 60 * 1000 });
 
     return this.ok({
       ...options,
@@ -54,7 +54,7 @@ export class MinePasskeyController extends BaseController {
     if (!verifyToken) {
       throw new Error("注册前必须完成TOTP 2FA验证");
     }
-    const tokenUserId = cache.take(`passkey_registration_token:${verifyToken}`);
+    const tokenUserId = securityCache.take(`passkey_registration_token:${verifyToken}`);
     if (tokenUserId == null || Number(tokenUserId) !== Number(userId)) {
       throw new Error("注册验证已过期，请重新完成TOTP 2FA验证");
     }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cache } from "@certd/basic";
+import { logger, securityCache } from "@certd/basic";
 import { PasskeyService } from "./passkey-service.js";
 
 function createService() {
@@ -8,7 +8,7 @@ function createService() {
     return { rpName: "Certd", rpId: "example.com", origin: "https://example.com" };
   };
   (service as any).find = async () => {
-    return [{ passkeyId: "cred-1", transports: null }];
+    return [{ passkeyId: "cred-1", transports: null, lastActiveAt: Date.now() }];
   };
   service.repository = {
     async findOne(opts: any) {
@@ -58,10 +58,30 @@ describe("PasskeyService 默认安全策略", () => {
         return { nickName: "nick" };
       },
     } as any;
-    (service as any).find = async () => [{ passkeyId: "cred-1", transports: '["usb","nfc"]' }];
+    (service as any).find = async () => [{ passkeyId: "cred-1", transports: '["usb","nfc"]', lastActiveAt: Date.now() }];
 
     const registration: any = await service.generateRegistrationOptions(1, "alice", "127.0.0.1", {} as any);
     assert.deepEqual(registration.excludeCredentials, [{ id: "cred-1", type: "public-key", transports: ["usb", "nfc"] }]);
+  });
+
+  it("非法transports不会阻断注册或认证选项", async () => {
+    const service = createService();
+    service.userService = {
+      async info() {
+        return { nickName: "nick" };
+      },
+    } as any;
+    (service as any).find = async () => [{ passkeyId: "cred-1", transports: "{bad-json", lastActiveAt: Date.now() }];
+
+    const registration: any = await service.generateRegistrationOptions(1, "alice", "127.0.0.1", {} as any);
+    assert.deepEqual(registration.excludeCredentials, [{ id: "cred-1", type: "public-key" }]);
+
+    const authentication: any = await service.generateAuthenticationOptions({} as any, {
+      userId: 1,
+      purpose: "secretAccess",
+      userVerification: "required",
+    });
+    assert.deepEqual(authentication.allowCredentials, [{ id: "cred-1", type: "public-key" }]);
   });
 
   it("rpId和origin优先使用站点绑定地址，避免被请求头改写", async () => {
@@ -80,6 +100,33 @@ describe("PasskeyService 默认安全策略", () => {
     assert.equal(info.origin, "https://cert.example.com:8443");
   });
 
+  it("注册验证异常日志不输出完整认证材料", async () => {
+    const service = createService();
+    const originalError = logger.error;
+    const logs: string[] = [];
+    (logger as any).error = (...args: any[]) => logs.push(args.map(String).join(" "));
+    try {
+      securityCache.set("passkey:registration:log-safe", 1, { ttl: 60000 });
+      await assert.rejects(
+        () =>
+          service.verifyRegistrationResponse(
+            1,
+            { id: "cred-log", attestationObject: "SENSITIVE_ATTESTATION", clientDataJSON: "SENSITIVE_CLIENT_DATA" },
+            "log-safe",
+            {} as any
+          ),
+        /注册验证失败/
+      );
+    } finally {
+      (logger as any).error = originalError;
+    }
+    const joined = logs.join("\n");
+    assert.equal(joined.includes("SENSITIVE_ATTESTATION"), false);
+    assert.equal(joined.includes("SENSITIVE_CLIENT_DATA"), false);
+    assert.equal(joined.includes("log-safe"), false);
+    assert.equal(joined.includes("cred-log"), true);
+  });
+
   it("未配置站点绑定地址时回退请求来源", async () => {
     const service = new PasskeyService();
     service.sysSettingsService = {
@@ -94,6 +141,46 @@ describe("PasskeyService 默认安全策略", () => {
     } as any);
     assert.equal(info.rpId, "cert.example.com");
     assert.equal(info.origin, "https://cert.example.com");
+  });
+});
+
+describe("PasskeyService 活跃时间兼容", () => {
+  it("按lastActiveAt、lastUsedAt、registeredAt、createTime优先级取值", () => {
+    const service = createService();
+    const resolved = (service as any).resolveLastActiveAt({
+      lastActiveAt: 1000,
+      lastUsedAt: 2000,
+      registeredAt: 3000,
+      createTime: new Date(4000),
+    });
+    assert.equal(resolved, 1000);
+  });
+
+  it("普通updateTime不会刷新活跃时间", () => {
+    const service = createService();
+    const old = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const expired = (service as any).isUnusedTooLong({
+      updateTime: Date.now(),
+      lastActiveAt: null,
+      lastUsedAt: null,
+      registeredAt: old,
+    });
+    assert.equal(expired, true);
+  });
+
+  it("未来时间视为异常并回退到合法历史时间", () => {
+    const service = createService();
+    const old = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const future = Date.now() + 60 * 60 * 1000;
+    const resolved = (service as any).resolveLastActiveAt({ lastActiveAt: future, lastUsedAt: old });
+    assert.equal(resolved, old);
+    assert.equal((service as any).isUnusedTooLong({ lastActiveAt: future, lastUsedAt: old }), true);
+  });
+
+  it("全部时间非法时fail-closed", () => {
+    const service = createService();
+    assert.equal((service as any).resolveLastActiveAt({ lastActiveAt: "bad", lastUsedAt: -1, registeredAt: "x" }), null);
+    assert.equal((service as any).isUnusedTooLong({ lastActiveAt: "bad", lastUsedAt: -1, registeredAt: "x" }), true);
   });
 });
 
@@ -180,7 +267,7 @@ describe("PasskeyService challenge 一次性消费与绑定", () => {
 
   it("同一注册challenge并发消费最多一个请求能继续", async () => {
     const service = createService();
-    cache.set("passkey:registration:concurrent-reg", 1, { ttl: 60000 });
+    securityCache.set("passkey:registration:concurrent-reg", 1, { ttl: 60000 });
     const results = await Promise.allSettled([
       service.verifyRegistrationResponse(1, {}, "concurrent-reg", {} as any),
       service.verifyRegistrationResponse(1, {}, "concurrent-reg", {} as any),
@@ -226,6 +313,20 @@ describe("PasskeyService 30天未使用停用与激活", () => {
     assert.ok(updates[0].where.lastActiveAt, "停用必须复核最近活跃时间");
   });
 
+  it("非法lastActiveAt仍会按原始值条件停用", async () => {
+    const service = createService();
+    const updates: any[] = [];
+    (service as any).find = async () => [{ id: 1, userId: 1, disabled: false, lastActiveAt: "bad-time", registeredAt: Date.now() - 31 * DAY }];
+    (service as any).repository.update = async (where: any, set: any) => {
+      updates.push({ where, set });
+      return { affected: 1 };
+    };
+    await service.autoDisableExpiredPasskeys(1);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].where.lastActiveAt, "bad-time");
+    assert.equal(updates[0].set.disabled, true);
+  });
+
   it("停用的Passkey不能用于认证", async () => {
     const service = createService();
     (service.repository as any).findOne = async () => ({
@@ -238,7 +339,7 @@ describe("PasskeyService 30天未使用停用与激活", () => {
       transports: null,
       rpId: "example.com",
     });
-    cache.set("passkey:authentication:disabled-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    securityCache.set("passkey:authentication:disabled-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
     await assert.rejects(
       () =>
         service.verifyAuthenticationResponse({ id: "cred-1" }, "disabled-passkey", {} as any, {
@@ -268,7 +369,7 @@ describe("PasskeyService 30天未使用停用与激活", () => {
       disabled = true;
       return { affected: 1 } as any;
     };
-    cache.set("passkey:authentication:expired-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    securityCache.set("passkey:authentication:expired-passkey", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
     await assert.rejects(
       () =>
         service.verifyAuthenticationResponse({ id: "cred-1" }, "expired-passkey", {} as any, {
@@ -392,7 +493,7 @@ describe("PasskeyService 30天未使用停用与激活", () => {
       transports: null,
       rpId: "example.com",
     });
-    cache.set("passkey:authentication:reactivated", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
+    securityCache.set("passkey:authentication:reactivated", { userId: 1, purpose: "secretAccess" }, { ttl: 60000 });
     await assert.rejects(
       () =>
         service.verifyAuthenticationResponse({ id: "cred-1" }, "reactivated", {} as any, {

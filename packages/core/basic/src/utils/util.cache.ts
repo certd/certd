@@ -66,12 +66,65 @@ export class LocalCache<V = any> {
     return entry.value;
   }
 
-  set(key: string, value: V, ttl = 300000) {
+  has(key: string): boolean {
+    return this.get(key) !== undefined;
+  }
+
+  private resolveTtl(ttl?: number | { ttl?: number }) {
+    if (typeof ttl === "number") {
+      return ttl;
+    }
+    return ttl?.ttl ?? 300000;
+  }
+
+  set(key: string, value: V, ttl?: number | { ttl?: number }) {
     // 默认5分钟 (300000毫秒)
     this.cache.set(key, {
       value,
-      expiresAt: Date.now() + ttl,
+      expiresAt: Date.now() + this.resolveTtl(ttl),
     });
+  }
+
+  delete(key: string): boolean {
+    return this.cache.delete(key);
+  }
+
+  /** 同步 get+delete：同一进程内最多一个调用取得值。 */
+  take(key: string): V | undefined {
+    const value = this.get(key);
+    if (value !== undefined) {
+      this.cache.delete(key);
+    }
+    return value;
+  }
+
+  /** 同步 compare-and-set：同一进程内最多一个调用成功。 */
+  setIfAbsent(key: string, value: V, ttl?: number | { ttl?: number }): boolean {
+    if (this.has(key)) {
+      return false;
+    }
+    this.set(key, value, ttl);
+    return true;
+  }
+
+  /** 同步原子自增，返回值包含本次增量。 */
+  increment(key: string, ttl?: number | { ttl?: number }, delta = 1): number {
+    const next = Number(this.get(key) || 0) + delta;
+    this.set(key, next as unknown as V, ttl);
+    return next;
+  }
+
+  getRemainingTTL(key: string): number {
+    const entry = this.cache.get(key);
+    if (!entry) {
+      return 0;
+    }
+    const remaining = entry.expiresAt - Date.now();
+    if (remaining <= 0) {
+      this.cache.delete(key);
+      return 0;
+    }
+    return remaining;
   }
 
   clear() {
@@ -86,3 +139,12 @@ export class LocalCache<V = any> {
     }
   }
 }
+
+/**
+ * 认证安全状态专用存储：
+ * - 不参与普通业务 LRU 的容量淘汰，只按 TTL 清理，避免 Challenge/TOTP 防重放/登录会话被提前驱逐。
+ * - 当前为进程内 Map，take/setIfAbsent/increment 的原子性仅在单进程内成立。
+ * - 多实例部署时各实例状态不共享，必须使用粘滞会话或确认单实例部署；
+ *   共享实现需由 Redis GETDEL/Lua 等提供跨进程原子语义。
+ */
+export const securityCache = new LocalCache<any>({ clearInterval: 60 * 1000 });

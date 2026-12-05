@@ -1,5 +1,5 @@
 ﻿import { importRuntime } from "@certd/pipeline";
-import { cache } from "@certd/basic";
+import { securityCache } from "@certd/basic";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { UserSettingsService } from "./user-settings-service.js";
 import { UserTwoFactorSetting } from "./models.js";
@@ -42,25 +42,30 @@ export class TwoFactorService {
     return { qrcode: qrcodeBase64, link: qrcodeContent, secret };
   }
 
-  async assertAuthenticatorEnabled(userId: number) {
-    const setting = await this.getSetting(userId);
-    if (!setting.authenticator.enabled || !setting.authenticator.verified || !setting.authenticator.secret) {
+  private assertAuthenticatorSetting(setting: any) {
+    const authenticator = setting?.authenticator;
+    if (!authenticator?.enabled || !authenticator?.verified || !authenticator?.secret) {
       throw new Error("请先开启并验证TOTP 2FA");
     }
   }
 
+  async assertAuthenticatorEnabled(userId: number) {
+    const setting = await this.getSetting(userId);
+    this.assertAuthenticatorSetting(setting);
+  }
+
   private async verifyTokenWithGuard(userId: number, token: string, secret: string, requireEnabled: boolean, setting: any) {
     const lockKey = `two_factor_lock:${userId}`;
-    const lockUntil = cache.get(lockKey);
+    const lockUntil = securityCache.get(lockKey);
     if (lockUntil && Number(lockUntil) > Date.now()) {
       throw new Error("验证失败次数过多，请15分钟后再试");
     }
-    if (requireEnabled && !setting.authenticator.enabled) {
-      throw new Error("authenticator 未开启");
+    if (requireEnabled) {
+      this.assertAuthenticatorSetting(setting);
     }
     // TOTP时间步防重放：按用户+验证码原子占位，同一进程内并发提交最多一个成功
     const usedKey = `two_factor_used_code:${userId}:${String(token)}`;
-    if (cache.has(usedKey)) {
+    if (securityCache.has(usedKey)) {
       throw new Error("验证码已使用，请等待下一个验证码");
     }
     const { authenticator } = await importRuntime("otplib");
@@ -68,18 +73,18 @@ export class TwoFactorService {
     if (!isValid) {
       // 并发失败计数使用同步原子自增，避免丢失计数绕过锁定
       const failKey = `two_factor_fail:${userId}`;
-      const failures = cache.increment(failKey, { ttl: TFA_FAIL_WINDOW_MS });
+      const failures = securityCache.increment(failKey, { ttl: TFA_FAIL_WINDOW_MS });
       if (failures >= TFA_MAX_FAILURES) {
-        cache.set(lockKey, Date.now() + TFA_LOCK_MS, { ttl: TFA_LOCK_MS });
-        cache.delete(failKey);
+        securityCache.set(lockKey, Date.now() + TFA_LOCK_MS, { ttl: TFA_LOCK_MS });
+        securityCache.delete(failKey);
         throw new Error("验证失败次数过多，请15分钟后再试");
       }
       throw new Error("验证码错误");
     }
-    if (!cache.setIfAbsent(usedKey, true, { ttl: TFA_USED_CODE_TTL_MS })) {
+    if (!securityCache.setIfAbsent(usedKey, true, { ttl: TFA_USED_CODE_TTL_MS })) {
       throw new Error("验证码已使用，请等待下一个验证码");
     }
-    cache.delete(`two_factor_fail:${userId}`);
+    securityCache.delete(`two_factor_fail:${userId}`);
     return true;
   }
 
@@ -131,9 +136,7 @@ export class TwoFactorService {
 
   async verifyAuthenticatorCode(userId: any, verifyCode: string) {
     const setting = await this.getSetting(userId);
-    if (!setting.authenticator.secret) {
-      throw new Error("authenticator 未开启");
-    }
-    return await this.verifyTokenWithGuard(userId, verifyCode, setting.authenticator.secret, true, setting);
+    this.assertAuthenticatorSetting(setting);
+    return await this.verifyTokenWithGuard(userId, verifyCode, setting.authenticator.secret, false, setting);
   }
 }

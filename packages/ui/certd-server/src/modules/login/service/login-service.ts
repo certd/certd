@@ -4,7 +4,7 @@ import jwt from "jsonwebtoken";
 import { AuthException, CommonException, Need2FAException, SysPrivateSettings, SysSettingsService } from "@certd/lib-server";
 import { RoleService } from "../../sys/authority/service/role-service.js";
 import { UserEntity } from "../../sys/authority/entity/user.js";
-import { cache, logger, utils } from "@certd/basic";
+import { logger, securityCache, utils } from "@certd/basic";
 import { LoginErrorException } from "@certd/lib-server";
 import { CodeService } from "../../basic/service/code-service.js";
 import { TwoFactorService } from "../../mine/service/two-factor-service.js";
@@ -56,25 +56,25 @@ export class LoginService {
 
   checkIsBlocked(username: string) {
     const blockDurationKey = `login_block_duration:${username}`;
-    const value = cache.get(blockDurationKey);
+    const value = securityCache.get(blockDurationKey);
     if (value) {
-      const ttl = cache.getRemainingTTL(blockDurationKey);
+      const ttl = securityCache.getRemainingTTL(blockDurationKey);
       const leftMin = Math.ceil(ttl / 1000 / 60);
       throw new CommonException(`账号被锁定，请${leftMin}分钟后重试`);
     }
   }
 
   clearCacheOnSuccess(username: string) {
-    cache.delete(`login_error_times:${username}`);
-    cache.delete(`login_block_times:${username}`);
-    cache.delete(`login_block_duration:${username}`);
+    securityCache.delete(`login_error_times:${username}`);
+    securityCache.delete(`login_block_times:${username}`);
+    securityCache.delete(`login_block_duration:${username}`);
   }
 
   addErrorTimes(username: string, errorMessage: string, userId?: number) {
     const errorTimesKey = `login_error_times:${username}`;
     const blockTimesKey = `login_block_times:${username}`;
     const blockDurationKey = `login_block_duration:${username}`;
-    let blockTimes = cache.get(blockTimesKey);
+    let blockTimes = securityCache.get(blockTimesKey);
     // let maxWaitMin = 2;
     const maxRetryTimes = blockTimes > 1 ? 3 : 5;
     if (blockTimes == null) {
@@ -83,29 +83,29 @@ export class LoginService {
     // maxWaitMin = maxWaitMin * blockTimes;
     // let ttl = maxWaitMin * 60 * 1000;
 
-    let errorTimes = cache.get(errorTimesKey);
+    let errorTimes = securityCache.get(errorTimesKey);
 
     if (errorTimes == null) {
       errorTimes = 0;
     }
     errorTimes += 1;
     const ttl24H = 24 * 60 * 60 * 1000;
-    cache.set(errorTimesKey, errorTimes, {
+    securityCache.set(errorTimesKey, errorTimes, {
       ttl: ttl24H,
     });
     if (errorTimes > maxRetryTimes) {
       blockTimes += 1;
-      cache.set(blockTimesKey, blockTimes, {
+      securityCache.set(blockTimesKey, blockTimes, {
         ttl: ttl24H,
       });
       //按照block次数指数递增，最长24小时
       const ttl = Math.min(blockTimes * blockTimes * 60 * 1000, ttl24H);
       const leftMin = Math.ceil(ttl / 1000 / 60);
-      cache.set(blockDurationKey, 1, {
+      securityCache.set(blockDurationKey, 1, {
         ttl: ttl,
       });
       // 清除error次数
-      cache.delete(errorTimesKey);
+      securityCache.delete(errorTimesKey);
       throw new LoginErrorException(`登录失败次数过多，请${leftMin}分钟后重试`, 0, userId);
     }
     const leftTimes = maxRetryTimes - errorTimes;
@@ -195,7 +195,7 @@ export class LoginService {
     if (authenticatorSetting.enabled && twoFactorSetting.loginEnabled !== false) {
       //要检查
       const randomKey = utils.id.simpleNanoId(12);
-      cache.set(`login_2fa_code:${randomKey}`, userId, {
+      securityCache.set(`login_2fa_code:${randomKey}`, userId, {
         ttl: 60 * 1000 * 2,
       });
       throw new Need2FAException("已开启多重认证，请在2分钟内输入OPT验证码", randomKey);
@@ -207,13 +207,13 @@ export class LoginService {
     if (!isPlus()) {
       throw new Error("本功能需要开通Certd专业版");
     }
-    const userId = cache.get(`login_2fa_code:${req.loginId}`);
+    const userId = securityCache.get(`login_2fa_code:${req.loginId}`);
     if (!userId) {
       throw new AuthException("已超时，请返回重新登录");
     }
     await this.twoFactorService.verifyAuthenticatorCode(userId, req.verifyCode);
     // 既有OTP流程同样存在重复使用风险：验证通过后原子消费会话，最多签发一次
-    const consumedUserId = cache.take(`login_2fa_code:${req.loginId}`);
+    const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
     if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
       throw new AuthException("登录会话已失效，请返回重新登录");
     }
@@ -229,7 +229,7 @@ export class LoginService {
     if (!loginId) {
       throw new AuthException("登录会话已失效，请返回重新登录");
     }
-    const userId = cache.get(`login_2fa_code:${loginId}`);
+    const userId = securityCache.get(`login_2fa_code:${loginId}`);
     if (!userId) {
       throw new AuthException("已超时，请返回重新登录");
     }
@@ -250,6 +250,7 @@ export class LoginService {
     }
     await this.assertPasskeyLoginEnabled();
     const userId = this.getTwoFactorLoginUserId(loginId);
+    this.assertPasskeyChallengeLimit("login2fa", ctx, userId);
     return await this.passkeyService.generateAuthenticationOptions(ctx, {
       userId,
       purpose: "login2fa",
@@ -264,22 +265,23 @@ export class LoginService {
     }
     await this.assertPasskeyLoginEnabled();
     const userId = this.getTwoFactorLoginUserId(req.loginId);
-    await this.passkeyService.verifyAuthenticationResponse(req.credential, req.challenge, ctx, {
-      expectedUserId: userId,
-      purpose: "login2fa",
-      requireUserVerification: true,
+    return await this.withPasskeyFailureLimit("login2fa", ctx, userId, async () => {
+      await this.passkeyService.verifyAuthenticationResponse(req.credential, req.challenge, ctx, {
+        expectedUserId: userId,
+        purpose: "login2fa",
+        requireUserVerification: true,
+      });
+      // Passkey已验证：原子消费2FA会话，只有消费成功且userId一致才签发JWT。
+      const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
+      if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
+        throw new AuthException("登录会话已失效，请返回重新登录");
+      }
+      const user = await this.userService.info(userId);
+      if (!user) {
+        throw new AuthException("用户不存在");
+      }
+      return this.generateToken(user);
     });
-    // Passkey已验证：原子消费2FA会话，只有消费成功且userId一致才签发JWT。
-    // 当前cache为进程内LRU；多实例部署需共享缓存提供GETDEL/Lua等跨进程原子消费。
-    const consumedUserId = cache.take(`login_2fa_code:${req.loginId}`);
-    if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
-      throw new AuthException("登录会话已失效，请返回重新登录");
-    }
-    const user = await this.userService.info(userId);
-    if (!user) {
-      throw new AuthException("用户不存在");
-    }
-    return this.generateToken(user);
   }
 
   private async onLoginSuccess(info: UserEntity) {
@@ -378,31 +380,44 @@ export class LoginService {
     return String(ctx?.ip || ctx?.request?.ip || "unknown");
   }
 
-  /** 主登录Passkey选项：站点关闭Passkey后必须整体拒绝，不能只靠前端隐藏入口。 */
-  async generatePasskeyLoginOptions(ctx: any) {
-    await this.assertPasskeyLoginEnabled();
-    const limitKey = `passkey_challenge:${this.getPasskeyClientKey(ctx)}`;
-    const count = cache.increment(limitKey, { ttl: PASSKEY_CHALLENGE_WINDOW_MS });
+  private getPasskeyLimitKey(scope: string, ctx: any, userId?: number) {
+    const userPart = userId != null ? `:${userId}` : "";
+    return `passkey_rate:${scope}:${this.getPasskeyClientKey(ctx)}${userPart}`;
+  }
+
+  private assertPasskeyChallengeLimit(scope: string, ctx: any, userId?: number) {
+    const limitKey = this.getPasskeyLimitKey(`${scope}:challenge`, ctx, userId);
+    const count = securityCache.increment(limitKey, { ttl: PASSKEY_CHALLENGE_WINDOW_MS });
     if (count > PASSKEY_CHALLENGE_LIMIT) {
       throw new CommonException("Passkey登录请求过于频繁，请稍后再试");
     }
+  }
+
+  private async withPasskeyFailureLimit<T>(scope: string, ctx: any, userId: number | undefined, action: () => Promise<T>): Promise<T> {
+    const failKey = this.getPasskeyLimitKey(`${scope}:fail`, ctx, userId);
+    // 先原子占用尝试次数再执行验证，避免并发请求同时通过get检查后突破上限
+    const attempts = securityCache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+    if (attempts > PASSKEY_LOGIN_MAX_FAILURES) {
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
+    const result = await action();
+    securityCache.delete(failKey);
+    return result;
+  }
+
+  /** 主登录Passkey选项：站点关闭Passkey后必须整体拒绝，不能只靠前端隐藏入口。 */
+  async generatePasskeyLoginOptions(ctx: any) {
+    await this.assertPasskeyLoginEnabled();
+    this.assertPasskeyChallengeLimit("login", ctx);
     return await this.passkeyService.generateAuthenticationOptions(ctx);
   }
 
   async loginByPasskey(req: { credential: any; challenge: string }, ctx: any) {
     await this.assertPasskeyLoginEnabled();
-    const failKey = `passkey_login_fail:${this.getPasskeyClientKey(ctx)}`;
-    if (Number(cache.get(failKey) || 0) >= PASSKEY_LOGIN_MAX_FAILURES) {
-      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
-    }
-    try {
+    return await this.withPasskeyFailureLimit("login", ctx, undefined, async () => {
       const { credential, challenge } = req;
       const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
-      cache.delete(failKey);
       return this.generateToken(user);
-    } catch (e) {
-      cache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
-      throw e;
-    }
+    });
   }
 }

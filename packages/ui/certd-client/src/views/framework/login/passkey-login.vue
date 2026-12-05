@@ -13,7 +13,7 @@ import { notification } from "ant-design-vue";
 import { request } from "/src/api/service";
 import * as UserApi from "/src/store/user/api.user";
 import { useUserStore } from "/src/store/user";
-import { base64UrlToUint8Array, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 const settingStore = useSettingStore();
@@ -47,15 +47,7 @@ const handlePasskeyLogin = async () => {
     const options = optionsResponse;
 
     const credential = await (navigator.credentials as any).get({
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rpId: options.rpId,
-        allowCredentials: (options.allowCredentials || []).map((item: any) => ({
-          ...item,
-          id: base64UrlToUint8Array(item.id),
-        })),
-        timeout: options.timeout || 60000,
-      },
+      publicKey: buildPasskeyAuthenticationPublicKey(options),
     });
 
     if (!credential) {

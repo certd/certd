@@ -8,7 +8,7 @@ import { PasskeyService } from "../../../modules/login/service/passkey-service.j
 import { isPlus } from "@certd/plus-core";
 import { ApiTags } from "@midwayjs/swagger";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
-import { cache, utils } from "@certd/basic";
+import { securityCache, utils } from "@certd/basic";
 
 /**
  */
@@ -31,8 +31,8 @@ export class UserTwoFactorSettingController extends BaseController {
 
   private issueSecretAccessToken(userId: number) {
     const token = utils.id.simpleNanoId(32);
-    cache.set(`secret_access_2fa:${token}`, userId, { ttl: 10 * 60 * 1000 });
-    cache.set(`secret_access_2fa_ts:${token}`, Date.now(), { ttl: 10 * 60 * 1000 });
+    securityCache.set(`secret_access_2fa:${token}`, userId, { ttl: 10 * 60 * 1000 });
+    securityCache.set(`secret_access_2fa_ts:${token}`, Date.now(), { ttl: 10 * 60 * 1000 });
     return token;
   }
 
