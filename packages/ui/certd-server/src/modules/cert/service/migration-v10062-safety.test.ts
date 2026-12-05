@@ -1,34 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
-// 清理逻辑已移出flyway序列（250a3897a，全新安装空操作），原始SQL内联在测试中做数据安全回归，
-// 避免再向主线引入一次性fixture文件。
-const cleanupSql = `
-DELETE FROM cd_acme_challenge
-WHERE account_id IN (
-  SELECT a.id FROM cd_acme_account a
-  JOIN cd_local_ca c ON c.id = a.ca_id
-  WHERE a.eab_id IS NULL
-);
-
-DELETE FROM cd_acme_authz
-WHERE account_id IN (
-  SELECT a.id FROM cd_acme_account a
-  JOIN cd_local_ca c ON c.id = a.ca_id
-  WHERE a.eab_id IS NULL
-);
-
-DELETE FROM cd_acme_order
-WHERE account_id IN (
-  SELECT a.id FROM cd_acme_account a
-  JOIN cd_local_ca c ON c.id = a.ca_id
-  WHERE a.eab_id IS NULL
-);
-
-DELETE FROM cd_acme_account
-WHERE eab_id IS NULL
-  AND ca_id IN (SELECT id FROM cd_local_ca);
-`;
+const serverRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
+// 清理逻辑已移出flyway序列（250a3897a，全新安装空操作），原始SQL保留为fixture供数据安全回归真实执行
+const migrationFile = path.join(serverRoot, "db/fixtures/local_ca_cleanup.sql");
 
 describe("v10062 pre-EAB account cleanup safety", () => {
   it("只删除关联 cd_local_ca 的旧账户及其订单/授权/挑战", async function (this: any) {
@@ -76,7 +54,7 @@ describe("v10062 pre-EAB account cleanup safety", () => {
         INSERT INTO cd_acme_eab (id) VALUES ('eab-1');
       `);
 
-      db.exec(cleanupSql);
+      db.exec(fs.readFileSync(migrationFile, "utf8"));
 
       assert.deepEqual(
         db
