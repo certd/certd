@@ -356,7 +356,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
         id: passkey.passkeyId,
         publicKey: new Uint8Array(Buffer.from(passkey.publicKey, "base64")),
         counter: passkey.counter,
-        transports: passkey.transports as any,
+        transports: this.parseTransports(passkey.transports) as any,
       },
     });
 

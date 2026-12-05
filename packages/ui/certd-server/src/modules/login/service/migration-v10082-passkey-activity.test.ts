@@ -23,7 +23,7 @@ describe("v10082 Passkey activity backfill", () => {
     }
   });
 
-  it("旧记录按update_time回填，且不覆盖已有活动时间", async function (this: any) {
+  it("仅回填可证明成功认证的记录，且不覆盖已有活动时间", async function (this: any) {
     let db: Database.Database;
     try {
       db = new Database(":memory:");
@@ -35,6 +35,7 @@ describe("v10082 Passkey activity backfill", () => {
         CREATE TABLE sys_passkey (
           id integer PRIMARY KEY,
           registered_at integer NOT NULL,
+          create_time datetime NOT NULL,
           update_time datetime NOT NULL,
           last_used_at bigint,
           last_active_at bigint,
@@ -46,13 +47,14 @@ describe("v10082 Passkey activity backfill", () => {
       const recentSql = recent.toISOString().slice(0, 19).replace("T", " ");
       const expectedRecent = Math.floor(recent.getTime() / 1000) * 1000;
       const oldRegistered = now - 60 * DAY;
+      const oldCreate = new Date(now - 60 * DAY);
+      const oldCreateSql = oldCreate.toISOString().slice(0, 19).replace("T", " ");
 
-      db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time) VALUES (?, ?, ?)").run(1, oldRegistered, recentSql);
-      db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time, last_used_at) VALUES (?, ?, ?, ?)").run(2, oldRegistered, recentSql, 111);
-      db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time, last_active_at, disabled) VALUES (?, ?, ?, ?, ?)").run(3, oldRegistered, recentSql, 222, 1);
-      const oldUpdate = new Date(now - 60 * DAY);
-      const oldUpdateSql = oldUpdate.toISOString().slice(0, 19).replace("T", " ");
-      db.prepare("INSERT INTO sys_passkey (id, registered_at, update_time) VALUES (?, ?, ?)").run(4, oldRegistered, oldUpdateSql);
+      db.prepare("INSERT INTO sys_passkey (id, registered_at, create_time, update_time) VALUES (?, ?, ?, ?)").run(1, oldRegistered, oldCreateSql, recentSql);
+      db.prepare("INSERT INTO sys_passkey (id, registered_at, create_time, update_time, last_used_at) VALUES (?, ?, ?, ?, ?)").run(2, oldRegistered, oldCreateSql, recentSql, 111);
+      db.prepare("INSERT INTO sys_passkey (id, registered_at, create_time, update_time, last_active_at, disabled) VALUES (?, ?, ?, ?, ?, ?)").run(3, oldRegistered, oldCreateSql, recentSql, 222, 1);
+      // update_time 等于 create_time：无法证明成功认证，不能回填 last_used_at
+      db.prepare("INSERT INTO sys_passkey (id, registered_at, create_time, update_time) VALUES (?, ?, ?, ?)").run(4, oldRegistered, oldCreateSql, oldCreateSql);
 
       db.exec(fs.readFileSync(migrationFile, "utf8"));
 
@@ -70,8 +72,9 @@ describe("v10082 Passkey activity backfill", () => {
       assert.equal(row3.disabled, 1, "迁移不能改变停用状态");
 
       const row4: any = db.prepare("SELECT * FROM sys_passkey WHERE id = 4").get();
-      assert.equal(row4.last_used_at, Math.floor(oldUpdate.getTime() / 1000) * 1000);
-      assert.ok(row4.last_active_at < now - 30 * DAY, "长期未使用的历史记录应保持旧活动时间");
+      assert.equal(row4.last_used_at, null, "未使用过的Passkey不能被伪造成已使用");
+      assert.equal(row4.last_active_at, oldRegistered, "生命周期起始时间应回退到注册时间");
+      assert.ok(row4.last_active_at < now - 30 * DAY, "长期未使用的历史记录保持旧活动时间");
     } finally {
       db.close();
     }

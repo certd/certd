@@ -74,6 +74,13 @@ describe("PasskeyService 默认安全策略", () => {
     assert.deepEqual(registration.excludeCredentials, [{ id: "cred-1", type: "public-key", transports: ["usb", "nfc"] }]);
   });
 
+  it("认证验证路径统一解析transports", () => {
+    const service = createService();
+    assert.deepEqual((service as any).parseTransports('["usb","nfc"]'), ["usb", "nfc"]);
+    assert.equal((service as any).parseTransports(null), undefined);
+    assert.equal((service as any).parseTransports("{bad-json"), undefined);
+  });
+
   it("非法transports不会阻断注册或认证选项", async () => {
     const service = createService();
     service.userService = {
