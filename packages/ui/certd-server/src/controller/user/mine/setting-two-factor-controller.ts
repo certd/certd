@@ -50,12 +50,10 @@ export class UserTwoFactorSettingController extends BaseController {
     }
     const userId = this.getUserId();
     const setting = await this.service.getSetting<UserTwoFactorSetting>(userId, null, UserTwoFactorSetting);
-    const { password, verifyCode, ...changes } = bean;
+    const { password, ...changes } = bean;
     const updated = merge(new UserTwoFactorSetting(), setting, changes);
     if ((setting.loginEnabled && !updated.loginEnabled) || (setting.authenticator.enabled && !updated.authenticator.enabled)) {
       await this.twoFactorService.verifyPassword(userId, password);
-      // 关闭2FA属于TOTP管理操作，要求当前TOTP验证码，而不仅是已登录会话/密码
-      await this.twoFactorService.verifyAuthenticatorCode(userId, verifyCode);
     }
 
     // 禁用时清除
@@ -91,10 +89,9 @@ export class UserTwoFactorSettingController extends BaseController {
   }
 
   @Post("/authenticator/off", { description: Constants.per.authOnly, summary: "关闭验证器" })
-  async authenticatorOff(@Body(ALL) body: { password?: string; verifyCode?: string }) {
+  async authenticatorOff(@Body("password") password?: string) {
     const userId = this.getUserId();
-    await this.twoFactorService.verifyPassword(userId, body?.password);
-    await this.twoFactorService.verifyAuthenticatorCode(userId, body?.verifyCode);
+    await this.twoFactorService.verifyPassword(userId, password);
     await this.twoFactorService.offAuthenticator(userId);
     this.auditLog({ content: "关闭了验证器" });
     return this.ok();

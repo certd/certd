@@ -9,8 +9,9 @@ function createController(overrides: any = {}) {
   controller.auditLog = () => {};
   controller.userService = { async info() { return { id: 1, username: "u" }; } };
   controller.twoFactorService = {
-    async assertAuthenticatorEnabled() {
+    async getSetting() {
       calls.assert++;
+      return { authenticator: { enabled: true, verified: true, secret: "secret" } };
     },
     async verifyAuthenticatorCode(_userId: number, code: string) {
       calls.verify.push(code);

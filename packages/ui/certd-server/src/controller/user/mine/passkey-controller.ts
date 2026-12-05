@@ -24,6 +24,15 @@ export class MinePasskeyController extends BaseController {
     return AuditType.mine.value;
   }
 
+  /** Passkey管理依赖TOTP；TOTP实现自身由独立PR维护，这里只做状态兼容检查。 */
+  private async assertTotpEnabled(userId: number) {
+    const setting = await this.twoFactorService.getSetting(userId);
+    const authenticator = (setting as any)?.authenticator;
+    if (!authenticator?.enabled || !authenticator?.verified || !authenticator?.secret) {
+      throw new Error("请先开启并验证TOTP 2FA");
+    }
+  }
+
   @Post("/generateRegistration", { description: Constants.per.authOnly, summary: "生成Passkey注册选项" })
   public async generateRegistration(
     @Body(ALL)
@@ -32,7 +41,7 @@ export class MinePasskeyController extends BaseController {
     remoteIp: string
   ) {
     const userId = this.getUserId();
-    await this.twoFactorService.assertAuthenticatorEnabled(userId);
+    await this.assertTotpEnabled(userId);
     await this.twoFactorService.verifyAuthenticatorCode(userId, body.verifyCode);
     const user = await this.userService.info(userId);
 
@@ -62,7 +71,7 @@ export class MinePasskeyController extends BaseController {
 
   private async registerInternal(body: any) {
     const userId = this.getUserId();
-    await this.twoFactorService.assertAuthenticatorEnabled(userId);
+    await this.assertTotpEnabled(userId);
     this.consumeRegistrationToken(userId, body.verifyToken);
     const response = body.response;
     const challenge = body.challenge;
@@ -103,7 +112,7 @@ export class MinePasskeyController extends BaseController {
   @Post("/unbind", { description: Constants.per.authOnly, summary: "解绑Passkey" })
   public async unbindPasskey(@Body(ALL) body: any) {
     const userId = this.getUserId();
-    await this.twoFactorService.assertAuthenticatorEnabled(userId);
+    await this.assertTotpEnabled(userId);
     await this.twoFactorService.verifyAuthenticatorCode(userId, body.verifyCode);
     const passkeyId = body.id;
 
@@ -123,7 +132,7 @@ export class MinePasskeyController extends BaseController {
   @Post("/reactivate", { description: Constants.per.authOnly, summary: "TOTP验证后重新激活Passkey" })
   public async reactivatePasskey(@Body(ALL) body: any) {
     const userId = this.getUserId();
-    await this.twoFactorService.assertAuthenticatorEnabled(userId);
+    await this.assertTotpEnabled(userId);
     await this.twoFactorService.verifyAuthenticatorCode(userId, body.verifyCode);
     const result = await this.passkeyService.reactivatePasskey(userId, Number(body.id));
     this.auditLog({ content: `重新激活了Passkey(ID:${body.id})` });
