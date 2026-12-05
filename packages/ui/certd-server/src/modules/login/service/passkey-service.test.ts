@@ -42,9 +42,26 @@ describe("PasskeyService 默认安全策略", () => {
 
     const registration: any = await service.generateRegistrationOptions(1, "alice", "127.0.0.1", {} as any);
     assert.equal(registration.authenticatorSelection.userVerification, "required");
+    assert.deepEqual(
+      registration.excludeCredentials.map((item: any) => item.id),
+      ["cred-1"]
+    );
 
     const authentication: any = await service.generateAuthenticationOptions({} as any);
     assert.equal(authentication.userVerification, "required");
+  });
+
+  it("已有凭证的transports会带入excludeCredentials", async () => {
+    const service = createService();
+    service.userService = {
+      async info() {
+        return { nickName: "nick" };
+      },
+    } as any;
+    (service as any).find = async () => [{ passkeyId: "cred-1", transports: '["usb","nfc"]' }];
+
+    const registration: any = await service.generateRegistrationOptions(1, "alice", "127.0.0.1", {} as any);
+    assert.deepEqual(registration.excludeCredentials, [{ id: "cred-1", type: "public-key", transports: ["usb", "nfc"] }]);
   });
 
   it("rpId和origin优先使用站点绑定地址，避免被请求头改写", async () => {
@@ -385,6 +402,25 @@ describe("PasskeyService 30天未使用停用与激活", () => {
         }),
       (e: any) => !/已停用|30天/.test(String(e?.message))
     );
+  });
+
+  it("注册时保存认证器transports", async () => {
+    const service = createService();
+    (service as any).verifyRegistrationResponse = async () => ({
+      credentialId: "cred-transports",
+      credentialPublicKey: new Uint8Array(),
+      counter: 0,
+      transports: ["usb", "nfc"],
+    });
+    (service as any).getRpInfo = async () => ({ rpId: "example.com" });
+    (service.repository as any).findOne = async () => null;
+    let added: any;
+    (service as any).add = async (entity: any) => {
+      added = entity;
+      return entity;
+    };
+    await service.registerPasskey(1, {}, "ch", "phone", {} as any);
+    assert.equal(added.transports, JSON.stringify(["usb", "nfc"]));
   });
 
   it("并发唯一索引冲突时提示已注册且不产生不完整记录", async () => {

@@ -84,6 +84,24 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     const user = await this.userService.info(userId);
 
     const { rpName, rpId } = await this.getRpInfo(ctx);
+    const existingPasskeys = await this.find({
+      select: ["passkeyId", "transports"],
+      where: { userId },
+    });
+    const excludeCredentials = existingPasskeys.map(item => {
+      const descriptor: any = {
+        id: item.passkeyId,
+        type: "public-key",
+      };
+      if (item.transports) {
+        try {
+          descriptor.transports = JSON.parse(item.transports);
+        } catch {
+          // 历史脏数据不影响注册流程
+        }
+      }
+      return descriptor;
+    });
 
     const options = await generateRegistrationOptions({
       rpName: rpName,
@@ -93,7 +111,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       userDisplayName: user.nickName || username,
       timeout: 60000,
       attestationType: "none",
-      excludeCredentials: [],
+      excludeCredentials,
       preferredAuthenticatorType: "localDevice",
       authenticatorSelection: {
         authenticatorAttachment: "cross-platform",
@@ -152,6 +170,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       credentialId: verification.registrationInfo.credential.id,
       credentialPublicKey: verification.registrationInfo.credential.publicKey,
       counter: verification.registrationInfo.credential.counter,
+      transports: verification.registrationInfo.credential.transports,
     };
   }
 
@@ -330,6 +349,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
         publicKey: Buffer.from(verification.credentialPublicKey).toString("base64"),
         counter: verification.counter,
         deviceName,
+        transports: verification.transports?.length ? JSON.stringify(verification.transports) : null,
         rpId: rpInfo.rpId,
         registeredAt: now,
         lastActiveAt: now,

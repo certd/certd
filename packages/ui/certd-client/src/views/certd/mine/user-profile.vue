@@ -411,6 +411,7 @@ async function doRegisterPasskey(deviceName: string, verifyCode: string): Promis
       throw new Error("Passkey注册已取消");
     }
 
+    const transports = typeof credential.response.getTransports === "function" ? credential.response.getTransports() : undefined;
     const response = {
       id: credential.id,
       type: credential.type,
@@ -418,6 +419,7 @@ async function doRegisterPasskey(deviceName: string, verifyCode: string): Promis
       response: {
         attestationObject: bufferToBase64Url(credential.response.attestationObject),
         clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+        transports,
       },
     };
 
