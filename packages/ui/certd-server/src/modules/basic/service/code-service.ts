@@ -1,4 +1,4 @@
-﻿import { isDev, randomNumber, securityCache, simpleNanoId } from "@certd/basic";
+﻿import { cache, isDev, randomNumber, simpleNanoId } from "@certd/basic";
 import { AccessService, AccessSysGetter, CodeErrorException, NotificationTypes, SysSettingsService } from "@certd/lib-server";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { ISmsService } from "../sms/api.js";
@@ -65,7 +65,7 @@ export class CodeService {
     });
 
     const key = this.buildSmsCodeKey(phoneCode, mobile, opts?.verificationType);
-    securityCache.set(key, smsCode, {
+    cache.set(key, smsCode, {
       ttl: duration * 60 * 1000, //5分钟
     });
     return smsCode;
@@ -111,7 +111,7 @@ export class CodeService {
     });
 
     const key = this.buildEmailCodeKey(email, opts?.verificationType);
-    securityCache.set(key, code, {
+    cache.set(key, code, {
       ttl: duration * 60 * 1000, //5分钟
     });
     return code;
@@ -139,17 +139,17 @@ export class CodeService {
     }
     const err_num_key = key + ":err_num";
     //验证邮件验证码
-    const code = securityCache.get(key);
+    const code = cache.get(key);
     if (code == null || code !== userCode) {
       let maxRetryCount = false;
       if (!!code && maxErrorCount > 0) {
-        const err_num = securityCache.get(err_num_key) || 0;
+        const err_num = cache.get(err_num_key) || 0;
         if (err_num >= maxErrorCount - 1) {
           maxRetryCount = true;
-          securityCache.delete(key);
-          securityCache.delete(err_num_key);
+          cache.delete(key);
+          cache.delete(err_num_key);
         } else {
-          securityCache.set(err_num_key, err_num + 1, {
+          cache.set(err_num_key, err_num + 1, {
             ttl: 30 * 60 * 1000,
           });
         }
@@ -160,8 +160,8 @@ export class CodeService {
       }
       return false;
     }
-    securityCache.delete(key);
-    securityCache.delete(err_num_key);
+    cache.delete(key);
+    cache.delete(err_num_key);
     return true;
   }
 
@@ -186,12 +186,12 @@ export class CodeService {
   setValidationValue(value: any) {
     const randomCode = simpleNanoId(12);
     const key = this.buildValidationValueKey(randomCode);
-    securityCache.set(key, value, {
+    cache.set(key, value, {
       ttl: 5 * 60 * 1000, //5分钟
     });
     return randomCode;
   }
   getValidationValue(code: string) {
-    return securityCache.get(this.buildValidationValueKey(code));
+    return cache.get(this.buildValidationValueKey(code));
   }
 }

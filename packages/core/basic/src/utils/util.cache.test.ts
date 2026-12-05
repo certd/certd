@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { AtomicLruCache, LocalCache, cache, securityCache } from "./util.cache.js";
+import { AtomicLruCache, LocalCache, SecurityCacheCapacityError, cache, securityCache } from "./util.cache.js";
 
 describe("AtomicLruCache.take", () => {
   it("一次性取走值并删除，第二次返回undefined", () => {
@@ -50,6 +50,43 @@ describe("LocalCache security state operations", () => {
     }
     assert.equal(store.get("fail"), 5);
     assert.ok(store.getRemainingTTL("fail") > 0);
+  });
+
+  it("达到容量上限后拒绝新key且不淘汰有效状态", () => {
+    const store = new LocalCache<number>({ max: 2, clearInterval: 60 * 60 * 1000 });
+    store.set("a", 1, 60000);
+    store.set("b", 2, 60000);
+    assert.throws(() => store.set("c", 3, 60000), SecurityCacheCapacityError);
+    assert.equal(store.get("a"), 1);
+    assert.equal(store.get("b"), 2);
+
+    // 已有key更新不受容量限制
+    store.set("a", 9, 60000);
+    assert.equal(store.get("a"), 9);
+
+    // 删除后释放容量
+    store.delete("b");
+    store.set("c", 3, 60000);
+    assert.equal(store.get("c"), 3);
+  });
+
+  it("容量满时过期清理后允许继续写入", async () => {
+    const store = new LocalCache<number>({ max: 1, clearInterval: 60 * 60 * 1000 });
+    store.set("expired", 1, 20);
+    await new Promise(resolve => setTimeout(resolve, 35));
+    store.set("next", 2, 60000);
+    assert.equal(store.get("next"), 2);
+    assert.equal(store.get("expired"), undefined);
+  });
+
+  it("大量不同key压力下不静默丢失已有安全状态", () => {
+    const store = new LocalCache<number>({ max: 100, clearInterval: 60 * 60 * 1000 });
+    for (let i = 0; i < 100; i++) {
+      store.set(`key-${i}`, i, 60000);
+    }
+    assert.throws(() => store.set("overflow", 1, 60000), SecurityCacheCapacityError);
+    assert.equal(store.get("key-0"), 0);
+    assert.equal(store.get("key-99"), 99);
   });
 
   it("普通LRU容量淘汰不会删除安全状态", () => {

@@ -1,6 +1,6 @@
 import { BaseAddon, IsAddon } from "@certd/lib-server";
 import { ICaptchaAddon } from "../api.js";
-import { securityCache } from "@certd/basic";
+import { cache } from "@certd/basic";
 import { nanoid } from "nanoid";
 
 @IsAddon({
@@ -20,11 +20,11 @@ export class ImageCaptcha extends BaseAddon implements ICaptchaAddon {
   }
 
   async getCaptchaText(randomStr: string) {
-    return securityCache.get("imgCode:" + randomStr);
+    return cache.get("imgCode:" + randomStr);
   }
 
   async removeCaptcha(randomStr: string) {
-    securityCache.delete("imgCode:" + randomStr);
+    cache.delete("imgCode:" + randomStr);
   }
 
   async checkCaptcha(randomStr: string, userCaptcha: string) {
@@ -45,7 +45,7 @@ export class ImageCaptcha extends BaseAddon implements ICaptchaAddon {
     //{data: '<svg.../svg>', text: 'abcd'}
     const imgCode = c.text; // = RandomUtil.randomStr(4, true);
     const randomStr = nanoid(10);
-    securityCache.set("imgCode:" + randomStr, imgCode, {
+    cache.set("imgCode:" + randomStr, imgCode, {
       ttl: 2 * 60 * 1000, //过期时间 2分钟
     });
     return {

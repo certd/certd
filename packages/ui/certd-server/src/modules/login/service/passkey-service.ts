@@ -163,10 +163,10 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       excludeCredentials,
       preferredAuthenticatorType: "localDevice",
       authenticatorSelection: {
-        authenticatorAttachment: "cross-platform",
         userVerification: "required",
-        residentKey: "preferred",
-        requireResidentKey: false,
+        // 主登录使用可发现凭证，服务端策略必须与前端/登录流程一致
+        residentKey: "required",
+        requireResidentKey: true,
       },
     });
     logger.info(`[passkey] 生成注册选项 userId=${userId} rpId=${rpId}`);
@@ -375,9 +375,14 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
     if (!passkey.rpId) {
       update.rpId = rpId;
     }
-    const updated = await this.repository.update({ id: passkey.id, disabled: false }, update);
+    const where: any = { id: passkey.id, disabled: false };
+    // 并发认证时用读取到的counter做条件，防止较低counter覆盖较高counter
+    if (passkey.counter != null) {
+      where.counter = passkey.counter;
+    }
+    const updated = await this.repository.update(where, update);
     if (!updated.affected) {
-      throw new AuthException("Passkey已停用，本次认证已取消");
+      throw new AuthException("Passkey已停用或认证状态已变化，本次认证已取消");
     }
   }
 

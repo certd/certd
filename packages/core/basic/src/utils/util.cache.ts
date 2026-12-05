@@ -38,10 +38,19 @@ export const cache = new AtomicLruCache<string, any>({
   ttl: 1000 * 60 * 10,
 });
 
+export class SecurityCacheCapacityError extends Error {
+  constructor(message = "安全缓存容量已满") {
+    super(message);
+    this.name = "SecurityCacheCapacityError";
+  }
+}
+
 export class LocalCache<V = any> {
   cache: Map<string, { value: V; expiresAt: number }>;
-  constructor(opts: { clearInterval?: number } = {}) {
+  private maxEntries: number;
+  constructor(opts: { clearInterval?: number; max?: number } = {}) {
     this.cache = new Map();
+    this.maxEntries = opts.max ?? Infinity;
     const intervalId = setInterval(
       () => {
         this.clearExpires();
@@ -49,6 +58,19 @@ export class LocalCache<V = any> {
       opts.clearInterval ?? 5 * 60 * 1000
     );
     intervalId.unref?.();
+  }
+
+  private ensureCapacity(key: string) {
+    if (this.maxEntries === Infinity || this.get(key) !== undefined) {
+      return;
+    }
+    if (this.cache.size < this.maxEntries) {
+      return;
+    }
+    this.clearExpires();
+    if (this.cache.size >= this.maxEntries) {
+      throw new SecurityCacheCapacityError();
+    }
   }
 
   get(key: string): V | undefined {
@@ -78,6 +100,7 @@ export class LocalCache<V = any> {
   }
 
   set(key: string, value: V, ttl?: number | { ttl?: number }) {
+    this.ensureCapacity(key);
     // 默认5分钟 (300000毫秒)
     this.cache.set(key, {
       value,
@@ -143,8 +166,9 @@ export class LocalCache<V = any> {
 /**
  * 认证安全状态专用存储：
  * - 不参与普通业务 LRU 的容量淘汰，只按 TTL 清理，避免 Challenge/TOTP 防重放/登录会话被提前驱逐。
+ * - 达到上限时拒绝新key（SecurityCacheCapacityError），不淘汰仍然有效的认证状态。
  * - 当前为进程内 Map，take/setIfAbsent/increment 的原子性仅在单进程内成立。
- * - 多实例部署时各实例状态不共享，必须使用粘滞会话或确认单实例部署；
+ * - 多实例部署时各实例状态不共享，当前版本要求认证服务单实例运行；
  *   共享实现需由 Redis GETDEL/Lua 等提供跨进程原子语义。
  */
-export const securityCache = new LocalCache<any>({ clearInterval: 60 * 1000 });
+export const securityCache = new LocalCache<any>({ clearInterval: 60 * 1000, max: 50000 });

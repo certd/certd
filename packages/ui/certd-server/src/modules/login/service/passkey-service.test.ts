@@ -42,6 +42,11 @@ describe("PasskeyService 默认安全策略", () => {
 
     const registration: any = await service.generateRegistrationOptions(1, "alice", "127.0.0.1", {} as any);
     assert.equal(registration.authenticatorSelection.userVerification, "required");
+    // 真实SimpleWebAuthn库会将localDevice映射为platform并生成client-device hint
+    assert.equal(registration.authenticatorSelection.authenticatorAttachment, "platform");
+    assert.deepEqual(registration.hints, ["client-device"]);
+    assert.equal(registration.authenticatorSelection.residentKey, "required");
+    assert.equal(registration.authenticatorSelection.requireResidentKey, true);
     assert.deepEqual(
       registration.excludeCredentials.map((item: any) => item.id),
       ["cred-1"]
@@ -422,6 +427,44 @@ describe("PasskeyService 30天未使用停用与激活", () => {
     const service = createService();
     (service.repository as any).update = async () => ({ affected: 0 });
     await assert.rejects(() => (service as any).markAuthenticationSuccess({ id: 7, rpId: "example.com" }, 3, "example.com"), /已停用/);
+  });
+
+  it("并发认证时较低counter不能覆盖较高counter", async () => {
+    const service = createService();
+    const row: any = { id: 7, counter: 5, disabled: false, rpId: "example.com" };
+    (service.repository as any).update = async (where: any, set: any) => {
+      if (where.id !== row.id || where.disabled !== false || where.counter !== row.counter) {
+        return { affected: 0 };
+      }
+      Object.assign(row, set);
+      return { affected: 1 };
+    };
+    const credential = { id: 7, rpId: "example.com", counter: 5 };
+    await (service as any).markAuthenticationSuccess(credential, 7, "example.com");
+    assert.equal(row.counter, 7);
+
+    await assert.rejects(() => (service as any).markAuthenticationSuccess(credential, 6, "example.com"), /认证状态已变化|已停用/);
+    assert.equal(row.counter, 7, "失败请求不能把counter写回较低值");
+  });
+
+  it("并发认证不会造成counter错误倒退", async () => {
+    const service = createService();
+    const row: any = { id: 7, counter: 5, disabled: false, rpId: "example.com" };
+    (service.repository as any).update = async (where: any, set: any) => {
+      await Promise.resolve();
+      if (where.id !== row.id || where.disabled !== false || where.counter !== row.counter) {
+        return { affected: 0 };
+      }
+      Object.assign(row, set);
+      return { affected: 1 };
+    };
+    const credential = { id: 7, rpId: "example.com", counter: 5 };
+    const results = await Promise.allSettled([
+      (service as any).markAuthenticationSuccess(credential, 7, "example.com"),
+      (service as any).markAuthenticationSuccess(credential, 6, "example.com"),
+    ]);
+    assert.equal(row.counter >= 6, true);
+    assert.equal(results.filter(item => item.status === "fulfilled").length, 1);
   });
 
   it("自动停用与认证成功并发时最终状态一致", async () => {
