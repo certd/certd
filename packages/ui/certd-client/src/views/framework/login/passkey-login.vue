@@ -13,6 +13,7 @@ import { notification } from "ant-design-vue";
 import { request } from "/src/api/service";
 import * as UserApi from "/src/store/user/api.user";
 import { useUserStore } from "/src/store/user";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 const settingStore = useSettingStore();
@@ -45,33 +46,25 @@ const handlePasskeyLogin = async () => {
     });
     const options = optionsResponse;
 
-    console.log("passkey authentication options:", options, JSON.stringify(options));
     const credential = await (navigator.credentials as any).get({
-      publicKey: {
-        challenge: Uint8Array.from(atob(options.challenge.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)),
-        rpId: options.rpId,
-        allowCredentials: options.allowCredentials || [],
-        timeout: options.timeout || 60000,
-        authenticatorSelection: {
-          residentKey: "required",
-          requireResidentKey: true,
-          userVerification: "preferred",
-        },
-      },
+      publicKey: buildPasskeyAuthenticationPublicKey(options),
     });
 
-    console.log("passkey authentication credential:", credential, JSON.stringify(credential));
     if (!credential) {
       throw new Error("Passkey认证失败");
     }
 
     const loginRes: any = await UserApi.loginByPasskey({
-      credential,
+      credential: serializePasskeyAuthenticationCredential(credential),
       challenge: options.challenge,
     });
 
     await userStore.onLoginSuccess(loginRes);
   } catch (e: any) {
+    if (isPasskeyCancelledError(e)) {
+      notification.info({ message: "已取消 Passkey 登录" });
+      return;
+    }
     console.error("Passkey登录失败:", e);
     notification.error({ message: e.message || "Passkey登录失败" });
   } finally {

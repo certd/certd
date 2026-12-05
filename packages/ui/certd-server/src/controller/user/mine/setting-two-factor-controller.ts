@@ -8,7 +8,7 @@ import { PasskeyService } from "../../../modules/login/service/passkey-service.j
 import { isPlus } from "@certd/plus-core";
 import { ApiTags } from "@midwayjs/swagger";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
-import { cache, utils } from "@certd/basic";
+import { securityCache, utils } from "@certd/basic";
 
 /**
  */
@@ -31,8 +31,8 @@ export class UserTwoFactorSettingController extends BaseController {
 
   private issueSecretAccessToken(userId: number) {
     const token = utils.id.simpleNanoId(32);
-    cache.set(`secret_access_2fa:${token}`, userId, { ttl: 10 * 60 * 1000 });
-    cache.set(`secret_access_2fa_ts:${token}`, Date.now(), { ttl: 10 * 60 * 1000 });
+    securityCache.set(`secret_access_2fa:${token}`, userId, { ttl: 10 * 60 * 1000 });
+    securityCache.set(`secret_access_2fa_ts:${token}`, Date.now(), { ttl: 10 * 60 * 1000 });
     return token;
   }
 
@@ -108,12 +108,13 @@ export class UserTwoFactorSettingController extends BaseController {
   @Post("/passkey/generateAuthentication", { description: Constants.per.authOnly, summary: "生成查看密钥的Passkey验证选项" })
   async passkeyGenerateAuthentication() {
     const userId = this.getUserId();
+    await this.passkeyService.autoDisableExpiredPasskeys(userId);
     const passkeys = await this.passkeyService.find({
       select: ["id"],
-      where: { userId },
+      where: { userId, disabled: false },
     });
     if (passkeys.length === 0) {
-      throw new Error("当前账号未注册 Passkey，请先在个人中心注册");
+      throw new Error("当前账号没有可用 Passkey（未注册或已停用），请先在个人中心使用TOTP验证重新激活");
     }
     const options = await this.passkeyService.generateAuthenticationOptions(this.ctx, {
       userId,

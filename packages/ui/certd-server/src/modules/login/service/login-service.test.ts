@@ -239,7 +239,7 @@ describe("LoginService 两步验证 Passkey", () => {
         return { challenge: "challenge-1" };
       },
     } as any;
-    const options: any = await service.generateTwoFactorPasskeyOptions("login-passkey-1", {} as any);
+    const options: any = await service.generateTwoFactorPasskeyOptions("login-passkey-1", { ip: "10.2.0.10" } as any);
     assert.equal(options.challenge, "challenge-1");
     assert.deepEqual(captured, { userId: 11, purpose: "login2fa", userVerification: "required" });
     cache.delete("login_2fa_code:login-passkey-1");
@@ -256,7 +256,7 @@ describe("LoginService 两步验证 Passkey", () => {
     } as any;
     service.userService = { async info(id: number) { return { id, username: "u12", status: 1 }; } } as any;
     service.generateToken = async (user: any) => ({ token: "t", expire: 1, userId: user.id, username: user.username }) as any;
-    const token: any = await service.loginByTwoFactorPasskey({ loginId: "login-passkey-2", credential: { id: "c" }, challenge: "ch" }, {} as any);
+    const token: any = await service.loginByTwoFactorPasskey({ loginId: "login-passkey-2", credential: { id: "c" }, challenge: "ch" }, { ip: "10.2.0.10" } as any);
     assert.equal(token.userId, 12);
     assert.deepEqual(verifyOpts, { expectedUserId: 12, purpose: "login2fa", requireUserVerification: true });
     assert.equal(cache.get("login_2fa_code:login-passkey-2"), undefined);
@@ -264,6 +264,255 @@ describe("LoginService 两步验证 Passkey", () => {
 
   it("登录会话过期时拒绝", async () => {
     const service = await createPlusService();
-    await assert.rejects(() => service.generateTwoFactorPasskeyOptions("missing-login", {} as any), /超时/);
+    await assert.rejects(() => service.generateTwoFactorPasskeyOptions("missing-login", { ip: "10.2.0.10" } as any), /超时/);
+  });
+});
+
+
+describe("LoginService Passkey 主登录站点开关", () => {
+  function createService(passkeyEnabled: boolean) {
+    const service = new LoginService();
+    service.sysSettingsService = {
+      async getPublicSettings() {
+        return { passkeyEnabled } as any;
+      },
+    } as any;
+    const calls: string[] = [];
+    service.passkeyService = {
+      async generateAuthenticationOptions() {
+        calls.push("generate");
+        return { challenge: "ch" };
+      },
+      async loginByPasskey() {
+        calls.push("login");
+        return { id: 7, username: "u7", status: 1 };
+      },
+    } as any;
+    service.generateToken = (async (user: any) => ({ token: "t", expire: 1, userId: user.id, username: user.username })) as any;
+    return { service, calls };
+  }
+
+  it("站点关闭 Passkey 时拒绝生成选项和主登录", async () => {
+    const { service, calls } = createService(false);
+    await assert.rejects(() => service.generatePasskeyLoginOptions({ ip: "10.2.0.10" } as any), /未启用Passkey/);
+    await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, { ip: "10.2.0.10" } as any), /未启用Passkey/);
+    assert.deepEqual(calls, []);
+  });
+
+  it("站点开启 Passkey 时生成选项并完成主登录", async () => {
+    const { service, calls } = createService(true);
+    const options: any = await service.generatePasskeyLoginOptions({ ip: "10.2.0.10" } as any);
+    assert.equal(options.challenge, "ch");
+    const token: any = await service.loginByPasskey({ credential: { id: "c" }, challenge: "ch" }, { ip: "10.2.0.10" } as any);
+    assert.equal(token.userId, 7);
+    assert.deepEqual(calls, ["generate", "login"]);
+  });
+});
+
+describe("LoginService Passkey主登录限流", () => {
+  function createService() {
+    const service = new LoginService();
+    service.sysSettingsService = {
+      async getPublicSettings() {
+        return { passkeyEnabled: true } as any;
+      },
+    } as any;
+    service.passkeyService = {
+      async generateAuthenticationOptions() {
+        return { challenge: "ch" };
+      },
+      async loginByPasskey() {
+        throw new Error("Passkey不存在");
+      },
+    } as any;
+    service.userService = {
+      async info() {
+        return { id: 1, username: "u", status: 1 };
+      },
+    } as any;
+    service.generateToken = (async () => ({ token: "t", expire: 1, userId: 1, username: "u" })) as any;
+    return service;
+  }
+
+  it("同一IP连续失败达到上限后拒绝", async () => {
+    const service = createService();
+    const ctx = { ip: "10.0.0.1" };
+    for (let i = 0; i < 50; i++) {
+      await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx), /Passkey不存在/);
+    }
+    await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx), /次数过多/);
+  });
+
+  it("成功登录后清除失败计数", async () => {
+    const service = createService();
+    const ctx = { ip: "10.0.0.2" };
+    for (let i = 0; i < 49; i++) {
+      await assert.rejects(() => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx), /Passkey不存在/);
+    }
+    service.passkeyService = {
+      async loginByPasskey() {
+        return { id: 1, username: "u", status: 1 };
+      },
+    } as any;
+    await service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx);
+
+    service.passkeyService = {
+      async loginByPasskey() {
+        throw new Error("Passkey不存在");
+      },
+    } as any;
+    await assert.rejects(
+      () => service.loginByPasskey({ credential: {}, challenge: "ch" }, ctx),
+      (e: any) => !/次数过多/.test(String(e?.message))
+    );
+  });
+
+  it("同一IP轮换credential ID不能绕过IP总失败桶", async () => {
+    const service = createService();
+    const ctx = { ip: "10.4.0.1" };
+    for (let i = 0; i < 100; i++) {
+      await assert.rejects(() => service.loginByPasskey({ credential: { id: `cred-${i}` }, challenge: "ch" }, ctx), /Passkey不存在/);
+    }
+    await assert.rejects(() => service.loginByPasskey({ credential: { id: "cred-overflow" }, challenge: "ch" }, ctx), /次数过多/);
+  });
+
+  it("同一IP生成Challenge超过上限后拒绝", async () => {
+    const service = createService();
+    const ctx = { ip: "10.0.0.3" };
+    for (let i = 0; i < 60; i++) {
+      await service.generatePasskeyLoginOptions(ctx);
+    }
+    await assert.rejects(() => service.generatePasskeyLoginOptions(ctx), /过于频繁/);
+  });
+});
+
+describe("LoginService 两步验证Passkey限流", () => {
+  async function createPlusService() {
+    const { LoginService: PlusLoginService } = await esmock("./login-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+    });
+    const service = new PlusLoginService();
+    service.sysSettingsService = {
+      async getPublicSettings() {
+        return { passkeyEnabled: true } as any;
+      },
+    } as any;
+    service.userService = {
+      async info(id: number) {
+        return { id, username: `u${id}`, status: 1 };
+      },
+    } as any;
+    service.generateToken = (async (user: any) => ({ token: "t", expire: 1, userId: user.id, username: user.username })) as any;
+    service.passkeyService = {
+      async generateAuthenticationOptions() {
+        return { challenge: "ch" };
+      },
+      async verifyAuthenticationResponse() {
+        throw new Error("Passkey验证失败");
+      },
+    } as any;
+    return service;
+  }
+
+  it("同一IP生成Challenge达到上限后拒绝", async () => {
+    const service = await createPlusService();
+    const loginId = "limit-2fa-challenge";
+    cache.set(`login_2fa_code:${loginId}`, 41, { ttl: 60000 });
+    const ctx = { ip: "10.1.0.1" };
+    for (let i = 0; i < 60; i++) {
+      await service.generateTwoFactorPasskeyOptions(loginId, ctx);
+    }
+    await assert.rejects(() => service.generateTwoFactorPasskeyOptions(loginId, ctx), /过于频繁/);
+  });
+
+  it("同一IP+用户失败达到上限后拒绝，不同IP互不影响", async () => {
+    const service = await createPlusService();
+    const loginId = "limit-2fa-fail";
+    cache.set(`login_2fa_code:${loginId}`, 42, { ttl: 60000 });
+    const ctx = { ip: "10.1.0.2" };
+    for (let i = 0; i < 50; i++) {
+      await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx), /Passkey验证失败/);
+    }
+    await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx), /次数过多/);
+
+    await assert.rejects(
+      () => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, { ip: "10.1.0.3" }),
+      (e: any) => !/次数过多/.test(String(e?.message))
+    );
+  });
+
+  it("成功登录后清除两步验证失败计数", async () => {
+    const service = await createPlusService();
+    const loginId = "limit-2fa-success";
+    cache.set(`login_2fa_code:${loginId}`, 43, { ttl: 60000 });
+    const ctx = { ip: "10.1.0.4" };
+    for (let i = 0; i < 49; i++) {
+      await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx), /Passkey验证失败/);
+    }
+    service.passkeyService = {
+      async verifyAuthenticationResponse() {},
+    } as any;
+    await service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx);
+
+    const nextLoginId = "limit-2fa-success-next";
+    cache.set(`login_2fa_code:${nextLoginId}`, 43, { ttl: 60000 });
+    service.passkeyService = {
+      async verifyAuthenticationResponse() {
+        throw new Error("Passkey验证失败");
+      },
+    } as any;
+    await assert.rejects(
+      () => service.loginByTwoFactorPasskey({ loginId: nextLoginId, credential: {}, challenge: "ch" }, ctx),
+      (e: any) => !/次数过多/.test(String(e?.message))
+    );
+  });
+
+  it("并发失败请求不能突破两步验证失败上限", async () => {
+    const service = await createPlusService();
+    const loginId = "limit-2fa-concurrent-fail";
+    cache.set(`login_2fa_code:${loginId}`, 45, { ttl: 60000 });
+    const ctx = { ip: "10.1.0.6" };
+    const results = await Promise.allSettled(
+      Array.from({ length: 61 }, () => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx))
+    );
+    const rateLimited = results.filter(item => item.status === "rejected" && /次数过多/.test(String(item.reason?.message))).length;
+    const attempted = results.filter(item => item.status === "rejected" && /Passkey验证失败/.test(String(item.reason?.message))).length;
+    assert.equal(rateLimited >= 1, true);
+    assert.equal(attempted <= 50, true);
+  });
+
+  it("并发请求不能突破两步验证Challenge上限", async () => {
+    const service = await createPlusService();
+    const loginId = "limit-2fa-concurrent";
+    cache.set(`login_2fa_code:${loginId}`, 44, { ttl: 60000 });
+    const ctx = { ip: "10.1.0.5" };
+    const results = await Promise.allSettled(Array.from({ length: 61 }, () => service.generateTwoFactorPasskeyOptions(loginId, ctx)));
+    const fulfilled = results.filter(item => item.status === "fulfilled").length;
+    assert.equal(fulfilled <= 60, true);
+    assert.equal(results.some(item => item.status === "rejected" && /频繁/.test(String(item.reason?.message))), true);
+  });
+});
+
+describe("LoginService Passkey客户端IP解析", () => {
+  it("只采信可信代理的XFF，非可信来源回退socket IP", () => {
+    const service = new LoginService();
+    (service as any).trustProxyCidrs = ["10.0.0.0/8"];
+
+    const trusted = (service as any).getPasskeyClientKey({
+      req: { socket: { remoteAddress: "10.0.0.2" } },
+      headers: { "x-forwarded-for": "203.0.113.9" },
+    });
+    assert.equal(trusted, "203.0.113.9");
+
+    const untrusted = (service as any).getPasskeyClientKey({
+      req: { socket: { remoteAddress: "203.0.113.9" } },
+      headers: { "x-forwarded-for": "1.2.3.4" },
+    });
+    assert.equal(untrusted, "203.0.113.9");
+  });
+
+  it("无法识别IP时拒绝，不使用全站unknown桶", () => {
+    const service = new LoginService();
+    assert.throws(() => (service as any).getPasskeyClientKey({}), /无法识别客户端IP/);
   });
 });

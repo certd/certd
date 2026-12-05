@@ -1,6 +1,6 @@
 import { ALL, Body, Controller, Get, Inject, Post, Provide, Query } from "@midwayjs/core";
 import { AccessGetter, AccessService, Constants, CrudController, isEnterprise, PermissionException, ValidateException } from "@certd/lib-server";
-import { cache, http, logger, utils } from "@certd/basic";
+import { http, logger, securityCache, utils } from "@certd/basic";
 import { newAccess } from "@certd/pipeline";
 import { ApiTags } from "@midwayjs/swagger";
 import { LocalCaService } from "../service/local-ca-service.js";
@@ -793,16 +793,16 @@ export class LocalCaController extends CrudController<LocalCaService> {
   }
 
   private assertStepUp(verifyToken: string | undefined, action: string) {
-    const tokenUserId = verifyToken ? cache.get(`secret_access_2fa:${verifyToken}`) : undefined;
-    const issuedAt = verifyToken ? cache.get(`secret_access_2fa_ts:${verifyToken}`) : undefined;
+    const tokenUserId = verifyToken ? securityCache.get(`secret_access_2fa:${verifyToken}`) : undefined;
+    const issuedAt = verifyToken ? securityCache.get(`secret_access_2fa_ts:${verifyToken}`) : undefined;
     // 敏感操作要求10秒内的新鲜验证令牌，避免复用旧令牌绕过二次确认
     const fresh = typeof issuedAt === "number" && Date.now() - issuedAt <= 10 * 1000;
     if (!verifyToken || tokenUserId !== this.getUserId() || !fresh) {
       throw new PermissionException(`为保障安全，${action}前请重新完成 2FA 或 Passkey 验证，并在验证后 10 秒内提交操作`);
     }
     // 一次性消费：敏感操作每次均需新鲜验证，防止10秒窗口内令牌重放
-    cache.delete(`secret_access_2fa:${verifyToken}`);
-    cache.delete(`secret_access_2fa_ts:${verifyToken}`);
+    securityCache.delete(`secret_access_2fa:${verifyToken}`);
+    securityCache.delete(`secret_access_2fa_ts:${verifyToken}`);
   }
 
   @Post("/crl/refresh", { description: Constants.per.authOnly, summary: "显式刷新Root CRL（需2FA/Passkey）" })

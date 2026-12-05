@@ -116,6 +116,9 @@ export default {
   passkeyHostnameNotSame: "Passkey hostname must be the same as the main domain",
   passkeyEnabledHelper:
     "1、Site must enable https \n2、Domain name must not change, otherwise the registered passkey will be invalid \n3、Domain name must be the same as the main domain, otherwise the registered passkey will be invalid",
+  passkeyUnusedDisable: "Disable unused passkeys after 30 days",
+  passkeyUnusedDisableHelper:
+    "Independent security option, disabled by default. When enabled, passkeys unused for 30 days are disabled and require TOTP 2FA to reactivate; users without TOTP may not be able to recover by themselves.",
 
   email: {
     templates: "Email Templates",
