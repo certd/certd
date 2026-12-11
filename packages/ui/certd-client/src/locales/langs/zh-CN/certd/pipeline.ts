@@ -62,6 +62,12 @@ export default {
   selectedCount: "已选择 {count} 项",
   batchForceRerun: "强制重新运行",
   batchRerun: "重新运行",
+  batchRunMode: "运行模式",
+  batchRunModeHelp: "强制重新运行：清除流水线所有状态，全部重新执行\n普通运行：成功过的任务会跳过\n仅失败流水线：跳过已成功和运行中的流水线，只运行失败或未完成的流水线",
+  batchRunModeNormal: "普通运行",
+  batchFailedOnly: "仅失败流水线",
+  batchFailedOnlyStarted: "已开始运行 {count} 条未成功流水线，已跳过 {skipped} 条",
+  batchAllSkipped: "所选流水线均已成功或正在运行，已全部跳过",
   applyCertificate: "申请证书",
   cronForm: {
     title: "定时脚本",

@@ -1326,7 +1326,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
     return list.length;
   }
 
-  async batchRerun(ids: number[], force: boolean, userId: any, projectId?: number): Promise<number> {
+  async batchRerun(ids: number[], force: boolean, userId: any, projectId?: number, failedOnly = false): Promise<number> {
     if (!isPlus()) {
       throw new NeedVIPException("此功能需要升级Certd专业版");
     }
@@ -1344,15 +1344,23 @@ export class PipelineService extends BaseService<PipelineEntity> {
     const list = await this.repository.find({
       select: {
         id: true,
+        status: true,
       },
       where: where,
     });
 
-    ids = list.map(item => item.id);
+    let targetIds = list.map(item => item.id);
+    if (failedOnly) {
+      // 仅失败流水线：跳过已成功和正在运行的流水线，避免重复排队
+      const needRerun = list.filter(item => {
+        return item.status !== ResultType.success && item.status !== ResultType.start;
+      });
+      targetIds = needRerun.map(item => item.id);
+    }
 
     //异步执行
-    this.startBatchRerun(userId, ids, force);
-    return ids.length;
+    this.startBatchRerun(userId, targetIds, force);
+    return targetIds.length;
   }
 
   startBatchRerun(userId: number, ids: number[], force: boolean) {
