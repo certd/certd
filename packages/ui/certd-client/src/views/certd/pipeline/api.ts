@@ -133,11 +133,11 @@ export async function BatchDelete(pipelineIds: number[]): Promise<void> {
     data: { ids: pipelineIds },
   });
 }
-export async function BatchRerun(pipelineIds: number[], force: boolean): Promise<void> {
+export async function BatchRerun(pipelineIds: number[], force: boolean, failedOnly = false): Promise<{ count: number }> {
   return await request({
     url: apiPrefix + "/batchRerun",
     method: "post",
-    data: { ids: pipelineIds, force },
+    data: { ids: pipelineIds, force, failedOnly },
   });
 }
 

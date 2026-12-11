@@ -62,6 +62,13 @@ export default {
   selectedCount: "Selected {count} items",
   batchForceRerun: "Force Rerun",
   batchRerun: "Rerun",
+  batchRunMode: "Run Mode",
+  batchRunModeHelp:
+    "Force rerun: clear all pipeline state and rerun everything\nNormal run: tasks that already succeeded are skipped\nFailed pipelines only: skip successful and running pipelines, and run failed or unfinished ones",
+  batchRunModeNormal: "Normal Run",
+  batchFailedOnly: "Failed Pipelines Only",
+  batchFailedOnlyStarted: "Started {count} unsuccessful pipelines, skipped {skipped}",
+  batchAllSkipped: "All selected pipelines already succeeded or are running; nothing to rerun",
   applyCertificate: "Apply for Certificate",
   cronForm: {
     title: "Scheduled Script",
