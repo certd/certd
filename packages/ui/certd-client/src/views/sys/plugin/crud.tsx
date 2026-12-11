@@ -23,11 +23,16 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
   const syncOnlinePlugins = context.syncOnlinePlugins;
   let lastType = "";
   const pageRequest = async (query: UserPageQuery): Promise<UserPageRes> => {
-    if (lastType && lastType != query?.query?.type) {
+    const queryData = query.query || {};
+    query.query = queryData;
+    if (!queryData.type) {
+      // 重置查询条件会清空来源，按当前来源标签查询
+      queryData.type = context.activeSource.value;
+    }
+    if (lastType && lastType != queryData.type) {
       query.page.offset = 0;
     }
-    lastType = query?.query?.type;
-    const queryData = query.query || {};
+    lastType = queryData.type;
     const sortBy = queryData.sortBy;
     delete queryData.sortBy;
     if (sortBy === "score" || sortBy === "downloadCount") {
