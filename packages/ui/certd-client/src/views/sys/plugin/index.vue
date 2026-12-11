@@ -69,7 +69,7 @@ async function syncOnlinePlugins(options?: { showSuccess?: boolean }) {
   }
 }
 
-const context = { lastSyncTime, syncLoading, syncOnlinePlugins };
+const context = { lastSyncTime, syncLoading, syncOnlinePlugins, activeSource };
 const { crudBinding, crudRef, crudExpose } = useFs({ createCrudOptions, context });
 function changeSource(source: string) {
   activeSource.value = source;
