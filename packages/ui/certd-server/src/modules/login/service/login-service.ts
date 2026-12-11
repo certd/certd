@@ -4,7 +4,7 @@ import jwt from "jsonwebtoken";
 import { AuthException, CommonException, Need2FAException, SysPrivateSettings, SysSettingsService } from "@certd/lib-server";
 import { RoleService } from "../../sys/authority/service/role-service.js";
 import { UserEntity } from "../../sys/authority/entity/user.js";
-import { cache, logger, utils } from "@certd/basic";
+import { cache, logger, securityCache, utils } from "@certd/basic";
 import { LoginErrorException } from "@certd/lib-server";
 import { CodeService } from "../../basic/service/code-service.js";
 import { TwoFactorService } from "../../mine/service/two-factor-service.js";
@@ -191,7 +191,7 @@ export class LoginService {
     if (authenticatorSetting.enabled && twoFactorSetting.loginEnabled !== false) {
       //要检查
       const randomKey = utils.id.simpleNanoId(12);
-      cache.set(`login_2fa_code:${randomKey}`, userId, {
+      securityCache.set(`login_2fa_code:${randomKey}`, userId, {
         ttl: 60 * 1000 * 2,
       });
       throw new Need2FAException("已开启多重认证，请在2分钟内输入OPT验证码", randomKey);
@@ -203,11 +203,16 @@ export class LoginService {
     if (!isPlus()) {
       throw new Error("本功能需要开通Certd专业版");
     }
-    const userId = cache.get(`login_2fa_code:${req.loginId}`);
+    const userId = securityCache.get(`login_2fa_code:${req.loginId}`);
     if (!userId) {
       throw new AuthException("已超时，请返回重新登录");
     }
     await this.twoFactorService.verifyAuthenticatorCode(userId, req.verifyCode);
+    // 既有OTP流程同样存在重复使用风险：验证通过后原子消费会话，最多签发一次
+    const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
+    if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
+      throw new AuthException("登录会话已失效，请返回重新登录");
+    }
 
     const user = await this.userService.info(userId);
     if (!user) {
@@ -220,7 +225,7 @@ export class LoginService {
     if (!loginId) {
       throw new AuthException("登录会话已失效，请返回重新登录");
     }
-    const userId = cache.get(`login_2fa_code:${loginId}`);
+    const userId = securityCache.get(`login_2fa_code:${loginId}`);
     if (!userId) {
       throw new AuthException("已超时，请返回重新登录");
     }
@@ -260,8 +265,11 @@ export class LoginService {
       purpose: "login2fa",
       requireUserVerification: true,
     });
-    // Passkey已验证，消费登录2FA会话，避免验证码重复使用
-    cache.delete(`login_2fa_code:${req.loginId}`);
+    // Passkey已验证：原子消费2FA会话，只有消费成功且userId一致才签发JWT。
+    const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
+    if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
+      throw new AuthException("登录会话已失效，请返回重新登录");
+    }
     const user = await this.userService.info(userId);
     if (!user) {
       throw new AuthException("用户不存在");
