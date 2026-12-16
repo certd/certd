@@ -73,7 +73,7 @@ describe("SysPlusController 审计日志", () => {
       const result = await controller.bindUrl({ url, url2 });
 
       assert.equal(result.data, true);
-      assert.deepEqual(auditLogs, [{ content: "绑定了站点地址" }]);
+      assert.deepEqual(auditLogs, [{ content: `绑定了站点地址,bindUrl:${url},bindUrl2:${url2}` }]);
     });
   }
 
