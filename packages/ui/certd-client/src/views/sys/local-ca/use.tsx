@@ -103,6 +103,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
               { label: "RSA 4096", value: "rsa4096" },
               { label: "ECDSA P-256", value: "ecdsa256" },
               { label: "ECDSA P-384", value: "ecdsa384" },
+              { label: "SM2（国密）", value: "sm2" },
             ],
           }),
           form: { required: true, col: { span: 12 } },
@@ -272,6 +273,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
               { label: "RSA 4096", value: "rsa4096" },
               { label: "ECDSA P-256", value: "ecdsa256" },
               { label: "ECDSA P-384", value: "ecdsa384" },
+              { label: "SM2（国密）", value: "sm2" },
             ],
           }),
           form: { required: true, col: { span: 12 } },
@@ -826,6 +828,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       rsa4096: "RSA 4096",
       ecdsa256: "ECDSA P-256",
       ecdsa384: "ECDSA P-384",
+      sm2: "SM2（国密）",
     };
     let allowedDomains = t("certd.localCa.unlimited");
     try {

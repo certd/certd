@@ -710,4 +710,56 @@ describe("imported intermediate mixed CRL confirmation", () => {
     const ok = await validateImportedIntermediateCa({ certPem: int.certPem, privateKeyPem: int.privateKeyPem, parentCertPem: root.certPem, expectedCrlUrl, allowExternalCrl: true });
     assert.equal(ok.hasExternalCrl, true);
   });
+
+  it("支持 SM2 根CA、中间CA、叶子证书、导入和 CRL", async () => {
+    const root = await createRootCa({
+      subject: { CN: "SM2 Test Root CA" },
+      keyType: "sm2",
+      validityYears: 5,
+    });
+    assert.equal(root.keyType, "sm2");
+    assert.equal(root.keySize, 256);
+    const rootCert = new X509Certificate(root.certPem);
+    assert.equal(rootCert.verify(rootCert.publicKey), true);
+    const importedRoot = await validateImportedRootCa({ certPem: root.certPem, privateKeyPem: root.privateKeyPem });
+    assert.equal(importedRoot.keyType, "sm2");
+
+    const intermediate = await createIntermediateCa({
+      rootCertPem: root.certPem,
+      rootPrivateKeyPem: root.privateKeyPem,
+      subject: { CN: "SM2 Test Intermediate CA" },
+      keyType: "sm2",
+      validityYears: 3,
+      crlDistributionPoint: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    const intermediateCert = new X509Certificate(intermediate.certPem);
+    assert.equal(intermediateCert.verify(rootCert.publicKey), true);
+
+    const issued = await issueLeafCertificate({
+      caCertPem: intermediate.certPem,
+      caPrivateKeyPem: intermediate.privateKeyPem,
+      domains: ["sm2.example.com", "*.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+      crlDistributionPoint: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    const leafCert = new X509Certificate(issued.certPem);
+    assert.equal(leafCert.verify(intermediateCert.publicKey), true);
+    assert.match(leafCert.subjectAltName, /sm2\.example\.com/);
+    assert.match(leafCert.subjectAltName, /\*\.sm2\.example\.com/);
+    assert.equal(leafCert.checkPrivateKey(crypto.createPrivateKey(issued.key)), true);
+
+    const summary = getX509Summary(issued.crt);
+    assert.match(summary.signatureAlgorithm, /SM2/i);
+    assert.equal(summary.ca, false);
+    assert.ok(summary.keyUsage.includes("digitalSignature"));
+
+    const crl = await createCrl({
+      caCertPem: intermediate.certPem,
+      caPrivateKeyPem: intermediate.privateKeyPem,
+      entries: [{ serialNumber: issued.serialNumber, revokeTime: Date.now() - 1000 }],
+    });
+    const parsed = new x509.X509Crl(crl.pem);
+    assert.ok(parsed.findRevoked(issued.serialNumber));
+  });
 });

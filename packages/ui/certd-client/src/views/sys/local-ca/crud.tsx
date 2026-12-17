@@ -52,6 +52,7 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
       { label: "RSA 4096", value: "rsa4096", color: "purple" },
       { label: "ECDSA P-256", value: "ecdsa256", color: "green" },
       { label: "ECDSA P-384", value: "ecdsa384", color: "cyan" },
+      { label: "SM2（国密）", value: "sm2", color: "gold" },
     ],
   });
   const usageDict = dict({

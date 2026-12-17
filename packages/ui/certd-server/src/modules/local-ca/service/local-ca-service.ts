@@ -53,6 +53,13 @@ function isUniqueConstraintError(e: any) {
   return ["SQLITE_CONSTRAINT", "23505", "ER_DUP_ENTRY"].includes(code) || /UNIQUE constraint failed|duplicate key|Duplicate entry/i.test(message);
 }
 
+function hashAlgorithmOf(keyType?: string) {
+  if (keyType === "sm2") {
+    return "SM3";
+  }
+  return "SHA256";
+}
+
 /**
  * 从fullchain PEM解析叶子证书（首张证书）的NotAfter毫秒时间戳。
  * ACME Order的expiresTime是订单TTL（数天），不是证书有效期；吊销记录/CRL与归档检查必须用证书NotAfter，
@@ -543,7 +550,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.parentId = null;
     bean.keyType = keyType;
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -604,7 +611,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.parentId = root.id;
     bean.keyType = material.keyType || "rsa2048";
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(bean.keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -689,7 +696,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.parentId = root.id;
     bean.keyType = material.keyType || old.keyType;
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(bean.keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -865,7 +872,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.parentId = parent?.id ?? null;
     bean.keyType = material.keyType || "rsa2048";
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(bean.keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;

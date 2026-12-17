@@ -175,6 +175,7 @@ export class CertApplyLocalCa extends CertApplyPlugin {
         { value: "rsa4096", label: "RSA 4096" },
         { value: "ecdsa256", label: "ECDSA P-256" },
         { value: "ecdsa384", label: "ECDSA P-384" },
+        { value: "sm2", label: "SM2（国密）" },
       ],
     },
     required: true,
