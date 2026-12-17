@@ -46,7 +46,7 @@ export class QiniuAccess extends BaseAccess {
       logger: this.ctx.logger,
     });
     const url = `https://api.qiniu.com/domain?limit=${req.pageSize || 1000}`;
-    const res = await qiniuClient.doRequest(url, "get");
+    const res = await qiniuClient.doRequestV2(url, "get");
     return res.domains || [];
   }
 }
