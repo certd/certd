@@ -431,10 +431,9 @@ export class CnameRecordService extends BaseService<CnameRecordEntity> {
     targetCnameDomain = punycode.toASCII(targetCnameDomain1);
     if (cnameRecords.length > 0) {
       for (const cnameRecord of cnameRecords) {
-        if (cnameRecord.toLowerCase() !== targetCnameDomain.toLowerCase() && cnameRecord.toLowerCase() !== targetCnameDomain1.toLowerCase()) {
+        if (cnameRecord.toLowerCase() !== targetCnameDomain.toLowerCase()) {
           //确保只有一个cname记录
           logger.info(`检查到CNAME记录 ${cnameRecord}，与目标CNAME记录 ${targetCnameDomain} 不匹配`);
-          logger.info(`检查到CNAME记录 ${cnameRecord}，与目标CNAME记录 ${targetCnameDomain1} 不匹配`);
           throw new Error(`${acmeRecordDomain}存在多个CNAME记录，请删除多余的CNAME记录：${cnameRecord}`);
         }
       }
