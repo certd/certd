@@ -4,7 +4,7 @@ import jwt from "jsonwebtoken";
 import { AuthException, CommonException, Need2FAException, SysPrivateSettings, SysSettingsService } from "@certd/lib-server";
 import { RoleService } from "../../sys/authority/service/role-service.js";
 import { UserEntity } from "../../sys/authority/entity/user.js";
-import { cache, logger, utils } from "@certd/basic";
+import { cache, logger, securityCache, utils } from "@certd/basic";
 import { LoginErrorException } from "@certd/lib-server";
 import { CodeService } from "../../basic/service/code-service.js";
 import { TwoFactorService } from "../../mine/service/two-factor-service.js";
@@ -15,8 +15,14 @@ import { OauthBoundService } from "./oauth-bound-service.js";
 import { PasskeyService } from "./passkey-service.js";
 import { InviteService } from "@certd/commercial-core";
 import { EntityManager } from "typeorm";
+import { resolveClientIp } from "../../acme-server/protocol/acme-access.js";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
+const PASSKEY_LOGIN_MAX_FAILURES = 50;
+const PASSKEY_IP_MAX_FAILURES = 100;
+const PASSKEY_LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const PASSKEY_CHALLENGE_LIMIT = 60;
+const PASSKEY_CHALLENGE_WINDOW_MS = 5 * 60 * 1000;
 
 /**
  */
@@ -32,6 +38,8 @@ export class LoginService {
   codeService: CodeService;
   @Config("auth.jwt")
   private jwt: any;
+  @Config("koa.trustProxyCidrs")
+  private trustProxyCidrs: string[] = ["127.0.0.0/8", "::1/128"];
 
   @Inject()
   sysSettingsService: SysSettingsService;
@@ -49,6 +57,13 @@ export class LoginService {
 
   @Inject()
   inviteService: InviteService;
+
+  private resolveRequestIp(ctx: any): string | null {
+    const socketIp = ctx?.req?.socket?.remoteAddress || ctx?.request?.socket?.remoteAddress || ctx?.socket?.remoteAddress || ctx?.ip;
+    const xff = ctx?.get?.("x-forwarded-for") || ctx?.headers?.["x-forwarded-for"];
+    const trusted = Array.isArray(this.trustProxyCidrs) && this.trustProxyCidrs.length ? this.trustProxyCidrs : ["127.0.0.0/8", "::1/128"];
+    return resolveClientIp(String(socketIp || ""), xff, trusted) || null;
+  }
 
   checkIsBlocked(username: string) {
     const blockDurationKey = `login_block_duration:${username}`;
@@ -241,6 +256,7 @@ export class LoginService {
     }
     await this.assertPasskeyLoginEnabled();
     const userId = this.getTwoFactorLoginUserId(loginId);
+    this.assertPasskeyChallengeLimit("login2fa", ctx, userId);
     return await this.passkeyService.generateAuthenticationOptions(ctx, {
       userId,
       purpose: "login2fa",
@@ -255,18 +271,20 @@ export class LoginService {
     }
     await this.assertPasskeyLoginEnabled();
     const userId = this.getTwoFactorLoginUserId(req.loginId);
-    await this.passkeyService.verifyAuthenticationResponse(req.credential, req.challenge, ctx, {
-      expectedUserId: userId,
-      purpose: "login2fa",
-      requireUserVerification: true,
+    return await this.withPasskeyFailureLimit("login2fa", ctx, userId, async () => {
+      await this.passkeyService.verifyAuthenticationResponse(req.credential, req.challenge, ctx, {
+        expectedUserId: userId,
+        purpose: "login2fa",
+        requireUserVerification: true,
+      });
+      // Passkey已验证，消费登录2FA会话，避免验证码重复使用
+      cache.delete(`login_2fa_code:${req.loginId}`);
+      const user = await this.userService.info(userId);
+      if (!user) {
+        throw new AuthException("用户不存在");
+      }
+      return this.generateToken(user);
     });
-    // Passkey已验证，消费登录2FA会话，避免验证码重复使用
-    cache.delete(`login_2fa_code:${req.loginId}`);
-    const user = await this.userService.info(userId);
-    if (!user) {
-      throw new AuthException("用户不存在");
-    }
-    return this.generateToken(user);
   }
 
   private async onLoginSuccess(info: UserEntity) {
@@ -361,9 +379,61 @@ export class LoginService {
     return this.generateToken(info);
   }
 
+  private getPasskeyClientKey(ctx: any) {
+    const ip = this.resolveRequestIp(ctx);
+    if (!ip) {
+      throw new CommonException("无法识别客户端IP，已拒绝Passkey请求");
+    }
+    return ip;
+  }
+
+  private getPasskeyLimitKey(scope: string, ctx: any, userId?: number, identity?: string) {
+    const userPart = userId != null ? `:${userId}` : "";
+    const identityPart = identity ? `:${String(identity).slice(0, 128)}` : "";
+    return `passkey_rate:${scope}:${this.getPasskeyClientKey(ctx)}${userPart}${identityPart}`;
+  }
+
+  private assertPasskeyChallengeLimit(scope: string, ctx: any, userId?: number) {
+    const limitKey = this.getPasskeyLimitKey(`${scope}:challenge`, ctx, userId);
+    const count = securityCache.increment(limitKey, { ttl: PASSKEY_CHALLENGE_WINDOW_MS });
+    if (count > PASSKEY_CHALLENGE_LIMIT) {
+      throw new CommonException("Passkey登录请求过于频繁，请稍后再试");
+    }
+  }
+
+  private async withPasskeyFailureLimit<T>(scope: string, ctx: any, userId: number | undefined, action: () => Promise<T>, identity?: string): Promise<T> {
+    const failKey = this.getPasskeyLimitKey(`${scope}:fail`, ctx, userId, identity);
+    const ipFailKey = this.getPasskeyLimitKey(`${scope}:ipfail`, ctx);
+    // 先原子占用尝试次数再执行验证，避免并发请求同时通过get检查后突破上限
+    const ipAttempts = securityCache.increment(ipFailKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+    if (ipAttempts > PASSKEY_IP_MAX_FAILURES) {
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
+    const attempts = securityCache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+    if (attempts > PASSKEY_LOGIN_MAX_FAILURES) {
+      securityCache.decrement(ipFailKey);
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
+    const result = await action();
+    securityCache.delete(failKey);
+    // IP总量桶按失败计：成功请求释放本次预占
+    securityCache.decrement(ipFailKey);
+    return result;
+  }
+
+  /** 主登录Passkey选项：站点关闭Passkey后必须整体拒绝，不能只靠前端隐藏入口。 */
+  async generatePasskeyLoginOptions(ctx: any) {
+    await this.assertPasskeyLoginEnabled();
+    this.assertPasskeyChallengeLimit("login", ctx);
+    return await this.passkeyService.generateAuthenticationOptions(ctx);
+  }
+
   async loginByPasskey(req: { credential: any; challenge: string }, ctx: any) {
-    const { credential, challenge } = req;
-    const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
-    return this.generateToken(user);
+    await this.assertPasskeyLoginEnabled();
+    return await this.withPasskeyFailureLimit("login", ctx, undefined, async () => {
+      const { credential, challenge } = req;
+      const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
+      return this.generateToken(user);
+    }, req.credential?.id);
   }
 }

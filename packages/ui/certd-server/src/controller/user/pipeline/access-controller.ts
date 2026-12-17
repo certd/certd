@@ -5,7 +5,7 @@ import { AuthService } from "../../../modules/sys/authority/service/auth-service
 import { AccessDefine } from "@certd/pipeline";
 import { ApiTags } from "@midwayjs/swagger";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
-import { cache } from "@certd/basic";
+import { securityCache } from "@certd/basic";
 
 /**
  * 授权
@@ -105,7 +105,7 @@ export class AccessController extends CrudController<AccessService> {
 
   @Post("/getSecretPlain", { description: Constants.per.authOnly, summary: "获取授权配置明文密钥" })
   async getSecretPlain(@Body(ALL) body: { id: number; key: string; verifyToken: string }) {
-    const tokenUserId = cache.get(`secret_access_2fa:${body.verifyToken}`);
+    const tokenUserId = securityCache.get(`secret_access_2fa:${body.verifyToken}`);
     if (tokenUserId !== this.getUserId()) {
       throw new Error("请先验证 2FA 后再查看加密密钥");
     }
