@@ -1,5 +1,7 @@
 import { AbstractTaskPlugin, IsTaskPlugin, pluginGroups, RunStrategy, TaskInput } from "@certd/pipeline";
 import { CertApplyPluginNames, CertInfo } from "@certd/plugin-cert";
+import { createCertDomainGetterInputDefine } from "@certd/plugin-lib";
+import dayjs from "dayjs";
 import { TencentSslClient } from "../../../plugin-lib/tencent/index.js";
 
 @IsTaskPlugin({
@@ -49,6 +51,16 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
     required: true,
   })
   tencentCertId!: string | CertInfo;
+
+  @TaskInput(
+    createCertDomainGetterInputDefine({
+      certInputKey: "tencentCertId",
+      props: {
+        required: false,
+      },
+    })
+  )
+  certDomains!: string[];
 
   @TaskInput({
     title: "资源类型",
@@ -114,24 +126,37 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
   })
   instanceIdList!: string[];
 
+  @TaskInput({
+    title: "ALB部署证书类型",
+    value: "default",
+    component: {
+      name: "a-select",
+      vModel: "value",
+      options: [
+        { label: "默认证书", value: "default" },
+        { label: "扩展证书", value: "extension" },
+      ],
+    },
+    helper: "仅 ALB 生效：默认证书替换监听器的默认证书；扩展证书保留默认证书并追加绑定",
+    required: true,
+  })
+  deployType = "default";
+
+  @TaskInput({
+    title: "是否清理过期证书",
+    value: true,
+    component: {
+      name: "a-switch",
+      vModel: "checked",
+    },
+    helper: "仅 ALB 生效：部署前解绑监听器上已过期的扩展证书",
+    required: true,
+  })
+  clearExpiredCert!: boolean;
+
   async onInstance() {}
   async execute(): Promise<void> {
     const access = await this.getAccess(this.accessId);
-
-    const sdk = await (this as any).importRuntime("tencentcloud-sdk-nodejs/tencentcloud/services/ssl/v20191205/index.js");
-    const Client = sdk.v20191205.Client;
-    const client = new Client({
-      credential: {
-        secretId: access.secretId,
-        secretKey: access.secretKey,
-      },
-      region: this.region,
-      profile: {
-        httpProfile: {
-          endpoint: `ssl.${access.intlDomain()}tencentcloudapi.com`,
-        },
-      },
-    });
 
     let certId: string = null;
     if (typeof this.tencentCertId === "string") {
@@ -162,6 +187,20 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
       await this.deployAlb(access, certId, albIds);
     }
     if (otherIds.length > 0) {
+      const sdk = await (this as any).importRuntime("tencentcloud-sdk-nodejs/tencentcloud/services/ssl/v20191205/index.js");
+      const Client = sdk.v20191205.Client;
+      const client = new Client({
+        credential: {
+          secretId: access.secretId,
+          secretKey: access.secretKey,
+        },
+        region: this.region,
+        profile: {
+          httpProfile: {
+            endpoint: `ssl.${access.intlDomain()}tencentcloudapi.com`,
+          },
+        },
+      });
       const params = {
         CertificateId: certId,
         ResourceType: this.resourceType,
@@ -213,27 +252,110 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
       },
     });
 
+    const sslClient = this.clearExpiredCert === true ? new TencentSslClient({ access, logger: this.logger }) : null;
     for (const instanceId of instanceIds) {
       const { loadBalancerId, listenerId } = this.parseAlbInstanceId(instanceId);
-      const certRet = await client.DescribeListenerCertificates({
-        LoadBalancerId: loadBalancerId,
-        ListenerId: listenerId,
-        CertificateType: "SVR",
-        MaxResults: 100,
-      });
-      this.checkRet(certRet);
-      const certificates = certRet.Certificates || [];
-      const extraCertificateIds = certificates
-        .filter((item: any) => !item.IsDefault && item.CertificateId && item.CertificateId !== certId)
-        .map((item: any) => item.CertificateId);
+      const certificates = await this.getListenerCertificates(client, loadBalancerId, listenerId);
+      let activeCertificates = certificates;
+      if (sslClient) {
+        try {
+          activeCertificates = await this.clearExpiredAlbCertificates(client, sslClient, loadBalancerId, listenerId, certificates);
+        } catch (e) {
+          this.logger.error(`清理ALB监听器过期证书失败: loadBalancerId=${loadBalancerId}, listenerId=${listenerId}`, e);
+        }
+      }
+      const certificateIds = this.buildAlbCertificateIds(activeCertificates, certId);
       const res = await client.ModifyListenerAttributes({
         LoadBalancerId: loadBalancerId,
         ListenerId: listenerId,
-        CertificateIds: [certId, ...extraCertificateIds],
+        CertificateIds: certificateIds,
       });
       this.checkRet(res);
       this.logger.info(`ALB证书部署成功: loadBalancerId=${loadBalancerId}, listenerId=${listenerId}, certId=${certId}`);
     }
+  }
+
+  private buildAlbCertificateIds(certificates: any[], certId: string) {
+    const extraCertificateIds = certificates
+      .filter((item: any) => !item.IsDefault && item.CertificateId)
+      .map((item: any) => item.CertificateId);
+    if (this.deployType === "extension") {
+      const defaultCertificate = certificates.find((item: any) => item.IsDefault && item.CertificateId);
+      if (!defaultCertificate) {
+        throw new Error("ALB监听器没有默认证书，无法部署扩展证书");
+      }
+      return this.uniqueCertificateIds([defaultCertificate.CertificateId, ...extraCertificateIds, certId]);
+    }
+    return this.uniqueCertificateIds([certId, ...extraCertificateIds]);
+  }
+
+  private uniqueCertificateIds(certificateIds: string[]) {
+    return [...new Set(certificateIds.filter(item => Boolean(item)))];
+  }
+
+  private async clearExpiredAlbCertificates(
+    client: any,
+    sslClient: TencentSslClient,
+    loadBalancerId: string,
+    listenerId: string,
+    certificates: any[]
+  ) {
+    const extraCertificates = certificates.filter((item: any) => !item.IsDefault && item.CertificateId);
+    const expiredCertificateIds: string[] = [];
+    for (const certificate of extraCertificates) {
+      const detail = await sslClient.DescribeCertificate({
+        CertificateId: certificate.CertificateId,
+      });
+      const certEndTime = detail?.CertEndTime;
+      if (!certEndTime) {
+        continue;
+      }
+      const expireTime = dayjs(certEndTime);
+      if (expireTime.isValid() && expireTime.isBefore(dayjs())) {
+        this.logger.info(`ALB监听器证书已过期: loadBalancerId=${loadBalancerId}, listenerId=${listenerId}, certId=${certificate.CertificateId}, CertEndTime=${certEndTime}`);
+        expiredCertificateIds.push(certificate.CertificateId);
+      }
+    }
+    if (expiredCertificateIds.length === 0) {
+      return certificates;
+    }
+    const res = await client.DisassociateListenerAdditionalCertificates({
+      LoadBalancerId: loadBalancerId,
+      ListenerId: listenerId,
+      CertificateIds: expiredCertificateIds,
+    });
+    this.checkRet(res);
+    this.logger.info(`ALB监听器过期扩展证书已解绑: loadBalancerId=${loadBalancerId}, listenerId=${listenerId}, certIds=${expiredCertificateIds.join(",")}`);
+    const expiredIdSet = new Set(expiredCertificateIds);
+    return certificates.filter((item: any) => !expiredIdSet.has(item.CertificateId));
+  }
+
+  private async getListenerCertificates(client: any, loadBalancerId: string, listenerId: string) {
+    const certificates: any[] = [];
+    const seenTokens = new Set<string>();
+    let nextToken: string = null;
+    while (true) {
+      const params: any = {
+        LoadBalancerId: loadBalancerId,
+        ListenerId: listenerId,
+        CertificateType: "SVR",
+        MaxResults: 100,
+      };
+      if (nextToken) {
+        params.NextToken = nextToken;
+      }
+      const certRet = await client.DescribeListenerCertificates(params);
+      this.checkRet(certRet);
+      if (Array.isArray(certRet.Certificates)) {
+        certificates.push(...certRet.Certificates);
+      }
+      nextToken = certRet.NextToken;
+      if (!nextToken || seenTokens.has(nextToken)) {
+        break;
+      }
+      seenTokens.add(nextToken);
+    }
+    return certificates;
   }
 
   checkRet(ret: any) {

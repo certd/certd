@@ -33,6 +33,22 @@ input:
         - UploadCertToTencent
     required: true
     order: 0
+  certDomains:
+    title: 当前证书域名
+    component:
+      name: cert-domains-getter
+    mergeScript: |2-
+
+              return {
+                component:{
+                    inputKey: ctx.compute(({form})=>{
+                      return form.tencentCertId
+                    }),
+                }
+              }
+    template: false
+    required: false
+    order: 0
   resourceType:
     title: 资源类型
     component:
@@ -89,6 +105,29 @@ input:
       open: false
       mode: tags
     helper: 'CLB：lb-xxx|lbl-xxx（开启SNI可追加 |域名）；ALB：alb-xxx|lst-xxx。[参考文档](https://cloud.tencent.com/document/product/400/91667)'
+    order: 0
+  deployType:
+    title: ALB部署证书类型
+    helper: '仅 ALB 生效：默认证书替换监听器的默认证书；扩展证书保留默认证书并追加绑定'
+    value: default
+    component:
+      name: a-select
+      vModel: value
+      options:
+        - label: 默认证书
+          value: default
+        - label: 扩展证书
+          value: extension
+    required: true
+    order: 0
+  clearExpiredCert:
+    title: 是否清理过期证书
+    helper: '仅 ALB 生效：部署前解绑监听器上已过期的扩展证书'
+    value: true
+    component:
+      name: a-switch
+      vModel: checked
+    required: true
     order: 0
 output: {}
 pluginType: deploy
