@@ -61,8 +61,8 @@ export class PlusService {
     return res;
   }
 
-  async register() {
-    const plusRequestService = await this.getPlusRequestService();
+  async register(plusRequestService?: PlusRequestService) {
+    plusRequestService = plusRequestService || (await this.getPlusRequestService());
     const licenseInfo: SysLicenseInfo = await this.sysSettingsService.getSetting(SysLicenseInfo);
     if (!licenseInfo.license) {
       await plusRequestService.register();
@@ -115,14 +115,14 @@ export class PlusService {
     });
   }
 
-  async getAccessToken() {
+  async getAccessToken(plusRequestService?: PlusRequestService) {
     const cacheKey = "certd:subject:access_token";
     const token = cache.get(cacheKey);
     if (token) {
       return token;
     }
-    const plusRequestService = await this.getPlusRequestService();
-    await this.register();
+    plusRequestService = plusRequestService || (await this.getPlusRequestService());
+    await this.register(plusRequestService);
     const res = await plusRequestService.getAccessToken();
     const ttl = res.expiresIn * 1000 - Date.now().valueOf();
     cache.set(cacheKey, res.accessToken, {
@@ -158,20 +158,53 @@ export class PlusService {
   }
 
   async requestWithToken(config: HttpRequestConfig) {
-    const plusRequestService = await this.getPlusRequestService();
-    const token = await this.getAccessToken();
-    merge(config, {
-      baseURL: plusRequestService.getBaseURL(),
-      method: "post",
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
+    return await this.requestWithPlusServerFallback(async plusRequestService => {
+      const token = await this.getAccessToken(plusRequestService);
+      const requestConfig: HttpRequestConfig = merge({}, config, {
+        baseURL: plusRequestService.getBaseURL(),
+        method: "post",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const res = await http.request(requestConfig);
+      if (res.code !== 0) {
+        throw new Error(res.message);
+      }
+      return res.data;
     });
-    const res = await http.request(config);
-    if (res.code !== 0) {
-      throw new Error(res.message);
+  }
+
+  private async requestWithPlusServerFallback<T>(request: (plusRequestService: PlusRequestService) => Promise<T>): Promise<T> {
+    const plusRequestService = await this.getPlusRequestService();
+    const baseUrls = [...new Set(plusRequestService.plusServerBaseUrls || [])];
+    if (baseUrls.length === 0) {
+      return await request(plusRequestService);
     }
-    return res.data;
+
+    let lastError: any = null;
+    for (const baseUrl of baseUrls) {
+      plusRequestService._validPlusServerBaseUrl = baseUrl;
+      plusRequestService._lastCheckTime = Date.now();
+      try {
+        return await request(plusRequestService);
+      } catch (e) {
+        lastError = e;
+        if (!this.isRetryablePlusError(e)) {
+          throw e;
+        }
+        logger.warn(`Plus服务节点请求失败，尝试切换下一个节点: ${baseUrl}`, e?.message || e);
+      }
+    }
+    throw lastError;
+  }
+
+  private isRetryablePlusError(error: any) {
+    const status = error?.response?.status ?? error?.status ?? error?.statusCode;
+    if ([502, 503, 504].includes(status)) {
+      return true;
+    }
+    return ["ECONNABORTED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND"].includes(error?.code);
   }
 
   async request(config: HttpRequestConfig) {
