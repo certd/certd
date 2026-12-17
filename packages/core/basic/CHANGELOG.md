@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
+
+### Features
+
+* 新增本地CA管理, 本地ACME 服务 ([#844](https://github.com/certd/certd/issues/844)) ([7422cdc](https://github.com/certd/certd/commit/7422cdca9a632bef249f6dac64220348200172cb)), closes [#6](https://github.com/certd/certd/issues/6) [#7](https://github.com/certd/certd/issues/7) [#8](https://github.com/certd/certd/issues/8)
+
 ## [1.47.2](https://github.com/certd/certd/compare/v1.47.1...v1.47.2) (2026-11-21)
 
 **Note:** Version bump only for package @certd/basic

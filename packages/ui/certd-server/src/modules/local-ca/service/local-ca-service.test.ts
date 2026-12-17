@@ -1083,7 +1083,7 @@ describe("LocalCaService", () => {
     assert.ok(Number(second.crlNumber) > Number(first.crlNumber));
   });
 
-  it("Root私钥仅用于签中间CA和导出，不参与在线CRL签名", async () => {
+  it("创建中间CA后生成Root CRL，并允许导出Root私钥", async () => {
     const { service } = createService();
     const root = await service.generateCa({
       userId: 1,
@@ -1111,7 +1111,9 @@ describe("LocalCaService", () => {
     const exportedContent = await fs.promises.readFile(exported.path, "utf8");
     const mode = (await fs.promises.stat(exported.path)).mode & 0o777;
     assert.match(exportedContent, /BEGIN PRIVATE KEY/);
-    assert.equal(mode, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(mode, 0o600);
+    }
     await fs.promises.unlink(exported.path);
   });
 

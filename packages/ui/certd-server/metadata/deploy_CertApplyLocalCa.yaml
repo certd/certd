@@ -6,45 +6,37 @@ name: CertApplyLocalCa
 icon: ph:seal-check
 title: 本地CA证书申请
 group: cert
-desc: 支持本地CA直接签发、本地ACME与远程ACME三种模式；客户端需信任对应根CA，建议用于内部/测试环境
+desc: 提供本地CA直接签发与本地ACME两种模式，适用于内部及测试环境；客户端须信任对应根CA。远程ACME请使用通用证书申请任务，并由管理员配置自定义颁发机构。
 i18n:
   en-US:
     title: Request Certificate (Local CA)
     desc: >-
-      Issue certificates through local direct signing, local ACME, or a remote
-      ACME server. Clients must trust the corresponding root CA.
+      Provides local direct signing and local ACME modes for internal or testing
+      purposes. Clients must trust the corresponding root CA. For remote ACME,
+      use the generic certificate apply task with an administrator-configured
+      custom provider.
     input:
       mode:
         title: Issuance Mode
         optionsMapping:
           local-direct: Local Direct Signing
           local-acme: Local ACME
-          remote-acme: Remote ACME
         helper: >-
-          Local direct signing skips ACME/domain validation. Local/remote ACME
-          follows the ACME protocol and can skip validation only when the server
-          enables EAB direct issue.
+          Direct signing bypasses ACME challenge ownership validation but
+          remains subject to the CA allowed domains, maximum validity and CA
+          status. Local ACME follows the standard ACME protocol; only privileged
+          EAB credentials bypass ownership validation.
       caId:
         title: CA
         helper: >-
-          Local direct signing requires an intermediate CA. Local ACME requires
-          ACME to be enabled on that CA.
+          Direct signing requires an intermediate CA. In local ACME mode the CA
+          is derived from the selected provider. Clients must trust the
+          corresponding root CA.
       keyType:
         title: Key Type
       validityDays:
         title: Validity (Days)
         helper: Capped by the CA's remaining validity.
-      directoryUrl:
-        title: ACME Directory URL
-        helper: >-
-          Admin only. For example
-          https://certd.example.com/api/acme/12/directory
-      eabKid:
-        title: EAB KID
-        helper: Admin only. Leave empty and use an ACME account instead.
-      eabHmacKey:
-        title: EAB HMAC Key
-        helper: Admin only. Leave empty and use an ACME account instead.
       renewDays:
         title: Renew Before (Days)
         helper: Reissue when the current certificate expires within this window.
@@ -62,55 +54,39 @@ input:
           label: 本地CA直接签发
         - value: local-acme
           label: 本地ACME服务
-        - value: remote-acme
-          label: 远程ACME服务
     required: true
     order: -10000
     helper: >-
-      直接签发不经过ACME和域名校验；本地/远程ACME走标准协议，仅当服务端开启EAB直签时可跳过域名校验。远程ACME填写公网地址，本机/链路本地地址仅管理员可用
+      直接签发绕过ACME
+      Challenge所有权验证，但仍受CA域名范围、最大有效期及CA状态限制；本地ACME遵循标准ACME协议，仅特权EAB凭证可跳过域名所有权验证。远程ACME请使用通用证书申请任务。
+    mergeScript: |-
+      return {
+        helper: ctx.compute(({ form }) => form.mode === 'local-direct' && form.caId && form.caAllowDirectSign !== true
+          ? '所选CA未开启本地直签，该方式不可用；请改用本地ACME服务，或联系管理员在CA设置中开启本地直签。'
+          : '直接签发绕过ACME Challenge所有权验证，但仍受CA域名范围、最大有效期及CA状态限制，且须CA开启本地直签；本地ACME遵循标准ACME协议，仅特权EAB凭证可跳过域名所有权验证。远程ACME请使用通用证书申请任务。')
+      }
   caId:
     title: 中间CA
-    helper: 本地CA直接签发和本地ACME模式需要选择中间CA；客户端需要信任其根CA
+    helper: 本地直接签发须选择中间CA；本地ACME模式由所选颁发机构自动确定CA；客户端须信任对应根CA。
     component:
       name: local-ca-selector
       vModel: modelValue
-    required: true
+    required: false
     order: -9990
     mergeScript: |-
       return {
-        show: ctx.compute(({ form }) => form.mode !== 'remote-acme'),
-        required: ctx.compute(({ form }) => form.mode !== 'remote-acme')
+        show: ctx.compute(({ form }) => form.mode === 'local-direct'),
+        required: ctx.compute(({ form }) => form.mode === 'local-direct'),
+        component: {
+          on: {
+            "ca-change": (scope) => {
+              let form = scope.form || {};
+              form = form.input || form.body || form;
+              form.caAllowDirectSign = scope.$event ? scope.$event.allowDirectSign === true : false;
+            }
+          }
+        }
       }
-  directoryUrl:
-    title: 远程ACME Directory URL
-    helper: 远程ACME模式必填，例如 https://certd.example.com/api/acme/12/directory
-    component:
-      placeholder: https://your-certd.example.com/api/acme/12/directory
-    order: -9980
-    mergeScript: |-
-      return {
-        show: ctx.compute(({ form }) => form.mode === 'remote-acme'),
-        required: ctx.compute(({ form }) => form.mode === 'remote-acme')
-      }
-  eabKid:
-    title: EAB KID
-    helper: 仅系统管理员可直接填写EAB凭证；普通用户请使用下方ACME账号授权
-    component:
-      placeholder: eab_xxxxxxxx
-    order: -9970
-    mergeScript: >-
-      return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
-  eabHmacKey:
-    title: EAB HMAC Key
-    helper: 仅系统管理员可直接填写EAB HMAC Key；普通用户请使用下方ACME账号授权
-    component:
-      name: input-password
-      vModel: value
-    order: -9960
-    mergeScript: >-
-      return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
   domains:
     title: 证书域名
     component:
@@ -144,8 +120,6 @@ input:
       1、支持多个域名打到一个证书上，例如： foo.com，*.foo.com，*.bar.com
       2、子域名被通配符包含的不要填写，例如：www.foo.com已经被*.foo.com包含，不要填写www.foo.com
       3、泛域名只能通配*号那一级（*.foo.com的证书不能用于foo.com且不能用于xxx.yyy.foo.com）
-      4、输入一个，空格之后，再输入下一个 
-      5、如果设置了子域托管解析（比如免费的二级域名托管在CF或者阿里云），请先[设置托管子域名](#/certd/pipeline/subDomain)
   email:
     title: 邮箱
     component:
@@ -159,9 +133,9 @@ input:
     helper: 请输入邮箱
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)), required:
-      ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
+      ["local-acme"].includes(form.mode) && !form.acmeAccountAccessId),
+      required: ctx.compute(({ form }) => ["local-acme"].includes(form.mode) &&
+      !form.acmeAccountAccessId) }
   version:
     title: 版本
     value: 2
@@ -205,8 +179,8 @@ input:
     order: 0
     mergeScript: |-
       return {
-        show: ctx.compute(({ form }) => ["local-acme","remote-acme"].includes(form.mode)),
-        required: ctx.compute(({ form }) => ["local-acme","remote-acme"].includes(form.mode)),
+        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
+        required: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
         value: "auto"
       }
   dnsProviderType:
@@ -215,7 +189,7 @@ input:
       name: dns-provider-selector
     mergeScript: |-
       return {
-        show: ctx.compute(({ form }) => ["local-acme","remote-acme"].includes(form.mode) && form.challengeType === 'dns'),
+        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode) && form.challengeType === 'dns'),
         component: {
           onSelectedChange: ctx.compute(({ form }) => ($event) => { form.dnsProviderAccessType = $event.accessType }),
           onChange: ctx.compute(({ form }) => () => { form.dnsProviderAccess = null })
@@ -235,7 +209,7 @@ input:
     mergeScript: |-
       return {
         component: { type: ctx.compute(({ form }) => form.dnsProviderAccessType || form.dnsProviderType) },
-        show: ctx.compute(({ form }) => ["local-acme","remote-acme"].includes(form.mode) && form.challengeType === 'dns')
+        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode) && form.challengeType === 'dns')
       }
     order: 0
   domainsVerifyPlan:
@@ -255,7 +229,7 @@ input:
           caType: ctx.compute(({ form }) => form.sslProvider),
           acmeAccountAccessId: ctx.compute(({ form }) => form.acmeAccountAccessId)
         },
-        show: ctx.compute(({ form }) => ["local-acme","remote-acme"].includes(form.mode) && ['cname','http','dnses','dns-persist'].includes(form.challengeType)),
+        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode) && ['cname','http','dnses','dns-persist'].includes(form.challengeType)),
         helper: ctx.compute(({ form }) => {
           if (form.challengeType === 'cname') return '请按照上面的提示，给要申请证书的域名添加CNAME记录，添加后，点击验证，验证成功后不要删除记录，申请和续期证书会一直用它';
           if (form.challengeType === 'http') return '请按照上面的提示，给每个域名设置文件上传配置，证书申请过程中会上传校验文件到网站根目录文件夹下，请确保该校验文件可以公网http访问到';
@@ -266,7 +240,7 @@ input:
       }
     order: 0
   sslProvider:
-    title: 证书颁发机构
+    title: 中间CA颁发机构
     component:
       name: remote-select
       vModel: value
@@ -284,107 +258,24 @@ input:
     required: true
     mergeScript: |-
       return {
-              component:{
-                on: {
-                  "selectedChange": (scope)=>{
-                    // 切换颁发机构后，清空已选择的ACME账号，避免账号与颁发机构不匹配
-                    let form = scope.form || {};
-                    form = form.input || form.body || form;
-                    form.acmeAccountAccessId = null
-                  }
-                }
+          show: ctx.compute(({ form }) => form.mode === 'local-acme'),
+          required: ctx.compute(({ form }) => form.mode === 'local-acme'),
+          component: {
+            on: {
+              selectedChange: (scope) => {
+                let form = scope.form || {};
+                form = form.input || form.body || form;
+                form.acmeAccountAccessId = null;
               }
             }
-            
+          }
+        }
     helper: |-
       Let's Encrypt：申请最简单
       Google：大厂光环，兼容性好，无需配置翻墙代理
       SSL.com：仅主域名和www免费,必须设置CAA记录
       自定义ACME：管理员可在「系统设置-流水线设置」中配置
     order: 0
-    show: false
-  googleCommonEabAccessId:
-    title: Google公共EAB授权
-    isSys: true
-    show: false
-    order: 0
-  googleCommonAcmeAccountAccessId:
-    title: Google公共ACME账号
-    isSys: true
-    show: false
-    order: 0
-  zerosslCommonEabAccessId:
-    title: ZeroSSL公共EAB授权
-    isSys: true
-    show: false
-    order: 0
-  zerosslCommonAcmeAccountAccessId:
-    title: ZeroSSL公共ACME账号
-    isSys: true
-    show: false
-    order: 0
-  sslcomCommonEabAccessId:
-    title: SSL.com公共EAB授权
-    isSys: true
-    show: false
-    order: 0
-  sslcomCommonAcmeAccountAccessId:
-    title: SSL.com公共ACME账号
-    isSys: true
-    show: false
-    order: 0
-  litesslCommonEabAccessId:
-    title: litessl公共EAB授权
-    isSys: true
-    show: false
-    order: 0
-  litesslCommonAcmeAccountAccessId:
-    title: litessl公共ACME账号
-    isSys: true
-    show: false
-    order: 0
-  eabAccessId:
-    title: EAB授权
-    component:
-      name: access-selector
-      type: eab
-    maybeNeed: false
-    required: false
-    helper: >-
-      需要提供EAB授权
-
-      ZeroSSL：请前往[zerossl开发者中心](https://app.zerossl.com/developer),生成 'EAB
-      Credentials'
-
-      Google:请查看[google获取eab帮助文档](https://certd.docmirror.cn/guide/use/google/)，用过一次后会绑定邮箱，后续复用EAB要用同一个邮箱
-
-      SSL.com:[SSL.com账号页面](https://secure.ssl.com/account),然后点击api
-      credentials链接，然后点击编辑按钮，查看Secret key和HMAC key
-
-      litessl:[litesslEAB页面](https://freessl.cn/automation/eab-manager),然后点击新增EAB
-    mergeScript: |2-
-
-          return {
-              show: ctx.compute(({form})=>{
-                if (form.version === 2) {
-                  return false
-                }
-                if(form.acmeAccountAccessId){
-                  return false
-                }
-                const commonAcmeKey = form.sslProvider + 'CommonAcmeAccountAccessId';
-                if (form[commonAcmeKey]) {
-                  return false
-                }
-                  return (form.sslProvider === 'zerossl' && !form.zerosslCommonEabAccessId)
-                  || (form.sslProvider === 'google' && !form.googleCommonEabAccessId)
-                  || (form.sslProvider === 'sslcom' && !form.sslcomCommonEabAccessId)
-                  || (form.sslProvider === 'litessl' && !form.litesslCommonEabAccessId)
-              })
-          }
-          
-    order: 0
-    show: false
   acmeAccountAccessId:
     title: ACME账号
     component:
@@ -397,41 +288,11 @@ input:
       点击选择按钮->添加->填写邮箱->生成账号即可
     mergeScript: |-
       return {
-        show: ctx.compute(({ form }) => ["local-acme","remote-acme"].includes(form.mode)),
-        required: false,
+        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
+        required: ctx.compute(({ form }) => form.mode === 'local-acme'),
         component: { subtype: ctx.compute(({ form }) => form.sslProvider || 'custom') }
       }
     order: 0
-  googleAccessId:
-    title: 服务账号授权
-    component:
-      name: access-selector
-      type: google
-    maybeNeed: false
-    required: false
-    helper: >-
-      google服务账号授权与EAB授权选填其中一个，[服务账号授权获取方法](https://certd.docmirror.cn/guide/use/google/)
-
-      服务账号授权需要配置代理或者服务器本身在海外
-    mergeScript: |2-
-
-          return {
-              show: ctx.compute(({form})=>{
-                  if (form.version === 2) {
-                    return false
-                  }
-                  if(form.acmeAccountAccessId){
-                    return false
-                  }
-                  if(form.googleCommonAcmeAccountAccessId){
-                    return false
-                  }
-                  return form.sslProvider === 'google' && !form.googleCommonEabAccessId
-              })
-          }
-          
-    order: 0
-    show: false
   privateKeyType:
     title: 加密算法
     value: rsa_2048
@@ -461,71 +322,7 @@ input:
     order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
-  certProfile:
-    title: 证书配置
-    value: classic
-    component:
-      name: a-select
-      vModel: value
-      options:
-        - value: classic
-          label: 经典（classic）
-        - value: tlsserver
-          label: TLS服务器（tlsserver）
-        - value: shortlived
-          label: 短暂的（shortlived）
-    helper: 如无特殊需求，默认即可
-    required: false
-    maybeNeed: true
-    mergeScript: |2-
-
-          return {
-              show: ctx.compute(({form})=>{
-                  return form.sslProvider === 'letsencrypt'
-              })
-          }
-          
-    order: 0
-    show: false
-  preferredChain:
-    title: 首选链
-    component:
-      name: a-select
-      vModel: value
-      options:
-        - value: ISRG Root X1
-          label: ISRG Root X1
-        - value: ISRG Root X2
-          label: ISRG Root X2
-    helper: 如无特殊需求保持默认即可
-    required: false
-    maybeNeed: true
-    mergeScript: |2-
-
-          const chainConfigs = {"letsencrypt":{"helper":"如无特殊需求保持默认即可","options":[{"value":"ISRG Root X1","label":"ISRG Root X1"},{"value":"ISRG Root X2","label":"ISRG Root X2"}]},"google":{"helper":"GlobalSign 提供对老旧设备更好的兼容性，但证书链会变长","options":[{"value":"GTS Root R1","label":"GTS Root R1"},{"value":"GlobalSign","label":"GlobalSign"}]}};
-          const supportedProviders = ["letsencrypt","google"];
-          const defaultProvider = "letsencrypt";
-          const getConfig = (provider)=> chainConfigs[provider] || chainConfigs[defaultProvider];
-          return {
-              show: ctx.compute(({form})=> supportedProviders.includes(form.sslProvider)),
-              component: {
-                  options: ctx.compute(({form})=> getConfig(form.sslProvider).options)
-              },
-              helper: ctx.compute(({form})=> getConfig(form.sslProvider).helper),
-              value: ctx.compute(({form})=>{
-                  const { options } = getConfig(form.sslProvider);
-                  const allowed = options.map(item=>item.value);
-                  const current = form.preferredChain;
-                  if(allowed.includes(current)){
-                      return current;
-                  }
-                  return allowed[0];
-              })
-          };
-        
-    order: 0
-    show: false
+      ["local-acme"].includes(form.mode)) }
   useProxy:
     title: 使用代理
     value: false
@@ -537,7 +334,7 @@ input:
       如果acme-v02.api.letsencrypt.org或dv.acme-v02.api.pki.goog被墙无法访问，请尝试开启此选项
       默认情况会进行测试，如果无法访问，将会自动使用代理
     order: 0
-    mergeScript: 'return { show: ctx.compute(({ form }) => form.mode === ''remote-acme'') }'
+    show: false
   reverseProxy:
     title: 自定义反代地址
     component:
@@ -548,11 +345,7 @@ input:
       letsencrypt反代目标：acme-v02.api.letsencrypt.org
       google反代目标：dv.acme-v02.api.pki.goog
     order: 0
-    mergeScript: |-
-      return {
-        show: ctx.compute(({ form }) => form.mode === 'remote-acme'),
-        component: { placeholder: 'certd.yourproxy.com' }
-      }
+    show: false
   skipLocalVerify:
     title: 跳过本地校验DNS
     value: false
@@ -564,7 +357,7 @@ input:
     order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
+      ["local-acme"].includes(form.mode)) }
   maxCheckRetryCount:
     title: 检查解析重试次数
     value: 6
@@ -576,7 +369,7 @@ input:
     order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
+      ["local-acme"].includes(form.mode)) }
   waitDnsDiffuseTime:
     title: 等待解析生效时长
     value: 30
@@ -588,7 +381,7 @@ input:
     order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
+      ["local-acme"].includes(form.mode)) }
   certApplyRetryCount:
     title: 证书申请失败重试次数
     value: 1
@@ -602,7 +395,17 @@ input:
     order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
+      ["local-acme"].includes(form.mode)) }
+  notBefore:
+    title: 生效时间
+    show: false
+    required: false
+    order: 0
+  notAfter:
+    title: 失效时间
+    show: false
+    required: false
+    order: 0
   keyType:
     title: 密钥类型
     value: rsa2048
@@ -701,7 +504,7 @@ input:
     maybeNeed: true
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
-      ["local-acme","remote-acme"].includes(form.mode)) }
+      ["local-acme"].includes(form.mode)) }
 output:
   cert:
     title: 域名证书
