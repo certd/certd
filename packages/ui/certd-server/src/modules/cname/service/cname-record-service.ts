@@ -331,7 +331,7 @@ export class CnameRecordService extends BaseService<CnameRecordEntity> {
       logger.info(`检查CNAME配置 ${fullDomain} ${testRecordValue}`);
 
       //检查是否有重复的acme配置
-      await this.checkRepeatAcmeChallengeRecords(fullDomain, bean.recordValue);
+      await this.checkRepeatAcmeChallengeRecords(fullDomain, bean.recordValue, originDomain);
 
       // const txtRecords = await dns.promises.resolveTxt(fullDomain);
       // if (txtRecords.length) {
@@ -412,7 +412,7 @@ export class CnameRecordService extends BaseService<CnameRecordEntity> {
     await this.getRepository().update(id, { error });
   }
 
-  async checkRepeatAcmeChallengeRecords(acmeRecordDomain: string, targetCnameDomain: string) {
+  async checkRepeatAcmeChallengeRecords(acmeRecordDomain: string, targetCnameDomain: string, mainDomain = "") {
     let dnsResolver = null;
     try {
       dnsResolver = await getAuthoritativeDnsResolver(acmeRecordDomain);
@@ -427,13 +427,18 @@ export class CnameRecordService extends BaseService<CnameRecordEntity> {
       logger.error(`查询CNAME记录失败：${e.message}`);
       return;
     }
-    const targetCnameDomain1 = targetCnameDomain.toLowerCase();
-    targetCnameDomain = punycode.toASCII(targetCnameDomain1);
+    const targetCnameDomainAscii = punycode.toASCII(targetCnameDomain.toLowerCase()).replace(/\.+$/, "");
+    const mainDomainAscii = punycode.toASCII(mainDomain.toLowerCase()).replace(/\.+$/, "");
+    const expectedCnameDomains = [targetCnameDomainAscii];
+    if (mainDomainAscii) {
+      expectedCnameDomains.push(`${targetCnameDomainAscii}.${mainDomainAscii}`);
+    }
     if (cnameRecords.length > 0) {
       for (const cnameRecord of cnameRecords) {
-        if (cnameRecord.toLowerCase() !== targetCnameDomain.toLowerCase()) {
+        const cnameRecordAscii = punycode.toASCII(cnameRecord.toLowerCase()).replace(/\.+$/, "");
+        if (!expectedCnameDomains.includes(cnameRecordAscii)) {
           //确保只有一个cname记录
-          logger.info(`检查到CNAME记录 ${cnameRecord}，与目标CNAME记录 ${targetCnameDomain} 不匹配`);
+          logger.info(`检查到CNAME记录 ${cnameRecord}，与目标CNAME记录 ${targetCnameDomainAscii} 不匹配`);
           throw new Error(`${acmeRecordDomain}存在多个CNAME记录，请删除多余的CNAME记录：${cnameRecord}`);
         }
       }
@@ -463,7 +468,7 @@ export class CnameRecordService extends BaseService<CnameRecordEntity> {
     if (cnameRecords.length > 0) {
       // 从cname记录中获取txt记录
       // 对比是否存在，如果不存在于cname中获取的txt中，说明本体有创建多余的txt记录
-      const res = await walkTxtRecord(cnameRecords[0]);
+      const res = await walkTxtRecord(targetCnameDomain);
       if (res.length > 0) {
         for (const txtRecord of txtRecords) {
           if (!res.includes(txtRecord)) {
