@@ -191,14 +191,15 @@ export class UploadCertToHostPlugin extends AbstractTaskPlugin {
 
   @TaskInput({
     title: "主机登录配置",
-    helper: "access授权",
+    helper: "access授权，可选择多个主机",
     component: {
       name: "access-selector",
       type: "ssh",
+      multiple: true,
     },
     required: true,
   })
-  accessId!: string;
+  accessId!: string | number | Array<string | number>;
 
   @TaskInput({
     title: "上传方式",
@@ -309,16 +310,20 @@ export class UploadCertToHostPlugin extends AbstractTaskPlugin {
   async execute(): Promise<void> {
     const { cert, accessId } = this;
     let { crtPath, keyPath, icPath, pfxPath, derPath, jksPath, onePath, p7bPath } = this;
+    const accessIds = (Array.isArray(accessId) ? accessId : [accessId]).filter(accessId => accessId != null && accessId !== "");
+    if (accessIds.length === 0) {
+      throw new Error("主机登录授权配置不能为空");
+    }
+
     const certReader = new CertReader(cert);
 
-    const executeCmd = async (script: string) => {
-      if (script && script?.trim()) {
-        const connectConf: SshAccess = await this.getAccess(accessId);
+    const executeCmd = async (script: string, connectConf: SshAccess) => {
+      if (script && script.trim()) {
         const sshClient = new SshClient(this.logger);
         this.logger.info("执行脚本命令");
 
         //环境变量
-        const env = {};
+        const env: Record<string, string> = {};
         if (this.injectEnv) {
           const domains = certReader.getAllDomains();
           for (let i = 0; i < domains.length; i++) {
@@ -348,18 +353,6 @@ export class UploadCertToHostPlugin extends AbstractTaskPlugin {
 
     const handle = async (opts: CertReaderHandleContext) => {
       const { tmpCrtPath, tmpKeyPath, tmpDerPath, tmpJksPath, tmpPfxPath, tmpIcPath, tmpOnePath, tmpP7bPath } = opts;
-
-      if (accessId == null) {
-        this.logger.error("复制到当前主机功能已迁移到 “复制到本机”插件，请换成复制到本机插件");
-        return;
-      }
-      const connectConf: SshAccess = await this.getAccess(accessId);
-      const sshClient = new SshClient(this.logger);
-
-      if (!accessId) {
-        throw new Error("主机登录授权配置不能为空");
-      }
-      this.logger.info("准备上传文件到服务器");
 
       const transports: any = [];
       if (crtPath) {
@@ -416,7 +409,7 @@ export class UploadCertToHostPlugin extends AbstractTaskPlugin {
         onePath = this.onePath.trim();
         transports.push({
           localPath: tmpOnePath,
-          remotePath: this.onePath,
+          remotePath: onePath,
         });
       }
       if (this.p7bPath) {
@@ -424,41 +417,43 @@ export class UploadCertToHostPlugin extends AbstractTaskPlugin {
         p7bPath = this.p7bPath.trim();
         transports.push({
           localPath: tmpP7bPath,
-          remotePath: this.p7bPath,
+          remotePath: p7bPath,
         });
       }
 
-      this.logger.info("开始上传文件到服务器");
-      await sshClient.uploadFiles({
-        connectConf,
-        transports,
-        mkdirs: this.mkdirs,
-        uploadType: this.uploadType,
-      });
+      for (const [index, hostAccessId] of accessIds.entries()) {
+        const connectConf: SshAccess = await this.getAccess(hostAccessId);
+        this.logger.info(`========== 开始执行主机 ${index + 1}/${accessIds.length}：${connectConf.host}:${connectConf.port} ==========`);
+        await executeCmd(this.scriptPre, connectConf);
 
-      this.logger.info("上传文件到服务器成功");
-      //输出
-      this.hostCrtPath = crtPath;
-      this.hostKeyPath = keyPath;
-      this.hostIcPath = icPath;
-      this.hostPfxPath = pfxPath;
-      this.hostDerPath = derPath;
-      this.hostJksPath = jksPath;
-      this.hostOnePath = onePath;
-      this.hostP7bPath = p7bPath;
+        this.logger.info("准备上传文件到服务器");
+        const sshClient = new SshClient(this.logger);
+        this.logger.info("开始上传文件到服务器");
+        await sshClient.uploadFiles({
+          connectConf,
+          transports,
+          mkdirs: this.mkdirs,
+          uploadType: this.uploadType,
+        });
+
+        this.logger.info("上传文件到服务器成功");
+        this.hostCrtPath = crtPath;
+        this.hostKeyPath = keyPath;
+        this.hostIcPath = icPath;
+        this.hostPfxPath = pfxPath;
+        this.hostDerPath = derPath;
+        this.hostJksPath = jksPath;
+        this.hostOnePath = onePath;
+        this.hostP7bPath = p7bPath;
+        await executeCmd(this.script, connectConf);
+      }
     };
-
-    //执行前置命令
-    await executeCmd(this.scriptPre);
 
     //上传文件
     await certReader.readCertFile({
       logger: this.logger,
       handle,
     });
-
-    //执行后置命令
-    await executeCmd(this.script);
   }
 }
 

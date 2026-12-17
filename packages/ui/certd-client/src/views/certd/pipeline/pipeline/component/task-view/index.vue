@@ -114,7 +114,7 @@ export default {
         logText = logText.substring(logText.length - maxLength);
       }
       if (openAiChat) {
-        openAiChat(logText);
+        openAiChat(`请分析以下 Certd 任务日志，指出失败原因并给出排查步骤。\n\n${logText}`);
       }
     }
 

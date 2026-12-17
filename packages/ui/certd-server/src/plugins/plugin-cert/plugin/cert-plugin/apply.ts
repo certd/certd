@@ -7,6 +7,7 @@ import { AcmeAccountInfo, AcmeService, DomainsVerifyPlan, DomainVerifyPlan, Priv
 import { createDnsProvider, DnsProviderContext, DnsVerifier, DomainVerifiers, HttpVerifier, IDnsProvider, IDomainVerifierGetter, ISubDomainsGetter, createRemoteSelectInputDefine } from "@certd/plugin-lib";
 import { CertReader } from "@certd/plugin-lib";
 import { CertApplyBasePlugin } from "./base.js";
+import { isPrivateKeyCompatible } from "./cert-key-reuse.js";
 import { GoogleClient } from "../../libs/google.js";
 import { EabAccess } from "../../access/index.js";
 import { DomainParser } from "@certd/plugin-lib";
@@ -149,6 +150,7 @@ const preferredChainMergeScript = (() => {
           helper: "For Google, choose either service account credentials or EAB. See the [setup guide](https://certd.docmirror.cn/guide/use/google/). A proxy or an overseas server may be required.",
         },
         privateKeyType: { title: "Key Algorithm", optionsMapping: { rsa_2048_pkcs1: "RSA 2048 PKCS#1 (Legacy)" }, helper: "Keep the default unless needed. RSA 2048 PKCS#1 produces a legacy RSA certificate." },
+        reuseKey: { title: "Reuse Previous Private Key", helper: "Reuse the previous certificate private key on renewal to keep the public key unchanged. When enabled, renewals will not rotate the private key; disable this option and renew to rotate the key. Falls back to a new key if the old key is missing, invalid or uses a different algorithm." },
         certProfile: {
           title: "Certificate Profile",
           optionsMapping: { classic: "Classic (classic)", tlsserver: "TLS Server (tlsserver)", shortlived: "Short-lived (shortlived)" },
@@ -220,7 +222,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
 3.  <b>CNAME代理验证</b>：支持任何注册商的域名，第一次需要手动添加[CNAME记录](#/certd/cname/record)（如果经常申请失败，建议将DNS服务器修改为阿里云/腾讯云的，然后使用DNS直接验证）
 4.  <b>HTTP文件验证</b>：不支持泛域名，需要配置网站文件上传（IP证书必须选它）
 5.  <b>多DNS提供商</b>：每个域名可以选择独立的DNS提供商或校验方式
-6.  <b>自动匹配</b>：此处无需选择校验方式，需要在[域名管理](#/certd/cert/domain)中提前配置好校验方式
+6.  <b>自动匹配</b>：默认需在[域名管理](#/certd/cert/domain)提前配置校验方式；本地CA开启EAB直签时自动跳过
 `,
   })
   challengeType!: string;
@@ -531,6 +533,19 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
   privateKeyType!: PrivateKeyType;
 
   @TaskInput({
+    title: "复用上次证书私钥",
+    value: false,
+    component: {
+      name: "a-switch",
+      vModel: "checked",
+    },
+    helper: "续期时沿用上次证书私钥，保持公钥不变（类似 certbot --reuse-key）。启用后续期不会自动轮换私钥；如需轮换，请关闭此选项并执行证书更新。旧私钥缺失、损坏或算法不一致时会自动重新生成。",
+    order: 101,
+    maybeNeed: true,
+  })
+  reuseKey = false;
+
+  @TaskInput({
     title: "证书配置",
     value: "classic",
     component: {
@@ -646,11 +661,11 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
   eab!: EabAccess;
 
   // 当前颁发机构在系统「流水线设置」中的配置（内置 + 自定义），onInit 时解析
-  private acmeProvider?: CustomAcmeProvider;
+  protected acmeProvider?: CustomAcmeProvider;
 
   async onInit() {}
 
-  private async getAcmeClient() {
+  protected async getAcmeClient() {
     if (this.acme) {
       return this.acme;
     }
@@ -685,36 +700,67 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         await getEab(this.sslProvider);
       }
     }
+    const customEab = await this.resolveCustomAcmeEab();
+    if (customEab !== undefined) {
+      eab = customEab;
+    }
     this.eab = eab;
     const subDomainsGetter = await this.ctx.serviceGetter.get<ISubDomainsGetter>("subDomainsGetter");
     const domainParser = new DomainParser(subDomainsGetter, this.logger);
 
+    const provider = this.acmeProvider as any;
+    const builtInProvider = provider?.builtIn === true;
     this.acme = new AcmeService({
       userId: this.ctx.user.id,
       userContext: this.userContext,
       logger: this.logger,
       sslProvider: this.sslProvider,
       // 自定义ACME：Directory URL 来自系统「流水线设置」中的配置；内置颁发机构走内置端点
-      directoryUrl: this.acmeProvider?.builtIn ? undefined : this.acmeProvider?.directoryUrl,
+      directoryUrl: provider?.builtIn ? undefined : provider?.directoryUrl,
       eab,
       skipLocalVerify: this.skipLocalVerify,
       useMappingProxy: this.useProxy,
       // 颁发机构配置了反向代理地址时优先使用，否则使用任务上填写的反向代理
-      reverseProxy: this.acmeProvider?.reverseProxy || this.reverseProxy,
+      reverseProxy: provider?.reverseProxy || this.reverseProxy,
       privateKeyType: this.privateKeyType,
       signal: this.ctx.signal,
       maxCheckRetryCount: this.maxCheckRetryCount,
       domainParser,
       subDomainsGetter: subDomainsGetter,
       waitDnsDiffuseTime: this.waitDnsDiffuseTime,
+      dnsServers: await this.resolveDnsServers(),
+      extraHeaders: provider?.extraHeaders,
+      // 已配置时以 provider 为准；未配置时保留第三方ACME原有兼容行为，内置CA使用严格策略
+      strictResourceOrigin: provider?.strictResourceOrigin ?? builtInProvider,
+      maxRedirects: provider?.maxRedirects ?? 21,
+      allowPrivateNetworks: provider?.allowPrivateNetworks === true,
     });
     return this.acme;
   }
 
   /**
+   * 子类可返回自定义EAB（本地CA插件内联凭证），返回undefined表示沿用内置逻辑。
+   */
+  protected async resolveDnsServers(): Promise<string[] | undefined> {
+    return undefined;
+  }
+
+  protected async resolveCustomAcmeEab(): Promise<EabAccess | null | undefined> {
+    return undefined;
+  }
+
+  /**
+   * 自定义ACME通常必须复用已注册账号；子类使用内联EAB时允许临时创建账号。
+   */
+  protected requiresAcmeAccount(): boolean {
+    const isCustomSslProvider = this.acmeProvider != null && this.acmeProvider.builtIn !== true;
+    return this.version === 2 || isCustomSslProvider;
+  }
+
+  /**
    * 获取当前颁发机构在系统「流水线设置」中的配置（内置 + 自定义）；未找到时给出明确报错
    */
-  private async getAcmeProvider(): Promise<CustomAcmeProvider> {
+  protected async getAcmeProvider(): Promise<CustomAcmeProvider> {
     if (!this.sslProvider) {
       throw new Error("请先选择证书颁发机构");
     }
@@ -722,6 +768,10 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     const provider = await customAcmeProviderService.getBySslProvider(this.sslProvider);
     if (!provider) {
       throw new Error(`未找到颁发机构【${this.sslProvider}】的配置，请到「系统设置-流水线设置」中检查自定义ACME配置`);
+    }
+    // 软停用：enabled=false 的颁发机构保留配置但拒绝选用（本地CA同步条目可单独暂停）
+    if (provider.enabled === false) {
+      throw new Error(`颁发机构【${provider.title || this.sslProvider}】已停用，请到「系统设置-流水线设置」中启用后再申请`);
     }
     return provider;
   }
@@ -733,11 +783,35 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     const customAcmeProviderService: any = await this.ctx.serviceGetter.get("customAcmeProviderService");
     const providers = (await customAcmeProviderService.getAll()) || [];
     return providers
-      .filter(provider => provider.sslProvider && provider.title)
+      .filter(provider => provider.sslProvider && provider.title && provider.enabled !== false)
       .map(provider => ({
         value: provider.sslProvider,
         label: provider.builtIn ? provider.title : `${provider.title}（自定义ACME）`,
       }));
+  }
+
+  private async resolveReusePrivateKey(): Promise<string | undefined> {
+    if (!this.reuseKey) {
+      return undefined;
+    }
+    let oldCert: CertReader | undefined;
+    try {
+      oldCert = await this.readLastCert();
+    } catch (e: any) {
+      this.logger.warn(`读取上次证书失败，重新生成私钥：${e?.message || e}`);
+      return undefined;
+    }
+    const oldKey = oldCert?.cert?.key;
+    if (!oldKey) {
+      this.logger.info("没有找到上次证书私钥，重新生成私钥");
+      return undefined;
+    }
+    if (!isPrivateKeyCompatible(oldKey, this.privateKeyType)) {
+      this.logger.warn("上次证书私钥算法与当前配置不一致或无法解析，重新生成私钥");
+      return undefined;
+    }
+    this.logger.info("复用上次证书私钥，保持证书公钥不变");
+    return oldKey;
   }
 
   async doCertApply() {
@@ -775,7 +849,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       acmeAccount = await this.getCommonAcmeAccount();
     }
     const isCustomSslProvider = this.acmeProvider != null && this.acmeProvider.builtIn !== true;
-    if ((this.version === 2 || isCustomSslProvider) && !acmeAccount) {
+    if (this.requiresAcmeAccount() && !acmeAccount) {
       // 自定义ACME必须复用ACME账号（账号绑定Directory URL），不允许临时建账号
       throw new Error(isCustomSslProvider ? "自定义ACME必须选择对应的ACME账号" : "请选择颁发机构对应的ACME账号");
     }
@@ -787,16 +861,18 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     } else if (this.challengeType === "cname" || this.challengeType === "http" || this.challengeType === "dnses") {
       domainsVerifyPlan = await this.createDomainsVerifyPlan(domains, this.domainsVerifyPlan, acmeAccount);
     } else if (this.challengeType === "auto") {
-      domainsVerifyPlan = await this.createDomainsVerifyPlanByAuto(domains);
+      domainsVerifyPlan = await this.createDomainsVerifyPlanByAuto(domains, acmeAccount);
     } else {
       const dnsProviderType = this.dnsProviderType;
       const access = await this.getAccess(this.dnsProviderAccess);
       dnsProvider = await this.createDnsProvider(dnsProviderType, access);
     }
 
+    const reusePrivateKey = await this.resolveReusePrivateKey();
     const cert = await this.orderWithRetry({
       email,
       domains,
+      reusePrivateKey,
       dnsProvider,
       domainsVerifyPlan,
       csrInfo,
@@ -810,7 +886,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     return new CertReader(certInfo);
   }
 
-  private async orderWithRetry(orderOptions: Parameters<AcmeService["order"]>[0]) {
+  protected async orderWithRetry(orderOptions: Parameters<AcmeService["order"]>[0]) {
     const maxRetryCount = this.getCertApplyRetryCount();
     let retryCount = 0;
 
@@ -959,7 +1035,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     return plan;
   }
 
-  private async createDomainsVerifyPlanByAuto(domains: string[]) {
+  protected async createDomainsVerifyPlanByAuto(domains: string[], acmeAccount?: AcmeAccountInfo) {
     //从数据库里面自动选择校验方式
     // domain list
     const domainList = new Set<string>();
@@ -974,10 +1050,13 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
 
     const plan: DomainsVerifyPlan = {};
 
-    for (const domain in verifiers) {
+    const missingDomains: string[] = [];
+    // 以请求域名列表为准逐项检查，避免 getVerifiers 直接漏掉某些域名
+    for (const domain of domainList) {
       const verifier = verifiers[domain];
       if (verifier == null) {
-        throw new Error(`没有找到与该域名（${domain}）匹配的校验方式，请先到‘域名管理’页面添加校验方式`);
+        missingDomains.push(domain);
+        continue;
       }
       if (verifier.type === "dns") {
         plan[domain] = await this.createDnsDomainVerifyPlan(verifier.dns, domain, verifier.mainDomain);
@@ -987,8 +1066,13 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         plan[domain] = await this.createHttpDomainVerifyPlan(verifier.http, domain, verifier.mainDomain);
       }
     }
+
+    if (missingDomains.length > 0) {
+      throw new Error(`没有找到与该域名（${missingDomains[0]}）匹配的校验方式，请先到‘域名管理’页面添加校验方式`);
+    }
     return plan;
   }
+
 
   private async createDnsDomainVerifyPlan(planSetting: DnsVerifier, domain: string, mainDomain: string): Promise<DomainVerifyPlan> {
     const access = await this.getAccess(planSetting.dnsProviderAccessId);

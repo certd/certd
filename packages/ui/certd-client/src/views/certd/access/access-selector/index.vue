@@ -1,6 +1,10 @@
 <template>
   <div class="access-selector">
-    <span v-if="modelValue" class="mr-5 cd-flex-inline">
+    <span v-if="multiple && selectedIds.length" class="mr-5 cd-flex-inline">
+      <a-tag v-for="id in selectedIds" :key="id" class="mr-5" color="green">{{ targetNames.get(id) || id }}</a-tag>
+      <fs-icon class="cd-icon-button" icon="ion:close-circle-outline" @click="clear"></fs-icon>
+    </span>
+    <span v-else-if="!multiple && modelValue" class="mr-5 cd-flex-inline">
       <a-tag class="mr-5" color="green">{{ target?.name || modelValue }}</a-tag>
       <fs-icon class="cd-icon-button" icon="ion:close-circle-outline" @click="clear"></fs-icon>
     </span>
@@ -9,7 +13,7 @@
     <a-form-item-rest v-if="chooseForm.show">
       <a-modal v-model:open="chooseForm.show" :title="t('certd.access.selectProvider')" width="900px" @ok="chooseForm.ok">
         <div style="height: 400px; position: relative">
-          <cert-access-modal v-model="selectedId" :type="type" :subtype="subtype" :from="from"></cert-access-modal>
+          <cert-access-modal v-model="selectedId" :type="type" :multiple="multiple" :subtype="subtype" :from="from"></cert-access-modal>
         </div>
       </a-modal>
     </a-form-item-rest>
@@ -17,20 +21,29 @@
 </template>
 
 <script lang="ts">
-import { defineComponent, reactive, ref, watch, inject, onMounted, Ref } from "vue";
+import { computed, defineComponent, reactive, ref, watch, inject, onMounted, type PropType } from "vue";
 import CertAccessModal from "./access/index.vue";
 import { createAccessApi } from "../api";
 import { notification } from "ant-design-vue";
 import { useUserStore } from "/@/store/user";
 import { useProjectStore } from "/@/store/project";
 import { useI18n } from "/@/locales";
+
+type AccessId = number | string;
+type AccessValue = AccessId | AccessId[] | null;
+type AccessInfo = { name: string };
+
 export default defineComponent({
   name: "AccessSelector",
   components: { CertAccessModal },
   props: {
     modelValue: {
-      type: [Number, String],
+      type: [Number, String, Array] as PropType<AccessValue>,
       default: null,
+    },
+    multiple: {
+      type: Boolean,
+      default: false,
     },
     type: {
       type: String,
@@ -66,13 +79,21 @@ export default defineComponent({
     const { t } = useI18n();
     const api = createAccessApi(props.from);
 
-    const target: Ref<any> = ref({});
-    const selectedId = ref();
-    async function refreshTarget(value: any) {
-      selectedId.value = value;
-      if (value > 0) {
-        target.value = await api.GetSimpleInfo(value);
+    const target = ref<AccessInfo | null>(null);
+    const selectedId = ref<AccessValue>(null);
+    const selectedIds = computed<AccessId[]>(() => {
+      if (Array.isArray(props.modelValue)) {
+        return props.modelValue;
       }
+      if (props.modelValue) {
+        return [props.modelValue];
+      }
+      return [];
+    });
+    const targetNames = ref(new Map<AccessId, string>());
+
+    async function loadTargets(ids: AccessId[]): Promise<AccessInfo[]> {
+      return Promise.all(ids.map(id => api.GetSimpleInfo(Number(id))));
     }
 
     function clear() {
@@ -85,7 +106,7 @@ export default defineComponent({
     const userStore = useUserStore();
     const projectStore = useProjectStore();
 
-    async function emitValue(value: any) {
+    async function emitValue(value: AccessValue) {
       const userId = userStore.userInfo.id;
       const isEnterprice = projectStore.isEnterprise;
       if (pipeline?.value) {
@@ -103,29 +124,41 @@ export default defineComponent({
         }
       }
 
-      if (value == null) {
-        selectedId.value = "";
-        target.value = null;
-      } else {
-        selectedId.value = value;
-        await refreshTarget(selectedId.value);
+      if (props.multiple) {
+        const ids = Array.isArray(value) ? value : [];
+        const targets = await loadTargets(ids);
+        ctx.emit("change", ids);
+        ctx.emit("update:modelValue", ids);
+        ctx.emit("selectedChange", targets);
+        return;
       }
-      ctx.emit("change", selectedId.value);
-      ctx.emit("update:modelValue", selectedId.value);
-      ctx.emit("selectedChange", target.value);
+      const id = Array.isArray(value) ? value[0] : value;
+      const info = Number(id) > 0 ? await api.GetSimpleInfo(Number(id)) : null;
+      ctx.emit("change", id ?? "");
+      ctx.emit("update:modelValue", id ?? "");
+      ctx.emit("selectedChange", info);
     }
 
     watch(
-      () => {
-        return props.modelValue;
-      },
-      async value => {
-        selectedId.value = null;
+      [selectedIds, () => props.multiple],
+      async ([ids, multiple], _, onCleanup) => {
+        let current = true;
+        onCleanup(() => {
+          current = false;
+        });
         target.value = null;
-        if (value == null) {
-          return;
+        targetNames.value = new Map();
+        if (multiple) {
+          const targets = await loadTargets(ids);
+          if (current) {
+            targetNames.value = new Map(ids.map((id, index) => [id, targets[index]?.name]));
+          }
+        } else if (Number(ids[0]) > 0) {
+          const info = await api.GetSimpleInfo(Number(ids[0]));
+          if (current) {
+            target.value = info;
+          }
         }
-        await refreshTarget(value);
       },
       {
         immediate: true,
@@ -155,10 +188,14 @@ export default defineComponent({
     const chooseForm = reactive({
       show: false,
       open() {
+        if (props.multiple) {
+          selectedId.value = [...selectedIds.value];
+        } else {
+          selectedId.value = selectedIds.value[0] ?? null;
+        }
         chooseForm.show = true;
       },
       ok: () => {
-        console.log("choose ok:", selectedId.value);
         emitValue(selectedId.value);
         chooseForm.show = false;
       },
@@ -198,7 +235,9 @@ export default defineComponent({
       t,
       clear,
       target,
+      targetNames,
       selectedId,
+      selectedIds,
       providerDefine,
       chooseForm,
       // selectFirst,

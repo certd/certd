@@ -9,14 +9,14 @@
             <template v-if="formState.loginType === 'password'">
               <!--      <div class="login-title">登录</div>-->
               <a-form-item required has-feedback name="username" :rules="rules.username">
-                <a-input v-model:value="formState.username" :placeholder="t('certd.auth.usernamePlaceholder')" autocomplete="off" @keydown.enter="handleFinish">
+                <a-input v-model:value="formState.username" :placeholder="t('certd.auth.usernamePlaceholder')" autocomplete="off" @keydown.enter="handleKeydownEnter">
                   <template #prefix>
                     <fs-icon icon="ion:phone-portrait-outline"></fs-icon>
                   </template>
                 </a-input>
               </a-form-item>
               <a-form-item has-feedback name="password" :rules="rules.password">
-                <a-input-password v-model:value="formState.password" :placeholder="t('certd.auth.passwordPlaceholder')" autocomplete="off" @keyup.enter="handleFinish">
+                <a-input-password v-model:value="formState.password" :placeholder="t('certd.auth.passwordPlaceholder')" autocomplete="off" @keydown.enter="handleKeydownEnter">
                   <template #prefix>
                     <fs-icon icon="ion:lock-closed-outline"></fs-icon>
                   </template>
@@ -24,7 +24,7 @@
               </a-form-item>
 
               <a-form-item v-if="settingStore.sysPublic.captchaEnabled" has-feedback required name="captcha" :rules="rules.captcha">
-                <CaptchaInput v-model:model-value="formState.captcha" @keydown.enter="handleFinish"></CaptchaInput>
+                <CaptchaInput v-model:model-value="formState.captcha" @keydown.enter="handleKeydownEnter"></CaptchaInput>
               </a-form-item>
             </template>
           </a-tab-pane>
@@ -39,7 +39,7 @@
               </a-form-item>
 
               <a-form-item has-feedback name="smsCaptcha">
-                <CaptchaInput v-model:model-value="formState.smsCaptcha" @keydown.enter="handleFinish"></CaptchaInput>
+                <CaptchaInput v-model:model-value="formState.smsCaptcha" @keydown.enter="handleKeydownEnter"></CaptchaInput>
               </a-form-item>
 
               <a-form-item name="smsCode" :rules="rules.smsCode">
@@ -78,7 +78,7 @@
     <a-form v-else ref="twoFactorFormRef" class="user-layout-login" :model="twoFactor" v-bind="layout">
       <div class="mb-10 flex flex-center">请打开您的Authenticator APP，获取动态验证码。</div>
       <a-form-item name="verifyCode">
-        <a-input ref="verifyCodeInputRef" v-model:value="twoFactor.verifyCode" placeholder="请输入动态验证码" allow-clear @keydown.enter="handleTwoFactorSubmit">
+        <a-input ref="verifyCodeInputRef" v-model:value="twoFactor.verifyCode" placeholder="请输入动态验证码" allow-clear @keydown.enter="handleTwoFactorKeydownEnter">
           <template #prefix>
             <fs-icon icon="ion:lock-closed-outline"></fs-icon>
           </template>
@@ -86,6 +86,9 @@
       </a-form-item>
       <a-form-item>
         <loading-button type="primary" size="large" html-type="button" class="login-button" :click="handleTwoFactorSubmit">OTP验证登录</loading-button>
+      </a-form-item>
+      <a-form-item v-if="twoFactorPasskeyAvailable">
+        <PasskeyVerifyButton :loading="twoFactorPasskeyLoading" @click="handleTwoFactorPasskeyLogin" />
       </a-form-item>
 
       <a-form-item class="mt-10">
@@ -103,6 +106,7 @@ import SmsCode from "/@/views/framework/login/sms-code.vue";
 import { useI18n } from "/@/locales";
 import { LanguageToggle } from "/@/vben/layouts";
 import CaptchaInput from "/@/components/captcha/captcha-input.vue";
+import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
 import { useRoute } from "vue-router";
 import OauthFooter from "/@/views/framework/oauth/oauth-footer.vue";
 import * as oauthApi from "../oauth/api";
@@ -120,6 +124,8 @@ const queryOauthOnly = route.query.oauthOnly as string;
 const urlLoginType = route.query.loginType as string | undefined;
 const verifyCodeInputRef = ref();
 const loading = ref(false);
+const twoFactorPasskeyLoading = ref(false);
+const passkeySupported = typeof window !== "undefined" && "PublicKeyCredential" in window && "credentials" in navigator;
 
 const settingStore = useSettingStore();
 const formRef = ref();
@@ -214,12 +220,76 @@ const handleFinishFailed = (errors: any) => {
   utils.logger.log(errors);
 };
 
+const twoFactorPasskeyAvailable = computed(() => settingStore.sysPublic.passkeyEnabled === true && settingStore.isPlus && passkeySupported);
+
+function base64UrlToUint8Array(value: string) {
+  const base64 = String(value || "")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+}
+
+const handleTwoFactorPasskeyLogin = async () => {
+  if (!twoFactor.loginId) {
+    return;
+  }
+  twoFactorPasskeyLoading.value = true;
+  try {
+    const options: any = await UserApi.generateTwoFactorPasskeyAuthentication({ loginId: twoFactor.loginId });
+    const credential = await (navigator.credentials as any).get({
+      publicKey: {
+        challenge: base64UrlToUint8Array(options.challenge),
+        rpId: options.rpId,
+        allowCredentials: (options.allowCredentials || []).map((item: any) => ({
+          ...item,
+          id: base64UrlToUint8Array(item.id),
+        })),
+        timeout: options.timeout || 60000,
+        userVerification: "required",
+      },
+    });
+    if (!credential) {
+      throw new Error("Passkey验证已取消");
+    }
+    await userStore.loginByTwoFactorPasskey({
+      loginId: twoFactor.loginId,
+      credential,
+      challenge: options.challenge,
+    });
+    if (queryBindCode.value) {
+      await oauthApi.BindUser(queryBindCode.value);
+      notification.success({ message: "绑定第三方账号成功" });
+    }
+  } catch (e: any) {
+    notification.error({ message: e?.message || "Passkey验证失败" });
+  } finally {
+    twoFactorPasskeyLoading.value = false;
+  }
+};
+
 const handleTwoFactorSubmit = async () => {
   await userStore.loginByTwoFactor(twoFactor);
   if (queryBindCode.value) {
     await oauthApi.BindUser(queryBindCode.value);
     notification.success({ message: "绑定第三方账号成功" });
   }
+};
+
+// 输入法合成状态下，回车用于选择候选词，不能触发登录（keyCode 229 兼容部分浏览器）
+const handleKeydownEnter = (e: KeyboardEvent) => {
+  if (e.isComposing || e.keyCode === 229) {
+    return;
+  }
+  e.preventDefault();
+  handleFinish();
+};
+
+const handleTwoFactorKeydownEnter = (e: KeyboardEvent) => {
+  if (e.isComposing || e.keyCode === 229) {
+    return;
+  }
+  e.preventDefault();
+  handleTwoFactorSubmit();
 };
 
 const sysPublicSettings = settingStore.getSysPublic;
