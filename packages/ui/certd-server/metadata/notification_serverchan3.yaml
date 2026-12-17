@@ -1,16 +1,21 @@
 name: serverchan3
-title: Server酱³
-desc: https://doc.sc3.ft07.com/serverchan3
+title: Server酱³ / Max
+desc: https://doc.sc3.ft07.com/serverchan3 | https://doc.max.ft07.com/
 i18n:
   en-US:
-    title: ServerChan 3 Notification
-    desc: Send pipeline notifications using ServerChan 3.
+    title: ServerChan 3 / Max Notification
+    desc: Send pipeline notifications using ServerChan 3 or ServerChan Max.
 needPlus: true
 input:
   apiURL:
-    title: ApiURL
+    title: ApiURL / SendKey
     component:
-      placeholder: https://uid.push.ft07.com/send/sendKey.send
+      placeholder: >-
+        SendKey (sctp.../scx-...) 或完整 ApiURL，如
+        https://uid.max.ft07.com/scx-xxx.send
+    helper: >-
+      支持直接填写 Server酱³ (sctp...) / Server酱 Max (scx-...)
+      SendKey（自动路由，区分大小写），或填写完整 ApiURL；[Max 文档](https://doc.max.ft07.com/)
     required: true
   tags:
     title: 标签Tags
