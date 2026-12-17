@@ -70,7 +70,8 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
       // - tse
       // - tcb
       options: [
-        { value: "clb", label: "负载均衡" },
+        { value: "clb", label: "负载均衡(CLB)" },
+        { value: "alb", label: "应用型负载均衡(ALB)" },
         { value: "cdn", label: "CDN" },
         { value: "ddos", label: "DDoS" },
         { value: "live", label: "直播" },
@@ -85,7 +86,7 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
         { value: "tcb", label: "云开发" },
       ],
     },
-    helper: "",
+    helper: "负载均衡(CLB)实例格式：lb-xxx|lbl-xxx；应用型负载均衡(ALB)实例格式：alb-xxx|lst-xxx",
     required: true,
   })
   resourceType!: string;
@@ -97,7 +98,7 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
       vModel: "value",
       allowClear: true,
     },
-    helper: "当云资源类型传入clb、waf、apigateway、cos、lighthouse、tke、tse、tcb 时，公共参数Region必传。[参考文档](https://cloud.tencent.com/document/product/400/91667)",
+    helper: "当云资源类型传入clb、alb、waf、apigateway、cos、lighthouse、tke、tse、tcb 时，公共参数Region必传。[参考文档](https://cloud.tencent.com/document/product/400/91667)",
   })
   region!: string;
 
@@ -109,7 +110,7 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
       open: false,
       mode: "tags",
     },
-    helper: "[参考文档](https://cloud.tencent.com/document/product/400/91667)",
+    helper: "CLB：lb-xxx|lbl-xxx（开启SNI可追加 |域名）；ALB：alb-xxx|lst-xxx。[参考文档](https://cloud.tencent.com/document/product/400/91667)",
   })
   instanceIdList!: string[];
 
@@ -141,17 +142,98 @@ export class DeployCertToTencentAll extends AbstractTaskPlugin {
       throw new Error("无效的证书输入类型");
     }
 
-    const params = {
-      CertificateId: certId,
-      ResourceType: this.resourceType,
-      InstanceIdList: this.instanceIdList,
-      IsCache: 0,
-    };
+    const instanceIds = Array.isArray(this.instanceIdList) ? this.instanceIdList : [];
+    const albIds: string[] = [];
+    const otherIds: string[] = [];
+    for (const instanceId of instanceIds) {
+      if (this.isAlbInstanceId(instanceId)) {
+        albIds.push(instanceId);
+      } else {
+        otherIds.push(instanceId);
+      }
+    }
+    if (this.resourceType === "alb" && otherIds.length > 0) {
+      throw new Error(`资源类型为 ALB，但存在非 ALB 实例ID：${otherIds.join(",")}`);
+    }
+    if (albIds.length > 0) {
+      if (this.resourceType !== "alb") {
+        this.logger.info("检测到 ALB 实例，自动切换为 ALB 证书部署");
+      }
+      await this.deployAlb(access, certId, albIds);
+    }
+    if (otherIds.length > 0) {
+      const params = {
+        CertificateId: certId,
+        ResourceType: this.resourceType,
+        InstanceIdList: otherIds,
+        IsCache: 0,
+      };
+      const res = await client.DeployCertificateInstance(params);
+      this.checkRet(res);
+      this.logger.info("部署成功,等待5s:", JSON.stringify(res));
+      await this.ctx.utils.sleep(5000);
+    }
+  }
 
-    const res = await client.DeployCertificateInstance(params);
-    this.checkRet(res);
-    this.logger.info("部署成功,等待5s:", JSON.stringify(res));
-    await this.ctx.utils.sleep(5000);
+  private isAlbInstanceId(instanceId: string) {
+    const value = String(instanceId || "").trim();
+    return value.startsWith("alb-") || value.includes("|lst-") || value.startsWith("lst-");
+  }
+
+  private parseAlbInstanceId(instanceId: string) {
+    const parts = String(instanceId || "")
+      .trim()
+      .split("|")
+      .map(item => item.trim());
+    if (parts.length !== 2 || !parts[0].startsWith("alb-") || !parts[1].startsWith("lst-")) {
+      throw new Error(`ALB 实例ID格式错误：${instanceId}，请使用 alb-xxx|lst-xxx`);
+    }
+    return {
+      loadBalancerId: parts[0],
+      listenerId: parts[1],
+    };
+  }
+
+  private async deployAlb(access: any, certId: string, instanceIds: string[]) {
+    if (!this.region) {
+      throw new Error("ALB 部署需要填写 Region");
+    }
+    const sdk = await (this as any).importRuntime("tencentcloud-sdk-nodejs/tencentcloud/services/alb/v20251030/index.js");
+    const Client = sdk.v20251030.Client;
+    const client = new Client({
+      credential: {
+        secretId: access.secretId,
+        secretKey: access.secretKey,
+      },
+      region: this.region,
+      profile: {
+        httpProfile: {
+          endpoint: `alb.${access.intlDomain()}tencentcloudapi.com`,
+        },
+      },
+    });
+
+    for (const instanceId of instanceIds) {
+      const { loadBalancerId, listenerId } = this.parseAlbInstanceId(instanceId);
+      const certRet = await client.DescribeListenerCertificates({
+        LoadBalancerId: loadBalancerId,
+        ListenerId: listenerId,
+        CertificateType: "SVR",
+        MaxResults: 100,
+      });
+      this.checkRet(certRet);
+      const certificates = certRet.Certificates || [];
+      const extraCertificateIds = certificates
+        .filter((item: any) => !item.IsDefault && item.CertificateId && item.CertificateId !== certId)
+        .map((item: any) => item.CertificateId);
+      const res = await client.ModifyListenerAttributes({
+        LoadBalancerId: loadBalancerId,
+        ListenerId: listenerId,
+        CertificateIds: [certId, ...extraCertificateIds],
+      });
+      this.checkRet(res);
+      this.logger.info(`ALB证书部署成功: loadBalancerId=${loadBalancerId}, listenerId=${listenerId}, certId=${certId}`);
+    }
   }
 
   checkRet(ret: any) {

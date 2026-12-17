@@ -41,7 +41,9 @@ input:
       allowClear: true
       options:
         - value: clb
-          label: 负载均衡
+          label: 负载均衡(CLB)
+        - value: alb
+          label: 应用型负载均衡(ALB)
         - value: cdn
           label: CDN
         - value: ddos
@@ -66,7 +68,7 @@ input:
           label: 云原生微服务
         - value: tcb
           label: 云开发
-    helper: ''
+    helper: '负载均衡(CLB)实例格式：lb-xxx|lbl-xxx；应用型负载均衡(ALB)实例格式：alb-xxx|lst-xxx'
     required: true
     order: 0
   region:
@@ -76,7 +78,7 @@ input:
       vModel: value
       allowClear: true
     helper: >-
-      当云资源类型传入clb、waf、apigateway、cos、lighthouse、tke、tse、tcb
+      当云资源类型传入clb、alb、waf、apigateway、cos、lighthouse、tke、tse、tcb
       时，公共参数Region必传。[参考文档](https://cloud.tencent.com/document/product/400/91667)
     order: 0
   instanceIdList:
@@ -86,7 +88,7 @@ input:
       vModel: value
       open: false
       mode: tags
-    helper: '[参考文档](https://cloud.tencent.com/document/product/400/91667)'
+    helper: 'CLB：lb-xxx|lbl-xxx（开启SNI可追加 |域名）；ALB：alb-xxx|lst-xxx。[参考文档](https://cloud.tencent.com/document/product/400/91667)'
     order: 0
 output: {}
 pluginType: deploy
