@@ -82,7 +82,7 @@ function createExecutor(pipeline: Pipeline): Executor {
     pluginConfigService: { getPluginConfig: async () => ({ sysSetting: {} }) } as any,
     urlService: { getPipelineDetailUrl: async () => "http://localhost/detail" } as any,
     user: { id: 1, role: "user" },
-    serviceGetter: {} as any,
+    serviceGetter: { get: async () => undefined } as any,
   });
   executor.runtime = new RunHistory(1, { type: "user" }, executor.pipeline);
   executor.currentStatusMap = new RunnableCollection(pipeline);

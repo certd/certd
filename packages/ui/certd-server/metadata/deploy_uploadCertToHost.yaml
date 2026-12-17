@@ -183,10 +183,11 @@ input:
     order: 0
   accessId:
     title: 主机登录配置
-    helper: access授权
+    helper: access授权，可选择多个主机
     component:
       name: access-selector
       type: ssh
+      multiple: true
     required: true
     order: 0
   uploadType:
