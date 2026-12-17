@@ -89,7 +89,7 @@ export class LoginService {
     // let maxWaitMin = 2;
     const maxRetryTimes = blockTimes > 1 ? 3 : 5;
     if (blockTimes == null) {
-      blockTimes = 0;
+      blockTimes = 3;
     }
     // maxWaitMin = maxWaitMin * blockTimes;
     // let ttl = maxWaitMin * 60 * 1000;

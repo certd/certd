@@ -1,6 +1,7 @@
 import { ALL, Body, Controller, Inject, Post, Provide } from "@midwayjs/core";
 import { BaseController, PlusService, SysInstallInfo, SysSettingsService } from "@certd/lib-server";
 import { logger } from "@certd/basic";
+import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
 /**
  */
@@ -13,15 +14,20 @@ export class SysPlusController extends BaseController {
   @Inject()
   plusService: PlusService;
 
-  @Post("/active", { description: "sys:settings:edit" })
+  getAuditType(): string {
+    return AuditType.plus.value;
+  }
+
+  @Post("/active", { description: "sys:settings:edit", summary: "激活Plus许可" })
   async active(@Body(ALL) body) {
     const { code, inviteCode } = body;
 
     await this.plusService.active(code, inviteCode);
+    await this.auditLog({ content: "激活了Plus许可" });
 
     return this.ok(true);
   }
-  @Post("/bindUrl", { description: "sys:settings:edit" })
+  @Post("/bindUrl", { description: "sys:settings:edit", summary: "绑定站点地址" })
   async bindUrl(@Body(ALL) body: { url: string; url2?: string }) {
     const { url, url2 } = body;
     await this.plusService.register();
@@ -38,6 +44,7 @@ export class SysPlusController extends BaseController {
       logger.error(`验证配置失败:${e}`);
     }
 
+    await this.auditLog({ content: `绑定了站点地址,bindUrl:${url},bindUrl2:${url2}` });
     return this.ok(true);
   }
 

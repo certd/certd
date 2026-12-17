@@ -1,6 +1,5 @@
 -- 本地CA EAB强制前旧账户清理逻辑（数据安全回归 fixture）
--- 说明：该清理在PR阶段全新安装下为空操作，作者已于250a3897a将其移出flyway迁移序列以减少版本变动；
--- 此处保留原始SQL作为安全回归fixture，验证“仅清理本地CA下EAB强制前旧账户及其订单/授权/挑战，不误伤其他CA/已绑定EAB账户/证书与吊销记录”。
+-- 仅清理本地CA下未绑定EAB的旧账户及其订单/授权/挑战，不影响其他CA或已绑定EAB账户。
 DELETE FROM cd_acme_challenge
 WHERE account_id IN (
   SELECT a.id FROM cd_acme_account a
