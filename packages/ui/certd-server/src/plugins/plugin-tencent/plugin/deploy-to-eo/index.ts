@@ -7,13 +7,13 @@ import { TencentSslClient } from "../../../plugin-lib/tencent/index.js";
 
 @IsTaskPlugin({
   name: "DeployCertToTencentEO",
-  title: "腾讯云-部署到腾讯云EO",
+  title: "腾讯云-部署到边缘安全加速平台 EO",
   icon: "svg:icon-tencentcloud",
-  desc: "腾讯云边缘安全加速平台EdgeOne(EO)",
+  desc: "腾讯云边缘安全加速平台 EO（Tencent EdgeOne）",
   i18n: {
     "en-US": {
-      title: "Tencent-Deploy to EO",
-      desc: "Deploy a certificate to Tencent Cloud EO.",
+      title: "Tencent-Deploy to EdgeOne",
+      desc: "Deploy a certificate to Tencent Cloud EdgeOne.",
     },
   },
   group: pluginGroups.tencent.key,
@@ -114,6 +114,10 @@ export class DeployCertToTencentEO extends AbstractTaskPlugin {
     if (this.cert == null) {
       throw new Error("请选择域名证书");
     }
+    const hosts = Array.isArray(this.domainNames) ? this.domainNames : [this.domainNames];
+    if (hosts.length === 0 || hosts.some(host => !host)) {
+      throw new Error("请选择加速域名");
+    }
 
     let tencentCertId = this.cert as string;
     if (typeof this.cert !== "string") {
@@ -126,7 +130,7 @@ export class DeployCertToTencentEO extends AbstractTaskPlugin {
 
     const params: any = {
       ZoneId: this.zoneId,
-      Hosts: this.domainNames,
+      Hosts: hosts,
       Mode: "sslcert",
       ServerCertInfo: [
         {
