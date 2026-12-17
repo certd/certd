@@ -27,9 +27,28 @@ function printOutput(result) {
 }
 
 function runPnpm(args, options = {}) {
-  const pnpmCli = process.env.npm_execpath;
-  if (process.platform === 'win32' && pnpmCli) {
-    return run(process.execPath, [pnpmCli, ...args], options);
+  if (process.platform === 'win32') {
+    const currentCli = process.env.npm_execpath;
+    if (currentCli && /^pnpm\.(cjs|js)$/i.test(path.basename(currentCli))) {
+      return run(process.execPath, [currentCli, ...args], options);
+    }
+    // npm run 的 npm_execpath 指向 npm；从 PATH 定位 pnpm，避免执行 .cmd 时引入 shell。
+    for (const binDir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+      const executable = path.join(binDir, 'pnpm.exe');
+      if (fs.existsSync(executable)) {
+        return run(executable, args, options);
+      }
+      const candidates = [
+        path.join(binDir, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'),
+        path.join(binDir, 'node_modules', 'corepack', 'dist', 'pnpm.js'),
+      ];
+      for (const pnpmCli of candidates) {
+        if (fs.existsSync(pnpmCli)) {
+          return run(process.execPath, [pnpmCli, ...args], options);
+        }
+      }
+    }
+    throw new Error('未找到 pnpm CLI，请确认 pnpm 已安装并加入 PATH');
   }
   return run('pnpm', args, options);
 }
@@ -48,8 +67,9 @@ function getWorkspacePackages() {
     console.error(result.stderr);
     throw new Error('获取 workspace 包列表失败');
   }
-
-  return JSON.parse(result.stdout);
+  const packages = JSON.parse(result.stdout);
+  console.log(`[pub_all] 发现 ${packages.length} 个 workspace 包`);
+  return packages;
 }
 
 function hasPubScript(packagePath) {

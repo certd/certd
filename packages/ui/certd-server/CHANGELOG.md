@@ -3,6 +3,28 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
+
+### Bug Fixes
+
+* 服务重启后收尾未结束的流水线历史 ([#834](https://github.com/certd/certd/issues/834)) @AndroidOL ([3cfe2f3](https://github.com/certd/certd/commit/3cfe2f3893b39a6f14b27b710fd42a6c788bf295))
+* 站点监控导入支持协议前缀并避免端口 NaN ([#829](https://github.com/certd/certd/issues/829)) @AndroidOL ([64daafe](https://github.com/certd/certd/commit/64daafe02fce112e5ab7cbac09720e1b4862df94))
+* clarify cron edge cases and partial batch failures ([#843](https://github.com/certd/certd/issues/843)) @AndroidOL ([a94e9ae](https://github.com/certd/certd/commit/a94e9ae8c3ca8a59e4b8c206fa2293b73abf9e4b))
+* preserve cron schedule when randomizing batch trigger time ([#841](https://github.com/certd/certd/issues/841)) @AndroidOL ([521be3e](https://github.com/certd/certd/commit/521be3e03e51aecaeb7c0c30b37453eaf1fbd466))
+
+### Features
+
+* 查看密钥支持 Passkey step-up 验证 ([#831](https://github.com/certd/certd/issues/831)) @AndroidOL ([0fffa14](https://github.com/certd/certd/commit/0fffa14f9c8d6e9ac526432482127ed3c07d3c6f))
+* 新增本地CA管理, 本地ACME 服务 ([#844](https://github.com/certd/certd/issues/844)) ([7422cdc](https://github.com/certd/certd/commit/7422cdca9a632bef249f6dac64220348200172cb)), closes [#6](https://github.com/certd/certd/issues/6) [#7](https://github.com/certd/certd/issues/7) [#8](https://github.com/certd/certd/issues/8)
+* capture and display site certificate chains ([#842](https://github.com/certd/certd/issues/842)) @AndroidOL ([0497060](https://github.com/certd/certd/commit/049706082700244f8812be1abdc5f2a3750fed5b))
+
+### Performance Improvements
+
+* 上传到ssh主机插件支持选择多主机部署证书 ([fe0eb7e](https://github.com/certd/certd/commit/fe0eb7eb3ac0ebf27b37ca2b69a626058917c238))
+* 为Plus功能添加审计日志记录 ([647bd55](https://github.com/certd/certd/commit/647bd5505a32eede48e177d0d02a24deda1f7bc2))
+* reuse certificate private key on renewal ([#840](https://github.com/certd/certd/issues/840)) @AndroidOL  ([5ff9799](https://github.com/certd/certd/commit/5ff979961699f4dd9ba7ac2388be9fafbcf3c58f)), closes [PKCS#1](https://github.com/PKCS/issues/1) [PKCS#8](https://github.com/PKCS/issues/8) [PKCS#8](https://github.com/PKCS/issues/8) [PKCS#1](https://github.com/PKCS/issues/1) [PKCS#8](https://github.com/PKCS/issues/8)
+* site monitor view cert ([#836](https://github.com/certd/certd/issues/836)) @AndroidOL  ([be40bce](https://github.com/certd/certd/commit/be40bce81db2524e5d5fac849fd45e2cdb3c8a55))
+
 ## [1.47.2](https://github.com/certd/certd/compare/v1.47.1...v1.47.2) (2026-11-21)
 
 ### Bug Fixes
