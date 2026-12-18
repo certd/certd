@@ -9,7 +9,7 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import asn1js from 'asn1js';
 import x509 from '@peculiar/x509';
-import { isSm2Key, createSm2Jwk, createSm2Csr, createSm2AlpnCertificate } from './sm2.js';
+import { isSm2Key, createSm2Jwk, createSm2Csr, createSm2AlpnCertificate, createSm2PrivateKey } from './sm2.js';
 
 
 const randomInt = promisify(crypto.randomInt);
@@ -114,15 +114,10 @@ export const createPrivateKey = createPrivateRsaKey;
  */
 
 export const createPrivateSm2Key = async (encodingType = 'pkcs8'): Promise<Buffer> => {
-    const pair = await generateKeyPair('ec', {
-        namedCurve: 'sm2',
-        privateKeyEncoding: {
-            type: encodingType,
-            format: 'pem',
-        },
-    });
-
-    return Buffer.from(pair.privateKey);
+    if (encodingType !== 'pkcs8') {
+        throw new Error('SM2私钥仅支持PKCS#8格式');
+    }
+    return Buffer.from(createSm2PrivateKey());
 };
 
 export const createPrivateEcdsaKey = async (namedCurve = 'P-256', encodingType = 'pkcs8'): Promise<Buffer> => {

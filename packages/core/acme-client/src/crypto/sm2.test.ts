@@ -2,14 +2,17 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import HttpClient from "../http.js";
-import { createSm2Jwk, derToRawSm2Signature, normalizeSm2JwsSignature, signSm2Jws, verifySm2Jws } from "./sm2.js";
+import { createSm2Jwk, createSm2PrivateKey, derToRawSm2Signature, getSm2PublicKeyPem, normalizeSm2JwsSignature, signSm2Jws, verifySm2Jws } from "./sm2.js";
 import { createAlpnCertificate, createCsr, isAlpnCertificateAuthorizationValid, readCsrDomains } from "./index.js";
 import * as x509 from "@peculiar/x509";
 
 describe("acme-client SM2 JWS", () => {
-  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "sm2" });
-  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  let privateKeyPem: string;
+  let publicKeyPem: string;
+  before(() => {
+    privateKeyPem = createSm2PrivateKey().toString();
+    publicKeyPem = getSm2PublicKeyPem(privateKeyPem);
+  });
 
   it("raw 签名首字节为 0x30 时仍按 r||s 解析", () => {
     const raw = Buffer.alloc(64, 0x11);

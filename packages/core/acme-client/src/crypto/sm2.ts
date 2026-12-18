@@ -13,18 +13,66 @@ export const SM2_JWS_SIGNATURE_ENCODING = 'r||s';
 const SM2_CURVE_OID = Buffer.from('06082a811ccf5501822d', 'hex');
 const SM2_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a811ccf5501822d03420004', 'hex');
 
-export function isSm2Key(keyPem) {
-    const publicKey = crypto.createPublicKey(keyPem);
-    if (publicKey.asymmetricKeyDetails?.namedCurve?.toUpperCase() === 'SM2') {
-        return true;
+function runOpenSsl(args) {
+    return execFileSync(process.env.OPENSSL_BIN || 'openssl', args, {
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+}
+
+function getPublicKeyDer(keyPem) {
+    try {
+        return crypto.createPublicKey(keyPem).export({ type: 'spki', format: 'der' });
+    } catch (e) {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-pub-'));
+        try {
+            const keyPath = path.join(dir, 'key.pem');
+            const pubPath = path.join(dir, 'pub.der');
+            fs.writeFileSync(keyPath, keyPem);
+            runOpenSsl(['pkey', '-in', keyPath, '-pubout', '-outform', 'DER', '-out', pubPath]);
+            return fs.readFileSync(pubPath);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
     }
-    const spki = publicKey.export({ type: 'spki', format: 'der' });
-    return spki.includes(SM2_CURVE_OID);
+}
+
+export function getSm2PublicKeyPem(privateKeyPem) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-pubpem-'));
+    try {
+        const keyPath = path.join(dir, 'key.pem');
+        const pubPath = path.join(dir, 'pub.pem');
+        fs.writeFileSync(keyPath, privateKeyPem);
+        runOpenSsl(['pkey', '-in', keyPath, '-pubout', '-out', pubPath]);
+        return fs.readFileSync(pubPath, 'utf8');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+export function createSm2PrivateKey() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-key-'));
+    try {
+        const keyPath = path.join(dir, 'key.pem');
+        runOpenSsl(['genpkey', '-algorithm', 'SM2', '-out', keyPath]);
+        return fs.readFileSync(keyPath);
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+export function isSm2Key(keyPem) {
+    try {
+        const spki = getPublicKeyDer(keyPem);
+        return spki.includes(SM2_CURVE_OID);
+    } catch (e) {
+        return false;
+    }
 }
 
 export function createSm2Jwk(keyPem) {
-    const publicKey = crypto.createPublicKey(keyPem);
-    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    const spki = getPublicKeyDer(keyPem);
     if (spki.length !== 91 || spki[26] !== 0x04) {
         throw new Error('Unable to encode SM2 public key as JWK');
     }
