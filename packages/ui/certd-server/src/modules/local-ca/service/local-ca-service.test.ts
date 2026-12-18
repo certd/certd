@@ -369,6 +369,43 @@ describe("LocalCaService", () => {
     return { rootId: root.id, id: intermediate.id };
   }
 
+  it("SM2 CA 创建、签发叶子证书并记录吊销", async () => {
+    const { service, revocations } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "SM2 Service Root",
+      subject: { CN: "SM2 Service Root" },
+      keyType: "sm2",
+      validityYears: 2,
+    });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      maxValidityDays: 365,
+      userId: 1,
+      name: "SM2 Service Intermediate",
+      subject: { CN: "SM2 Service Intermediate" },
+      keyType: "sm2",
+      validityYears: 1,
+    });
+    await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
+    const issued = await service.issueLeaf({
+      id: intermediate.id,
+      userId: 1,
+      domains: ["sm2-service.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+    });
+    const leaf = new crypto.X509Certificate(issued.certPem);
+    assert.match(leaf.subjectAltName || "", /sm2-service\.example\.com/);
+    await service.recordSystemCertRevocation({
+      caId: intermediate.id,
+      serialNumber: issued.serialNumber,
+      expiresTime: Date.now() + 30 * 86400_000,
+      userId: 1,
+    });
+    assert.equal(revocations.size, 1);
+  });
+
   it("生成CA时私钥加密存储，接口返回脱敏", async () => {
     const { service, store, encryptService } = createService();
     const { id } = await service.generateCa({
