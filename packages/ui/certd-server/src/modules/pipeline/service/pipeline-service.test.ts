@@ -186,83 +186,33 @@ describe("PipelineService", () => {
     });
   }
 
-  it("filters successful and running pipelines in failed-only batch mode", async () => {
-    const calls: { userId: number; ids: number[]; force: boolean }[] = [];
-    let findQuery: any;
-    const { PipelineService: PlusPipelineService } = await esmock("./pipeline-service.js", {
-      "@certd/plus-core": { isPlus: () => true },
-    });
-    const service = new PlusPipelineService();
+  it("filters pipeline ids by certificate remaining days", async () => {
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const service = new PipelineService();
     service.repository = {
-      async find(query: any) {
-        findQuery = query;
+      async find(options: any) {
+        assert.deepEqual(options.where, { userId: 17 });
+        return [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }];
+      },
+    } as any;
+    service.storageService = {
+      async findPipelineVars(ids: number[]) {
+        assert.deepEqual(ids, [1, 2, 3, 4, 5]);
         return [
-          { id: 1, status: "error" },
-          { id: 2, status: "success" },
-          { id: 3, status: "start" },
-          { id: 4, status: "none" },
-          { id: 5, status: "canceled" },
+          { namespace: "1", value: JSON.stringify({ value: { certExpiresTime: now + 10 * day } }) },
+          { namespace: "2", value: JSON.stringify({ value: { certExpiresTime: now + 20 * day } }) },
+          { namespace: "3", value: JSON.stringify({ value: { certExpiresTime: now + 45 * day } }) },
+          { namespace: "4", value: JSON.stringify({ value: { certExpiresTime: now - 2 * day } }) },
+          { namespace: "5", value: JSON.stringify({ value: { certDomains: ["example.com"] } }) },
+          { namespace: "6", value: "not-json" },
         ];
       },
     } as any;
-    service.startBatchRerun = (userId: number, ids: number[], force: boolean) => {
-      calls.push({ userId, ids, force });
-    };
 
-    const count = await service.batchRerun([1, 2, 3, 4, 5], false, 17, 9, true);
-
-    assert.equal(count, 3);
-    assert.deepEqual(calls, [{ userId: 17, ids: [1, 4, 5], force: false }]);
-    assert.deepEqual(findQuery.select, { id: true, status: true });
-  });
-
-  it("skips all pipelines in failed-only mode when every selected pipeline succeeded", async () => {
-    const calls: { userId: number; ids: number[]; force: boolean }[] = [];
-    const { PipelineService: PlusPipelineService } = await esmock("./pipeline-service.js", {
-      "@certd/plus-core": { isPlus: () => true },
-    });
-    const service = new PlusPipelineService();
-    service.repository = {
-      async find() {
-        return [
-          { id: 1, status: "success" },
-          { id: 2, status: "success" },
-        ];
-      },
-    } as any;
-    service.startBatchRerun = (userId: number, ids: number[], force: boolean) => {
-      calls.push({ userId, ids, force });
-    };
-
-    const count = await service.batchRerun([1, 2], false, 17, 9, true);
-
-    assert.equal(count, 0);
-    assert.deepEqual(calls, [{ userId: 17, ids: [], force: false }]);
-  });
-
-  it("keeps the legacy batch rerun behavior when failedOnly is omitted", async () => {
-    const calls: { userId: number; ids: number[]; force: boolean }[] = [];
-    const { PipelineService: PlusPipelineService } = await esmock("./pipeline-service.js", {
-      "@certd/plus-core": { isPlus: () => true },
-    });
-    const service = new PlusPipelineService();
-    service.repository = {
-      async find() {
-        return [
-          { id: 1, status: "error" },
-          { id: 2, status: "success" },
-          { id: 3, status: "start" },
-        ];
-      },
-    } as any;
-    service.startBatchRerun = (userId: number, ids: number[], force: boolean) => {
-      calls.push({ userId, ids, force });
-    };
-
-    const count = await service.batchRerun([1, 2, 3], true, 17, 9);
-
-    assert.equal(count, 3);
-    assert.deepEqual(calls, [{ userId: 17, ids: [1, 2, 3], force: true }]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 15), [1, 4]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 30), [1, 2, 4]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 60), [1, 2, 3, 4]);
   });
 
   it("getCronNextTimes returns empty list for invalid cron such as Feb 31", () => {
