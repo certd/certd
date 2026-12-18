@@ -32,6 +32,7 @@ export type PlusInfo = {
 };
 export type SysPublicSetting = {
   registerEnabled?: boolean;
+  registerMode?: "closed" | "invite" | "open";
   userValidTimeEnabled?: boolean;
   usernameRegisterEnabled?: boolean;
   mobileRegisterEnabled?: boolean;
@@ -40,6 +41,7 @@ export type SysPublicSetting = {
   smsLoginEnabled?: boolean;
   defaultLoginType?: string;
   passkeyEnabled?: boolean;
+  passkeyUnusedDisableEnabled?: boolean;
   selfServicePasswordRetrievalEnabled?: boolean;
 
   limitUserPipelineCount?: number;
@@ -141,8 +143,15 @@ export type HeaderMenus = {
   menus: MenuItem[];
 };
 
+export type RegisterStatus = {
+  mode: "closed" | "invite" | "open";
+  canRegister: boolean;
+  methods: { username: boolean; email: boolean; mobile: boolean };
+};
+
 export type AllSettings = {
   sysPublic: SysPublicSetting;
+  registerStatus: RegisterStatus;
   installInfo: SysInstallInfo;
   plusInfo: PlusInfo;
   siteInfo: SiteInfo;
@@ -153,10 +162,11 @@ export type AllSettings = {
   app: AppInfo;
 };
 
-export async function loadAllSettings(): Promise<AllSettings> {
+export async function loadAllSettings(inviteToken?: string): Promise<AllSettings> {
   return await request({
     url: "/basic/settings/all",
     method: "get",
+    params: inviteToken ? { inviteToken } : undefined,
   });
 }
 

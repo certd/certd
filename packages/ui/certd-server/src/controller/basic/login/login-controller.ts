@@ -4,7 +4,6 @@ import { AddonService, BaseController, Constants, SysPublicSettings, SysSettings
 import { CodeService } from "../../../modules/basic/service/code-service.js";
 import { checkComm } from "@certd/plus-core";
 import { CaptchaService } from "../../../modules/basic/service/captcha-service.js";
-import { PasskeyService } from "../../../modules/login/service/passkey-service.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
 @Provide()
@@ -22,9 +21,6 @@ export class LoginController extends BaseController {
 
   @Inject()
   captchaService: CaptchaService;
-
-  @Inject()
-  passkeyService: PasskeyService;
 
   getAuditType(): string {
     return AuditType.login.value;
@@ -130,9 +126,9 @@ export class LoginController extends BaseController {
     }
   }
 
-  @Post("/passkey/generateAuthentication", { description: Constants.per.guest })
+  @Post("/passkey/generateAuthentication", { description: Constants.per.guest, summary: "生成Passkey登录选项" })
   public async generateAuthentication() {
-    const options = await this.passkeyService.generateAuthenticationOptions(this.ctx);
+    const options = await this.loginService.generatePasskeyLoginOptions(this.ctx);
 
     return this.ok(options);
   }
@@ -158,7 +154,8 @@ export class LoginController extends BaseController {
       this.auditLog({ userId: token.userId, username: token.username, content: `用户「${token.username}」Passkey登录成功` });
       return this.ok(token);
     } catch (err: any) {
-      this.auditLog({ userId: err.userId, username: body.credential, content: `用户「${body.credential}」Passkey登录失败：${err.message}` });
+      const credentialId = body?.credential?.id || "-";
+      this.auditLog({ userId: err.userId, username: credentialId, content: `Passkey登录失败 credentialId=${credentialId}：${err.message}` });
       throw err;
     }
   }

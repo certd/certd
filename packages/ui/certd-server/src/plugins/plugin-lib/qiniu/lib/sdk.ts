@@ -1,4 +1,5 @@
-import { HttpClient, ILogger, safePromise, utils } from "@certd/basic";
+import crypto from "node:crypto";
+import { HttpClient, ILogger, utils } from "@certd/basic";
 import { QiniuAccess } from "../access.js";
 import fs from "fs";
 
@@ -6,6 +7,44 @@ export type QiniuCertInfo = {
   key: string;
   crt: string;
 };
+
+export function formatQiniuDate(date = new Date()) {
+  return date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+}
+
+export function generateQiniuV2Auth(opts: {
+  accessKey: string;
+  secretKey: string;
+  method: string;
+  url: string;
+  body?: any;
+  date?: string;
+  contentType?: string;
+}) {
+  const method = opts.method.toUpperCase();
+  const url = new URL(opts.url);
+  let body: string | undefined;
+  if (opts.body != null) {
+    body = typeof opts.body === "string" ? opts.body : JSON.stringify(opts.body);
+  }
+  const contentType = body != null ? opts.contentType ?? "application/json" : opts.contentType;
+  const xQiniuDate = opts.date ?? formatQiniuDate();
+  let data = `${method} ${url.pathname}${url.search}\nHost: ${url.host}`;
+  if (contentType) {
+    data += `\nContent-Type: ${contentType}`;
+  }
+  data += `\nX-Qiniu-Date: ${xQiniuDate}\n\n`;
+  if (body != null) {
+    data += body;
+  }
+  const sign = crypto.createHmac("sha1", opts.secretKey).update(data).digest("base64").replace(/\+/g, "-").replace(/\//g, "_");
+  return {
+    authorization: `Qiniu ${opts.accessKey}:${sign}`,
+    xQiniuDate,
+    body,
+    contentType,
+  };
+}
 export class QiniuClient {
   http: HttpClient;
   access: QiniuAccess;
@@ -64,39 +103,40 @@ export class QiniuClient {
     return res;
   }
 
-  async doRequestV2(opts: { url: string; method: string; body?: any; contentType: string }) {
-    const { HttpClient } = await this.access.importRuntime("qiniu/qiniu/httpc/client.js");
-    const { QiniuAuthMiddleware } = await this.access.importRuntime("qiniu/qiniu/httpc/middleware/qiniuAuth.js");
-    // X-Qiniu-Date: 20060102T150405Z
-    const auth = new QiniuAuthMiddleware({
-      mac: {
-        ...this.access,
-        options: {},
-      },
+  async doRequestV2(url: string, method: string, body?: any) {
+    const auth = generateQiniuV2Auth({
+      accessKey: this.access.accessKey,
+      secretKey: this.access.secretKey,
+      method,
+      url,
+      body,
     });
-    const http = new HttpClient({ timeout: 10000, middlewares: [auth] });
-    console.log("http", http);
-
-    return safePromise((resolve, reject) => {
-      try {
-        http.get({
-          url: opts.url,
-          headers: {
-            "Content-Type": opts.contentType,
-          },
-          callback: (nullable, res) => {
-            console.log("nullable", nullable, "res", res);
-            if (res?.error) {
-              reject(res);
-            } else {
-              resolve(res);
-            }
-          },
-        });
-      } catch (e) {
-        reject(e);
+    const headers: Record<string, string> = {
+      Authorization: auth.authorization,
+      "X-Qiniu-Date": auth.xQiniuDate,
+    };
+    if (auth.contentType) {
+      headers["Content-Type"] = auth.contentType;
+    }
+    const config: any = {
+      url,
+      method: method.toLowerCase(),
+      headers,
+      data: auth.body,
+      logRes: false,
+    };
+    if (auth.body != null) {
+      // 请求体必须与签名内容字节一致，避免 Axios 再次序列化
+      config.transformRequest = [(data: any) => data];
+    }
+    const res = await this.http.request(config);
+    if (res && res.error) {
+      if (res.error.includes("domaintype")) {
+        throw new Error("请求失败：" + res.error + ",该域名属于CDN域名，请使用部署到七牛云CDN插件");
       }
-    });
+      throw new Error("请求失败：" + res.error);
+    }
+    return res;
   }
 
   async uploadFile(bucket: string, key: string, content: Buffer | string) {
