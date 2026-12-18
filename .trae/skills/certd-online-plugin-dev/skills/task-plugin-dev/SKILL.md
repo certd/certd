@@ -26,7 +26,7 @@ title: Demo-执行任务
 desc: 调用 Demo 平台 API 执行操作
 icon: clarity:plugin-line
 group: other
-version: 1.0.0
+version: 1.0.0  # 不要带v
 pluginType: task
 dependPlugins:
   access:certd/DemoAccess: '*' # 如果本插件依赖其他授权插件，需要指定授权插件的依赖，才会在安装本插件时同步安装授权插件
