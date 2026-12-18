@@ -156,6 +156,7 @@ function createRequestFunction(service: any) {
       configDefault.headers.Authorization = token;
     }
     Object.assign(configDefault, config);
+    configDefault.params = configDefault.params ?? {};
     configDefault.headers = {
       ...configDefault.headers,
       "Accept-Language": i18n.global.locale.value,
