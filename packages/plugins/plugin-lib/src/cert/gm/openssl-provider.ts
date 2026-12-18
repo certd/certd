@@ -151,17 +151,63 @@ async function generateSm2KeyFile(dir: string, name = "key.pem") {
 
 let gmCapabilityPromise: Promise<GmCapabilities> | undefined;
 
+async function selfTestSm2Sm3(): Promise<boolean> {
+  return await withTempDir(async dir => {
+    try {
+      const keyPath = path.join(dir, "key.pem");
+      const pubPath = path.join(dir, "pub.pem");
+      const dataPath = path.join(dir, "data.bin");
+      const sigPath = path.join(dir, "sig.der");
+      fs.writeFileSync(dataPath, Buffer.from("abc", "utf8"));
+      await runOpenSsl(["genpkey", "-algorithm", "SM2", "-out", keyPath]);
+      await runOpenSsl(["pkey", "-in", keyPath, "-pubout", "-out", pubPath]);
+      const digest = await runOpenSsl(["dgst", "-sm3", dataPath]);
+      if (!/66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0/i.test(String(digest.stdout || ""))) {
+        return false;
+      }
+      await runOpenSsl(["pkeyutl", "-sign", "-in", dataPath, "-inkey", keyPath, "-rawin", "-digest", "sm3", "-out", sigPath]);
+      const verify = await runOpenSsl(["pkeyutl", "-verify", "-in", dataPath, "-inkey", pubPath, "-pubin", "-rawin", "-digest", "sm3", "-sigfile", sigPath]);
+      return /Signature Verified Successfully/i.test(String(verify.stdout || verify.stderr || ""));
+    } catch (e) {
+      return false;
+    }
+  });
+}
+
+async function selfTestSm4(): Promise<boolean> {
+  return await withTempDir(async dir => {
+    try {
+      const inputPath = path.join(dir, "input.bin");
+      const encPath = path.join(dir, "enc.bin");
+      const decPath = path.join(dir, "dec.bin");
+      const key = "000102030405060708090a0b0c0d0e0f";
+      const iv = "101112131415161718191a1b1c1d1e1f";
+      fs.writeFileSync(inputPath, Buffer.from("certd-sm4-selftest", "utf8"));
+      await runOpenSsl(["enc", "-sm4-cbc", "-K", key, "-iv", iv, "-in", inputPath, "-out", encPath]);
+      await runOpenSsl(["enc", "-d", "-sm4-cbc", "-K", key, "-iv", iv, "-in", encPath, "-out", decPath]);
+      return fs.readFileSync(decPath, "utf8") === "certd-sm4-selftest";
+    } catch (e) {
+      return false;
+    }
+  });
+}
+
 async function detectGmCapabilities(): Promise<GmCapabilities> {
   const version = await runOpenSsl(["version"]);
   const versionText = String(version.stdout || "").trim();
   const curves = await runOpenSsl(["ecparam", "-list_curves"]);
   const digests = await runOpenSsl(["list", "-digest-algorithms"]);
   const ciphers = await runOpenSsl(["list", "-cipher-algorithms"]);
+  const listedSm2 = /\bSM2\b/i.test(curves.stdout || "");
+  const listedSm3 = /\bSM3\b/i.test(digests.stdout || "");
+  const listedSm4 = /\bSM4\b/i.test(ciphers.stdout || "");
+  const sm2 = listedSm2 && listedSm3 ? await selfTestSm2Sm3() : false;
+  const sm4 = listedSm4 ? await selfTestSm4() : false;
   return {
     opensslVersion: versionText,
-    sm2: /\bSM2\b/i.test(curves.stdout || ""),
-    sm3: /\bSM3\b/i.test(digests.stdout || ""),
-    sm4: /\bSM4\b/i.test(ciphers.stdout || ""),
+    sm2,
+    sm3: sm2,
+    sm4,
   };
 }
 
