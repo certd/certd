@@ -53,6 +53,7 @@ export class SiteInfoController extends CrudController<SiteIpService> {
   @Post("/add", { description: Constants.per.authOnly, summary: "添加站点IP" })
   async add(@Body(ALL) bean: any) {
     const { projectId, userId } = await this.getProjectUserIdWrite();
+    await this.checkOwner(this.siteInfoService, bean.siteId, "write");
     bean.userId = userId;
     bean.projectId = projectId;
     bean.from = "manual";
@@ -69,6 +70,9 @@ export class SiteInfoController extends CrudController<SiteIpService> {
   @Post("/update", { description: Constants.per.authOnly, summary: "更新站点IP" })
   async update(@Body(ALL) bean) {
     await this.checkOwner(this.service, bean.id, "write");
+    if (bean.siteId != null) {
+      await this.checkOwner(this.siteInfoService, bean.siteId, "write");
+    }
     delete bean.userId;
     delete bean.projectId;
     await this.service.update(bean);
@@ -109,7 +113,7 @@ export class SiteInfoController extends CrudController<SiteIpService> {
 
   @Post("/checkAll", { description: Constants.per.authOnly, summary: "检查所有站点IP" })
   async checkAll(@Body("siteId") siteId: number) {
-    await this.getProjectUserIdRead();
+    await this.checkOwner(this.siteInfoService, siteId, "read");
     const siteEntity = await this.siteInfoService.info(siteId);
     await this.service.syncAndCheck(siteEntity);
     return this.ok();
@@ -117,7 +121,7 @@ export class SiteInfoController extends CrudController<SiteIpService> {
 
   @Post("/sync", { description: Constants.per.authOnly, summary: "同步站点IP" })
   async sync(@Body("siteId") siteId: number) {
-    await this.getProjectUserIdWrite();
+    await this.checkOwner(this.siteInfoService, siteId, "write");
     const entity = await this.siteInfoService.info(siteId);
     await this.service.sync(entity);
     return this.ok();
@@ -126,6 +130,7 @@ export class SiteInfoController extends CrudController<SiteIpService> {
   @Post("/import", { description: Constants.per.authOnly, summary: "导入站点IP" })
   async doImport(@Body(ALL) body: any) {
     const { userId, projectId } = await this.getProjectUserIdWrite();
+    await this.checkOwner(this.siteInfoService, body.siteId, "write");
     await this.service.doImport({
       text: body.text,
       userId,

@@ -129,6 +129,7 @@ export default defineComponent({
     const route = useRoute();
     // 受邀注册：链接形如 /register?inviteToken=xxx；token 无效/缺失时与“未开放注册”一致
     const inviteToken = String((route.query.inviteToken || route.query.token || "") as string);
+    inviteUtils.saveRegisterToken(inviteToken);
     const canRegister = ref(true);
     const registerType = ref("email");
     if (settingsStore.sysPublic.emailRegisterEnabled) {
@@ -257,6 +258,9 @@ export default defineComponent({
             inviteToken: formState.inviteToken,
           }) as any
         );
+        if (inviteToken) {
+          inviteUtils.clearRegisterToken();
+        }
       } finally {
         formState.captcha = null;
       }

@@ -40,7 +40,13 @@ export class UserTwoFactorSettingController extends BaseController {
   async get() {
     const userId = this.getUserId();
     const setting = await this.service.getSetting<UserTwoFactorSetting>(userId, null, UserTwoFactorSetting);
-    return this.ok(setting);
+    return this.ok({
+      loginEnabled: setting.loginEnabled,
+      authenticator: {
+        enabled: setting.authenticator.enabled,
+        verified: setting.authenticator.verified,
+      },
+    });
   }
 
   @Post("/save", { description: Constants.per.authOnly, summary: "保存双因子认证设置" })
@@ -50,18 +56,23 @@ export class UserTwoFactorSettingController extends BaseController {
     }
     const userId = this.getUserId();
     const setting = await this.service.getSetting<UserTwoFactorSetting>(userId, null, UserTwoFactorSetting);
-    const { password, verifyCode, ...changes } = bean;
-    const updated = merge(new UserTwoFactorSetting(), setting, changes);
-    if ((setting.loginEnabled && !updated.loginEnabled) || (setting.authenticator.enabled && !updated.authenticator.enabled)) {
-      await this.twoFactorService.verifyPassword(userId, password);
-      // 关闭2FA属于TOTP管理操作，要求当前TOTP验证码，而不仅是已登录会话/密码
-      await this.twoFactorService.verifyAuthenticatorCode(userId, verifyCode);
+    const allowedFields = new Set(["loginEnabled", "password", "verifyCode"]);
+    if (Object.keys(bean).some(key => !allowedFields.has(key))) {
+      throw new Error("不允许修改该双因子认证字段");
     }
-
-    // 禁用时清除
-    if (!updated.authenticator.enabled) {
-      updated.authenticator.secret = null;
-      updated.authenticator.verified = false;
+    if (bean.loginEnabled !== undefined && typeof bean.loginEnabled !== "boolean") {
+      throw new Error("loginEnabled必须是布尔值");
+    }
+    const updated = merge(new UserTwoFactorSetting(), setting);
+    if (bean.loginEnabled !== undefined) {
+      updated.loginEnabled = bean.loginEnabled;
+    }
+    if (setting.loginEnabled && !updated.loginEnabled) {
+      await this.twoFactorService.verifyPassword(userId, bean.password);
+      if (setting.authenticator.enabled && setting.authenticator.verified) {
+        // 关闭双因子登录时要求当前TOTP验证码，而不仅是已登录会话和密码
+        await this.twoFactorService.verifyAuthenticatorCode(userId, bean.verifyCode);
+      }
     }
 
     await this.service.saveSetting(userId, null, updated);
@@ -70,9 +81,9 @@ export class UserTwoFactorSettingController extends BaseController {
   }
 
   @Post("/authenticator/qrcode", { description: Constants.per.authOnly, summary: "获取验证器二维码" })
-  async authenticatorQrcode() {
+  async authenticatorQrcode(@Body(ALL) body?: { password?: string; verifyCode?: string }) {
     const userId = this.getUserId();
-    const { qrcode, link, secret } = await this.twoFactorService.getAuthenticatorQrCode(userId);
+    const { qrcode, link, secret } = await this.twoFactorService.getAuthenticatorQrCode(userId, body);
     return this.ok({ qrcode, link, secret });
   }
 

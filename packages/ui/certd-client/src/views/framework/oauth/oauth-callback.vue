@@ -11,7 +11,7 @@
         <div class="mt-10">
           <a-button v-if="!userStore.isLogined" class="w-full mt-10" type="primary" @click="goBindUser">绑定已有账号</a-button>
           <a-button v-else class="w-full mt-10" type="primary" @click="doBindCurrent">绑定当前登录账号({{ userStore.getUserInfo.username }} - {{ userStore.getUserInfo.nickName }})</a-button>
-          <a-button v-if="settingStore.sysPublic.registerEnabled" class="w-full mt-10" type="primary" @click="autoRegister">创建新账号绑定</a-button>
+          <a-button v-if="canCreateAccount" class="w-full mt-10" type="primary" @click="autoRegister">创建新账号绑定</a-button>
         </div>
 
         <div class="w-full mt-10">
@@ -39,6 +39,7 @@ const validationCode = route.query.validationCode as string;
 const forType = route.query.forType as string;
 const error = ref(route.query.error as string);
 const userStore = useUserStore();
+const canCreateAccount = settingStore.sysPublic.registerEnabled || !!inviteUtils.getRegisterToken();
 
 const bindRequired = ref(false);
 const bindCode = ref("");
@@ -101,9 +102,13 @@ async function goBindUser() {
 async function autoRegister() {
   //自动注册账号
   const inviteCode = inviteUtils.get();
-  const res = await api.AutoRegister(oauthType, bindCode.value, inviteCode);
+  const inviteToken = inviteUtils.getRegisterToken();
+  const res = await api.AutoRegister(oauthType, bindCode.value, inviteCode, inviteToken);
   if (inviteCode) {
     inviteUtils.clear();
+  }
+  if (inviteToken) {
+    inviteUtils.clearRegisterToken();
   }
   //登录成功
   userStore.onLoginSuccess(res);

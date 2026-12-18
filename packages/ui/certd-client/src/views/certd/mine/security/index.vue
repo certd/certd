@@ -16,7 +16,7 @@
               size="small"
               class="ml-5"
               type="primary"
-              @click="authenticatorForm.open = true"
+              @click="openAuthenticatorSetup"
             >
               {{ t("certd.mine.rebind") }}
             </a-button>
@@ -127,14 +127,8 @@ watch(
   () => {
     return authenticatorOpenRef.value;
   },
-  async open => {
-    if (open) {
-      //base64 转图片
-      const { qrcode, link, secret } = await api.TwoFactorAuthenticatorGet();
-      authenticatorForm.qrcodeSrc = qrcode;
-      authenticatorForm.link = link;
-      authenticatorForm.secret = secret;
-    } else {
+  open => {
+    if (!open) {
       authenticatorForm.qrcodeSrc = "";
       authenticatorForm.link = "";
       authenticatorForm.secret = "";
@@ -194,8 +188,29 @@ function confirmWithPassword(title: string, submit: (password: string, verifyCod
   });
 }
 
+async function openAuthenticatorSetup() {
+  if (formState.authenticator.enabled && formState.authenticator.verified) {
+    return confirmWithPassword(t("certd.mine.rebind"), async (password, verifyCode) => {
+      const result = await api.TwoFactorAuthenticatorGet({ password, verifyCode });
+      authenticatorForm.qrcodeSrc = result.qrcode;
+      authenticatorForm.link = result.link;
+      authenticatorForm.secret = result.secret;
+      authenticatorForm.open = true;
+    });
+  }
+
+  const result = await api.TwoFactorAuthenticatorGet();
+  authenticatorForm.qrcodeSrc = result.qrcode;
+  authenticatorForm.link = result.link;
+  authenticatorForm.secret = result.secret;
+  authenticatorForm.open = true;
+}
+
 function onAuthenticatorEnabledChanged(value: boolean) {
-  if (value || !formState.authenticator.verified) {
+  if (value) {
+    return openAuthenticatorSetup();
+  }
+  if (!formState.authenticator.verified) {
     return;
   }
   formState.authenticator.enabled = true;

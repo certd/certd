@@ -364,9 +364,9 @@ export class PipelineController extends CrudController<PipelineService> {
 
   @Post("/batchTransfer", { description: Constants.per.authOnly, summary: "批量迁移流水线" })
   async batchTransfer(@Body("ids") ids: number[], @Body("toProjectId") toProjectId: number) {
-    const count = await this.checkPermissionCall(async ({}) => {
-      return await this.service.batchTransfer(ids, toProjectId);
-    });
+    const { projectId: fromProjectId } = await this.getProjectUserIdWrite();
+    await this.checkProjectPermission(this.getUserId(), toProjectId, "write");
+    const count = await this.service.batchTransfer(ids, fromProjectId, toProjectId);
     this.auditLog({
       content: `批量迁移了${count}条流水线`,
     });

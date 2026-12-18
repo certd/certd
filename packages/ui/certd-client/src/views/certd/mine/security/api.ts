@@ -32,10 +32,11 @@ export async function TwoFactorSettingsSave(req: { loginEnabled: boolean; passwo
   });
 }
 
-export async function TwoFactorAuthenticatorGet() {
+export async function TwoFactorAuthenticatorGet(req?: { password?: string; verifyCode?: string }) {
   const res = await request({
     url: apiPrefix + "/twoFactor/authenticator/qrcode",
     method: "post",
+    data: req,
   });
   return res as { qrcode: string; link: string; secret: string }; //base64
 }

@@ -1,10 +1,10 @@
 import { Config, Inject, Provide, Scope, ScopeEnum, sleep } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
 import { In, MoreThan, Repository } from "typeorm";
-import { AccessService, BaseService, isEnterprise, NeedSuiteException, NeedVIPException, PageReq, SysPublicSettings, SysSettingsService, SysSiteInfo, ValidateException } from "@certd/lib-server";
+import { AccessService, BaseService, isEnterprise, NeedSuiteException, NeedVIPException, PageReq, PermissionException, SysPublicSettings, SysSettingsService, SysSiteInfo, ValidateException } from "@certd/lib-server";
 import { PipelineEntity } from "../entity/pipeline.js";
 import { PipelineDetail } from "../entity/vo/pipeline-detail.js";
-import { Executor, IAccessService, ICnameProxyService, INotificationService, Notification, Pipeline, pluginRegistry, ResultType, RunHistory, RunnableCollection, SysInfo, UserInfo } from "@certd/pipeline";
+import { AfterTask, Executor, IAccessService, ICnameProxyService, INotificationService, Notification, Pipeline, pluginRegistry, ResultType, RunHistory, RunnableCollection, Step, SysInfo, UserInfo } from "@certd/pipeline";
 import { DbStorage } from "./db-storage.js";
 import { StorageService } from "./storage-service.js";
 import { Cron } from "../../cron/cron.js";
@@ -341,7 +341,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
     if (!bean.status) {
       bean.status = ResultType.none;
     }
-   
+
     if (!isUpdate) {
       //如果是添加，先保存一下，获取到id，更新pipeline.id
       await this.addOrUpdate(bean);
@@ -444,7 +444,6 @@ export class PipelineService extends BaseService<PipelineEntity> {
     //   return;
     // }
     if (isComm()) {
-      
       //校验pipelineCount
       const suiteSetting = await this.userSuiteService.getSuiteSetting();
       if (suiteSetting.enabled) {
@@ -1138,7 +1137,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
   /**
    * 批量转移到其他项目
    */
-  async batchTransfer(ids: number[], projectId: number): Promise<number> {
+  async batchTransfer(ids: number[], fromProjectId: number, projectId: number): Promise<number> {
     if (!isPlus()) {
       throw new NeedVIPException("此功能需要升级Certd专业版");
     }
@@ -1148,9 +1147,12 @@ export class PipelineService extends BaseService<PipelineEntity> {
     if (!projectId || projectId <= 0) {
       throw new Error("projectId不能为空");
     }
+    if (!fromProjectId || fromProjectId <= 0) {
+      throw new Error("来源项目不能为空");
+    }
     const userId = -1; // 强制为-1
 
-    async function eachSteps(pipeline, callback) {
+    async function eachPluginInputs(pipeline: Pipeline, callback: (pluginInput: Step | AfterTask) => Promise<void>) {
       for (const stage of pipeline.stages) {
         for (const task of stage.tasks) {
           for (const step of task.steps) {
@@ -1158,16 +1160,49 @@ export class PipelineService extends BaseService<PipelineEntity> {
           }
         }
       }
+      for (const afterTask of pipeline.afterTasks || []) {
+        await callback(afterTask);
+      }
     }
 
+    const pipelines: { entity: PipelineEntity; pipeline: any }[] = [];
     for (const id of ids) {
       const pipelineEntity = await this.info(id);
-      if (!pipelineEntity) {
-        logger.error(`转移流水线失败，pipeline:${id}不存在`);
-        continue;
+      if (!pipelineEntity || pipelineEntity.projectId !== fromProjectId) {
+        throw new PermissionException("流水线不属于来源项目");
       }
+      pipelines.push({
+        entity: pipelineEntity,
+        pipeline: JSON.parse(pipelineEntity.content),
+      });
+    }
+
+    for (const { pipeline } of pipelines) {
+      await eachPluginInputs(pipeline, async step => {
+        const pluginDefine: any = pluginRegistry.getDefine(step.type);
+        if (!pluginDefine) {
+          return;
+        }
+        for (const key in step.input) {
+          const value = step.input[key];
+          if (!value || value <= 0 || !pluginDefine.input[key]) {
+            continue;
+          }
+          const componentName = pluginDefine.input[key].component?.name;
+          if (componentName !== "access-selector" && componentName !== "AccessSelector") {
+            continue;
+          }
+          const access = await this.accessService.info(value);
+          if (!access || access.projectId !== fromProjectId) {
+            throw new PermissionException("流水线引用的授权不属于来源项目");
+          }
+        }
+      });
+    }
+
+    for (const { entity: pipelineEntity, pipeline } of pipelines) {
       if (pipelineEntity.projectId === projectId) {
-        logger.info(`流水线:${id}已在项目${projectId}中，跳过`);
+        logger.info(`流水线:${pipelineEntity.id}已在项目${projectId}中，跳过`);
         continue;
       }
 
@@ -1179,12 +1214,11 @@ export class PipelineService extends BaseService<PipelineEntity> {
         groupId: null,
       };
 
-      const pipeline = JSON.parse(pipelineEntity.content);
       pipeline.userId = userId;
       pipeline.projectId = projectId;
 
       //转移和修改access 和 Notification
-      await eachSteps(pipeline, async step => {
+      await eachPluginInputs(pipeline, async step => {
         const type = step.type;
         //plugin
         const pluginDefine: any = pluginRegistry.getDefine(type);

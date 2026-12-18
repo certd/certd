@@ -53,6 +53,128 @@ describe("PipelineService", () => {
     await assert.rejects(() => service.run({ id: 42 }), /流水线42不存在/);
   });
 
+  it("rejects a transfer when any pipeline is outside the source project", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 99;
+    pipeline.content = JSON.stringify({ stages: [] });
+    service.info = async () => pipeline;
+
+    await assert.rejects(() => service.batchTransfer([42], 10, 11), /来源项目/);
+  });
+
+  it("rejects copying an access credential that belongs to another project", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+      "@certd/pipeline": {
+        pluginRegistry: {
+          getDefine: () => ({ input: { accessId: { component: { name: "access-selector" } } } }),
+        },
+      },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 10;
+    pipeline.content = JSON.stringify({
+      stages: [{ tasks: [{ steps: [{ type: "test-plugin", input: { accessId: 99 } }] }] }],
+    });
+    service.info = async () => pipeline;
+    let copyCalled = false;
+    service.accessService = {
+      async info() {
+        return { id: 99, projectId: 11 };
+      },
+      async copyTo() {
+        copyCalled = true;
+        return 100;
+      },
+    } as any;
+
+    await assert.rejects(() => service.batchTransfer([42], 10, 12), /授权不属于来源项目/);
+    assert.equal(copyCalled, false);
+  });
+
+  it("rejects an after-task that references an access credential from another project", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+      "@certd/pipeline": {
+        pluginRegistry: {
+          getDefine: () => ({ input: { accessId: { component: { name: "access-selector" } } } }),
+        },
+      },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 10;
+    pipeline.content = JSON.stringify({
+      stages: [],
+      afterTasks: [{ id: "after1", type: "test-plugin", input: { accessId: 99 } }],
+    });
+    service.info = async () => pipeline;
+    service.accessService = {
+      async info() {
+        return { id: 99, projectId: 11 };
+      },
+      async copyTo() {
+        throw new Error("copyTo must not run for a foreign credential");
+      },
+    } as any;
+
+    await assert.rejects(() => service.batchTransfer([42], 10, 12), /授权不属于来源项目/);
+  });
+
+  it("copies an after-task access credential when transferring its pipeline", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+      "@certd/pipeline": {
+        pluginRegistry: {
+          getDefine: () => ({ input: { accessId: { component: { name: "access-selector" } } } }),
+        },
+      },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 10;
+    pipeline.content = JSON.stringify({
+      stages: [],
+      afterTasks: [{ id: "after1", type: "test-plugin", input: { accessId: 99 } }],
+    });
+    service.info = async () => pipeline;
+    service.accessService = {
+      async info() {
+        return { id: 99, projectId: 10 };
+      },
+      async copyTo() {
+        return 100;
+      },
+    } as any;
+    let savedEntity: PipelineEntity | null = null;
+    service.repository = {
+      async save(entity: PipelineEntity) {
+        savedEntity = entity;
+        return entity;
+      },
+    } as any;
+    service.unregisterTriggers = async () => {};
+    service.save = async () => 1;
+
+    await service.batchTransfer([42], 10, 12);
+
+    assert.ok(savedEntity);
+    assert.equal(JSON.parse(savedEntity.content).afterTasks[0].input.accessId, 100);
+  });
+
   for (const wait of [true, false]) {
     it(`returns execution metadata and waits only for run (wait=${wait})`, async () => {
       let finishExecution: () => void;

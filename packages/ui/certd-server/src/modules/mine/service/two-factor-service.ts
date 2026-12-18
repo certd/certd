@@ -20,20 +20,28 @@ export class TwoFactorService {
   userSettingsService: UserSettingsService;
   @Inject()
   userService: UserService;
-  async getAuthenticatorQrCode(userId: any) {
+  async getAuthenticatorQrCode(userId: number, credentials?: { password?: string; verifyCode?: string }) {
     const setting = await this.getSetting(userId);
 
     const authenticatorSetting = setting.authenticator;
-    if (!authenticatorSetting.secret) {
+    let secret: string;
+    if (authenticatorSetting.enabled && authenticatorSetting.verified) {
+      await this.verifyPassword(userId, credentials?.password);
+      await this.verifyAuthenticatorCode(userId, credentials?.verifyCode);
       const { authenticator } = await importRuntime("otplib");
-
+      secret = authenticator.generateSecret();
+      securityCache.set(`two_factor_pending_secret:${userId}`, secret, { ttl: 10 * 60 * 1000 });
+    } else if (!authenticatorSetting.secret) {
+      const { authenticator } = await importRuntime("otplib");
       authenticatorSetting.secret = authenticator.generateSecret();
       await this.userSettingsService.saveSetting(userId, null, setting);
+      secret = authenticatorSetting.secret;
+    } else {
+      secret = authenticatorSetting.secret;
     }
 
     const user = await this.userService.info(userId);
     const username = user.username;
-    const secret = authenticatorSetting.secret;
     const qrcodeContent = `otpauth://totp/Certd:${username}?secret=${secret}&issuer=Certd`;
 
     //生成qrcode base64
@@ -93,19 +101,22 @@ export class TwoFactorService {
     const setting = await this.getSetting(userId);
 
     const authenticatorSetting = setting.authenticator;
-    if (!authenticatorSetting.secret) {
+    const pendingSecretKey = `two_factor_pending_secret:${userId}`;
+    const secret = securityCache.get(pendingSecretKey) || authenticatorSetting.secret;
+    if (!secret) {
       throw new Error("secret is required");
     }
-    const secret = authenticatorSetting.secret;
     const token = req.verifyCode;
 
     await this.verifyTokenWithGuard(userId, token, secret, false, setting);
 
     //校验成功，保存开启状态
+    authenticatorSetting.secret = secret;
     authenticatorSetting.enabled = true;
     authenticatorSetting.verified = true;
 
     await this.userSettingsService.saveSetting(userId, null, setting);
+    securityCache.delete(pendingSecretKey);
   }
 
   async verifyPassword(userId: number, password: unknown) {
@@ -128,6 +139,7 @@ export class TwoFactorService {
     setting.authenticator.verified = false;
     setting.authenticator.secret = "";
     await this.userSettingsService.saveSetting(userId, null, setting);
+    securityCache.delete(`two_factor_pending_secret:${userId}`);
   }
 
   async getSetting(userId: number) {

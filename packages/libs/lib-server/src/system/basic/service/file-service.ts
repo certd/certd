@@ -1,7 +1,8 @@
-import { Provide, Scope, ScopeEnum } from "@midwayjs/core";
+import { Config, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import dayjs from "dayjs";
 import path from "path";
 import fs from "fs";
+import os from "os";
 import { cache, logger, utils } from "@certd/basic";
 import { NotFoundException, ParamException, PermissionException } from "../../../basic/index.js";
 
@@ -10,15 +11,34 @@ export type UploadFileItem = {
   tmpFilePath: string;
 };
 const uploadRootDir = "./data/upload";
+const defaultUploadTmpDir = path.join(os.tmpdir(), "certd-upload-files");
 export const uploadTmpFileCacheKey = "tmpfile_key_";
+
+function isPathInsideDirectory(directory: string, filePath: string) {
+  const relativePath = path.relative(directory, filePath);
+  return relativePath !== "" && relativePath !== ".." && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
+}
+
+function resolveUploadPath(key: string) {
+  const uploadRootPath = path.resolve(uploadRootDir);
+  const filePath = path.resolve(uploadRootPath, `.${key}`);
+  if (!isPathInsideDirectory(uploadRootPath, filePath)) {
+    throw new ParamException("参数错误");
+  }
+  return filePath;
+}
 /**
  */
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
 export class FileService {
+  @Config("upload.tmpdir")
+  uploadTmpDir: string;
+
   async saveFile(userId: number, tmpCacheKey: any, permission: "public" | "private") {
     if (typeof tmpCacheKey === "string" && tmpCacheKey.startsWith(`/${permission}/`) && !tmpCacheKey.includes("..")) {
       //已经保存过，不需要再次保存
+      this.getFile(tmpCacheKey, userId);
       return tmpCacheKey;
     }
     if (typeof tmpCacheKey !== "string" || !tmpCacheKey.startsWith(uploadTmpFileCacheKey)) {
@@ -29,28 +49,45 @@ export class FileService {
     if (!tmpFile) {
       throw new ParamException("文件已过期，请重新上传");
     }
-    const tmpFilePath = tmpFile.tmpFilePath;
-    const fileName = path.basename(tmpFile.filename || tmpFilePath);
-    if (!tmpFilePath || !fs.existsSync(tmpFilePath)) {
+    if (!tmpFile.tmpFilePath) {
+      throw new ParamException("参数错误");
+    }
+    const tmpFilePath = path.resolve(tmpFile.tmpFilePath);
+    const resolvedTmpDir = path.resolve(this.uploadTmpDir || defaultUploadTmpDir);
+    if (!isPathInsideDirectory(resolvedTmpDir, tmpFilePath)) {
+      throw new ParamException("参数错误");
+    }
+    if (!fs.existsSync(tmpFilePath)) {
       throw new Error("文件不存在,请重新上传");
     }
+    const realTmpDir = fs.realpathSync(resolvedTmpDir);
+    const realTmpFilePath = fs.realpathSync(tmpFilePath);
+    if (!isPathInsideDirectory(realTmpDir, realTmpFilePath)) {
+      throw new ParamException("参数错误");
+    }
+    const fileName = path.basename(String(tmpFile.filename || tmpFilePath).replace(/\\/g, "/")) || "upload";
     const date = dayjs().format("YYYY_MM_DD");
     const random = Math.random().toString(36).substring(7);
     const userIdMd5 = Buffer.from(Buffer.from(userId + "").toString("base64")).toString("hex");
     const key = `/${permission}/${userIdMd5}/${date}/${random}_${fileName}`;
-    let savePath = path.join(uploadRootDir, key);
-    savePath = path.resolve(savePath);
+    const savePath = resolveUploadPath(key);
     const parentDir = path.dirname(savePath);
     if (!fs.existsSync(parentDir)) {
       fs.mkdirSync(parentDir, { recursive: true });
     }
+    const realUploadRoot = fs.realpathSync(path.resolve(uploadRootDir));
+    const realParentDir = fs.realpathSync(parentDir);
+    if (!isPathInsideDirectory(realUploadRoot, realParentDir)) {
+      throw new ParamException("参数错误");
+    }
     const copyFile = utils.promises.promisify(fs.copyFile);
-    await copyFile(tmpFilePath, savePath);
+    await copyFile(realTmpFilePath, savePath, fs.constants.COPYFILE_EXCL);
     try {
       fs.unlinkSync(tmpFilePath);
     } catch (e) {
       logger.error(e);
     }
+    cache.delete(tmpCacheKey);
 
     return key;
   }
@@ -77,10 +114,15 @@ export class FileService {
         throw new PermissionException("无访问权限");
       }
     }
-    const filePath = path.join(uploadRootDir, key);
+    const filePath = resolveUploadPath(key);
     if (!fs.existsSync(filePath)) {
       throw new NotFoundException("文件不存在");
     }
-    return filePath;
+    const realUploadRoot = fs.realpathSync(path.resolve(uploadRootDir));
+    const realFilePath = fs.realpathSync(filePath);
+    if (!isPathInsideDirectory(realUploadRoot, realFilePath)) {
+      throw new ParamException("参数错误");
+    }
+    return realFilePath;
   }
 }
