@@ -2,13 +2,23 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import HttpClient from "../http.js";
-import { createSm2Jwk, signSm2Jws, verifySm2Jws } from "./sm2.js";
+import { createSm2Jwk, derToRawSm2Signature, normalizeSm2JwsSignature, signSm2Jws, verifySm2Jws } from "./sm2.js";
 import { createAlpnCertificate, createCsr, isAlpnCertificateAuthorizationValid, readCsrDomains } from "./index.js";
+import * as x509 from "@peculiar/x509";
 
 describe("acme-client SM2 JWS", () => {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "sm2" });
   const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+  it("raw 签名首字节为 0x30 时仍按 r||s 解析", () => {
+    const raw = Buffer.alloc(64, 0x11);
+    raw[0] = 0x30;
+    const der = normalizeSm2JwsSignature(raw);
+    assert.equal(der[0], 0x30);
+    assert.ok(der.length > 64);
+    assert.deepEqual(derToRawSm2Signature(der), raw);
+  });
 
   it("SM2 JWK 与签名验签", () => {
     const jwk = createSm2Jwk(privateKeyPem);
@@ -40,6 +50,15 @@ describe("acme-client SM2 JWS", () => {
     assert.equal(isAlpnCertificateAuthorizationValid(certPem.toString(), keyAuthorization), true);
     const cert = new crypto.X509Certificate(certPem);
     assert.match(cert.subjectAltName || "", /alpn\.example\.com/);
+    assert.equal(cert.verify(cert.publicKey), true);
+    const parsed = new x509.X509Certificate(certPem.toString());
+    const alpnExt = parsed.extensions.find(ext => ext.type === "1.3.6.1.5.5.7.1.31");
+    assert.equal(alpnExt?.critical, true);
+    const kuExt = parsed.extensions.find(ext => ext.type === "2.5.29.15");
+    assert.equal(kuExt?.critical, true);
+    assert.match(parsed.signatureAlgorithm?.name || "", /1\.2\.156\.10197\.1\.501|SM2/i);
+    const validityMs = parsed.notAfter.getTime() - parsed.notBefore.getTime();
+    assert.ok(validityMs > 0 && validityMs <= 2 * 24 * 60 * 60 * 1000);
   });
 
   it("通用 createCsr 支持 SM2 私钥", async () => {

@@ -109,7 +109,7 @@ export function signSm2Jws(privateKeyPem, data, userId = SM2_DEFAULT_USER_ID) {
             encoding: 'utf8',
             maxBuffer: 20 * 1024 * 1024,
         });
-        return derToRawSm2Signature(fs.readFileSync(sigPath));
+        return encodeSm2JwsSignature(fs.readFileSync(sigPath));
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -135,13 +135,33 @@ function encodeDerInteger(bytes) {
 
 export function normalizeSm2JwsSignature(signature) {
     const sig = Buffer.isBuffer(signature) ? signature : Buffer.from(signature);
-    if (sig.length === 64 && sig[0] !== 0x30) {
+    // Profile 约定 JWS 使用固定 64 字节 r||s；不能通过首字节是否为 0x30 判断格式
+    if (sig.length === 64) {
         const r = encodeDerInteger(sig.subarray(0, 32));
         const s = encodeDerInteger(sig.subarray(32, 64));
         const body = Buffer.concat([r, s]);
         return Buffer.concat([Buffer.from([0x30]), encodeDerLength(body.length), body]);
     }
+    if (sig.length < 8 || sig[0] !== 0x30) {
+        throw new Error('Invalid SM2 JWS signature encoding');
+    }
+    const { length, next } = readDerLength(sig, 1);
+    if (next + length !== sig.length) {
+        throw new Error('Invalid SM2 DER signature length');
+    }
+    const r = parseDerInteger(sig, next);
+    const s = parseDerInteger(sig, r.next);
+    if (s.next !== sig.length || r.bytes.length === 0 || s.bytes.length === 0) {
+        throw new Error('Invalid SM2 DER signature structure');
+    }
     return sig;
+}
+
+export function encodeSm2JwsSignature(signatureDer) {
+    if (SM2_JWS_SIGNATURE_ENCODING !== 'r||s') {
+        throw new Error(`Unsupported SM2 JWS signature encoding: ${SM2_JWS_SIGNATURE_ENCODING}`);
+    }
+    return derToRawSm2Signature(signatureDer);
 }
 
 export function verifySm2Jws(publicKeyPem, data, signature, userId = SM2_DEFAULT_USER_ID) {

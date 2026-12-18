@@ -7,7 +7,7 @@ const { RSA_PKCS1_PADDING } = constants;
 import axios from './axios.js';
 import { log } from './logger.js';
 import { getJwk } from './crypto/index.js';
-import { signSm2Jws } from './crypto/sm2.js';
+import { SM2_JWS_ALGORITHM, signSm2Jws } from './crypto/sm2.js';
 
 /**
  * ACME HTTP client
@@ -402,7 +402,7 @@ class HttpClient {
         /* https://datatracker.ietf.org/doc/html/rfc7518#section-3.1 */
         if (jwk.crv && (jwk.kty === 'EC')) {
             if (jwk.crv === 'sm2p256v1') {
-                headerAlg = 'SM2-with-SM3';
+                headerAlg = SM2_JWS_ALGORITHM;
                 signerAlg = 'SM3';
                 isSm2 = true;
             }
