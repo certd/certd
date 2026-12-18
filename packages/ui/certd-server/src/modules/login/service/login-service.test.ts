@@ -417,7 +417,7 @@ describe("LoginService 两步验证Passkey限流", () => {
   it("同一IP生成Challenge达到上限后拒绝", async () => {
     const service = await createPlusService();
     const loginId = "limit-2fa-challenge";
-    cache.set(`login_2fa_code:${loginId}`, 41, { ttl: 60000 });
+    securityCache.set(`login_2fa_code:${loginId}`, 41, { ttl: 60000 });
     const ctx = { ip: "10.1.0.1" };
     for (let i = 0; i < 60; i++) {
       await service.generateTwoFactorPasskeyOptions(loginId, ctx);
@@ -428,7 +428,7 @@ describe("LoginService 两步验证Passkey限流", () => {
   it("同一IP+用户失败达到上限后拒绝，不同IP互不影响", async () => {
     const service = await createPlusService();
     const loginId = "limit-2fa-fail";
-    cache.set(`login_2fa_code:${loginId}`, 42, { ttl: 60000 });
+    securityCache.set(`login_2fa_code:${loginId}`, 42, { ttl: 60000 });
     const ctx = { ip: "10.1.0.2" };
     for (let i = 0; i < 50; i++) {
       await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx), /Passkey验证失败/);
@@ -444,7 +444,7 @@ describe("LoginService 两步验证Passkey限流", () => {
   it("成功登录后清除两步验证失败计数", async () => {
     const service = await createPlusService();
     const loginId = "limit-2fa-success";
-    cache.set(`login_2fa_code:${loginId}`, 43, { ttl: 60000 });
+    securityCache.set(`login_2fa_code:${loginId}`, 43, { ttl: 60000 });
     const ctx = { ip: "10.1.0.4" };
     for (let i = 0; i < 49; i++) {
       await assert.rejects(() => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx), /Passkey验证失败/);
@@ -455,7 +455,7 @@ describe("LoginService 两步验证Passkey限流", () => {
     await service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx);
 
     const nextLoginId = "limit-2fa-success-next";
-    cache.set(`login_2fa_code:${nextLoginId}`, 43, { ttl: 60000 });
+    securityCache.set(`login_2fa_code:${nextLoginId}`, 43, { ttl: 60000 });
     service.passkeyService = {
       async verifyAuthenticationResponse() {
         throw new Error("Passkey验证失败");
@@ -470,7 +470,7 @@ describe("LoginService 两步验证Passkey限流", () => {
   it("并发失败请求不能突破两步验证失败上限", async () => {
     const service = await createPlusService();
     const loginId = "limit-2fa-concurrent-fail";
-    cache.set(`login_2fa_code:${loginId}`, 45, { ttl: 60000 });
+    securityCache.set(`login_2fa_code:${loginId}`, 45, { ttl: 60000 });
     const ctx = { ip: "10.1.0.6" };
     const results = await Promise.allSettled(
       Array.from({ length: 61 }, () => service.loginByTwoFactorPasskey({ loginId, credential: {}, challenge: "ch" }, ctx))
@@ -484,7 +484,7 @@ describe("LoginService 两步验证Passkey限流", () => {
   it("并发请求不能突破两步验证Challenge上限", async () => {
     const service = await createPlusService();
     const loginId = "limit-2fa-concurrent";
-    cache.set(`login_2fa_code:${loginId}`, 44, { ttl: 60000 });
+    securityCache.set(`login_2fa_code:${loginId}`, 44, { ttl: 60000 });
     const ctx = { ip: "10.1.0.5" };
     const results = await Promise.allSettled(Array.from({ length: 61 }, () => service.generateTwoFactorPasskeyOptions(loginId, ctx)));
     const fulfilled = results.filter(item => item.status === "fulfilled").length;
