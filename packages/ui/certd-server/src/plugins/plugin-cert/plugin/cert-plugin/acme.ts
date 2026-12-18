@@ -163,6 +163,8 @@ type AcmeServiceOptions = {
   maxRedirects?: number;
   /** 仅受控内网CA开启：允许挑战访问私网/回环地址 */
   allowPrivateNetworks?: boolean;
+  /** 是否使用SM2账号密钥（国密ACME） */
+  sm2AccountKey?: boolean;
 };
 
 export class AcmeService {
@@ -381,6 +383,10 @@ export class AcmeService {
   }
 
   async createNewKey() {
+    if (this.options.sm2AccountKey) {
+      const key = await acme.crypto.createPrivateSm2Key();
+      return key.toString();
+    }
     const key = await acme.crypto.createPrivateKey(2048);
     return key.toString();
   }

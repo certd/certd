@@ -762,6 +762,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       strictResourceOrigin: provider?.strictResourceOrigin ?? builtInProvider,
       maxRedirects: provider?.maxRedirects ?? 21,
       allowPrivateNetworks: provider?.allowPrivateNetworks === true,
+      sm2AccountKey: provider?.supportsSm2 === true,
     });
     return this.acme;
   }

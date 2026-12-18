@@ -1,4 +1,5 @@
 import crypto, { KeyObject } from "node:crypto";
+import { sm2JwkToPublicKeyPem, verifySm2Jws } from "@certd/acme-client";
 
 export type DecodedJws = {
   header: any;
@@ -64,7 +65,18 @@ const ALLOWED_EC_CURVES: Record<string, string> = {
 };
 
 /** 校验公钥类型与强度（RSA>=2048、EC仅P-256/P-384），供 sanitize 与验签共用。 */
-export function assertJwkStrength(jwk: any, key: KeyObject) {
+export function assertJwkStrength(jwk: any, key?: KeyObject) {
+  if (jwk?.kty === "EC" && jwk?.crv === "sm2p256v1") {
+    const x = Buffer.from(String(jwk.x || ""), "base64url");
+    const y = Buffer.from(String(jwk.y || ""), "base64url");
+    if (x.length !== 32 || y.length !== 32) {
+      throw new AcmeProblem("badPublicKey", "SM2 JWK公钥坐标必须为32字节");
+    }
+    return;
+  }
+  if (!key) {
+    throw new AcmeProblem("badPublicKey", "JWK公钥解析失败");
+  }
   if (key.asymmetricKeyType === "rsa") {
     const bits = Number(key.asymmetricKeyDetails?.modulusLength || 0);
     if (bits < MIN_RSA_MODULUS_BITS) {
@@ -89,6 +101,18 @@ export function verifyJwsSignature(jws: DecodedJws, jwk: any) {
   const alg = jws.header?.alg;
   if (!alg || alg === "none") {
     throw new AcmeProblem("badSignatureAlgorithm", "JWS alg不合法");
+  }
+  if (jwk?.kty === "EC" && jwk?.crv === "sm2p256v1") {
+    if (!["SM2-with-SM3", "SM2withSM3", "SM2"].includes(alg)) {
+      throw new AcmeProblem("badSignatureAlgorithm", `SM2曲线不支持签名算法：${alg}`);
+    }
+    assertJwkStrength(jwk);
+    try {
+      const publicKeyPem = sm2JwkToPublicKeyPem(jwk);
+      return verifySm2Jws(publicKeyPem, jws.signingInput, jws.signature);
+    } catch (e: any) {
+      throw new AcmeProblem("badPublicKey", `SM2 JWK解析失败：${e.message}`);
+    }
   }
   let key: KeyObject;
   try {

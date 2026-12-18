@@ -56,7 +56,7 @@ export type GmSignCsrResult = {
 export type GmCrlOptions = {
   caCertPem: string;
   caPrivateKeyPem: string;
-  entries: Array<{ serialNumber: string; revokeTime?: number }>;
+  entries: Array<{ serialNumber: string; revokeTime?: number; reason?: string }>;
   crlNumber?: number;
   nextUpdateDays?: number;
 };
@@ -385,6 +385,31 @@ export async function signSm2Csr(opts: GmSignCsrOptions): Promise<GmSignCsrResul
   });
 }
 
+function mapOpenSslCrlReason(reason?: string) {
+  switch (String(reason || "").toLowerCase()) {
+    case "keycompromise":
+      return "keyCompromise";
+    case "cacompromise":
+      return "CACompromise";
+    case "affiliationchanged":
+      return "affiliationChanged";
+    case "superseded":
+      return "superseded";
+    case "cessationofoperation":
+      return "cessationOfOperation";
+    case "certificatehold":
+      return "certificateHold";
+    case "removefromcrl":
+      return "removeFromCRL";
+    case "privilegewithdrawn":
+      return "privilegeWithdrawn";
+    case "aacompromise":
+      return "AACompromise";
+    default:
+      return "";
+  }
+}
+
 export async function createSm2Crl(opts: GmCrlOptions): Promise<GmCrlResult> {
   await assertGmCapabilities(["sm2", "sm3"]);
   return await withTempDir(async dir => {
@@ -398,8 +423,10 @@ export async function createSm2Crl(opts: GmCrlOptions): Promise<GmCrlResult> {
     const expiry = formatIndexDate(nextUpdate + 365 * 24 * 3600 * 1000);
     const indexLines = (opts.entries || []).map(entry => {
       const revokeTime = formatIndexDate(entry.revokeTime || Date.now());
+      const reason = mapOpenSslCrlReason(entry.reason);
+      const revokeField = reason ? `${revokeTime},${reason}` : revokeTime;
       const serial = String(entry.serialNumber || "").replace(/^0x/i, "").toUpperCase();
-      return `R\t${expiry}\t${revokeTime}\t${serial}\tunknown\t/CN=revoked`;
+      return `R\t${expiry}\t${revokeField}\t${serial}\tunknown\t/CN=revoked`;
     });
     writeFile(dir, "index.txt", indexLines.length > 0 ? indexLines.join("\n") + "\n" : "");
     writeFile(dir, "serial", "01\n");

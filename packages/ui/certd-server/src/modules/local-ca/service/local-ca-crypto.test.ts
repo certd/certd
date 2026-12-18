@@ -768,9 +768,11 @@ describe("imported intermediate mixed CRL confirmation", () => {
     const crl = await createCrl({
       caCertPem: intermediate.certPem,
       caPrivateKeyPem: intermediate.privateKeyPem,
-      entries: [{ serialNumber: issued.serialNumber, revokeTime: Date.now() - 1000 }],
+      entries: [{ serialNumber: issued.serialNumber, revokeTime: Date.now() - 1000, reason: "keyCompromise" }],
     });
     const parsed = new x509.X509Crl(crl.pem);
-    assert.ok(parsed.findRevoked(issued.serialNumber));
+    const revoked = parsed.findRevoked(issued.serialNumber);
+    assert.ok(revoked);
+    assert.equal(revoked?.reason, x509.X509CrlReason.keyCompromise);
   });
 });

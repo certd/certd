@@ -43,7 +43,11 @@ export function sanitizePublicJwk(jwk: any) {
     }
     result[field] = jwk[field];
   }
-  // 校验公钥可解析且满足强度/曲线下限（RSA>=2048，EC仅P-256/P-384），避免弱密钥注册为账户
+  // 校验公钥可解析且满足强度/曲线下限（RSA>=2048，EC仅P-256/P-384/SM2），避免弱密钥注册为账户
+  if (result.kty === "EC" && result.crv === "sm2p256v1") {
+    assertJwkStrength(result);
+    return result;
+  }
   let key: KeyObject;
   try {
     key = crypto.createPublicKey({ key: result, format: "jwk" });

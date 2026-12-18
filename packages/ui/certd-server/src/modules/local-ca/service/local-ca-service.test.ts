@@ -381,7 +381,7 @@ describe("LocalCaService", () => {
 
     const entity = store.get(id);
     assert.ok(entity);
-    assert.match(entity.privateKeyEncrypted, /^[0-9a-f]+:[0-9a-f]+$/);
+    assert.match(entity.privateKeyEncrypted, /^(?:[0-9a-f]+:[0-9a-f]+|v2:sm4-gcm:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+)$/);
     assert.equal(entity.privateKeyHash.length, 64);
     const plain = encryptService.decrypt(entity.privateKeyEncrypted);
     assert.match(plain, /BEGIN PRIVATE KEY/);

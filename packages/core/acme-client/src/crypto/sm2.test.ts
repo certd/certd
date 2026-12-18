@@ -1,0 +1,32 @@
+// @ts-nocheck
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import HttpClient from "../http.js";
+import { createSm2Jwk, signSm2Jws, verifySm2Jws } from "./sm2.js";
+
+describe("acme-client SM2 JWS", () => {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "sm2" });
+  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+
+  it("SM2 JWK 与签名验签", () => {
+    const jwk = createSm2Jwk(privateKeyPem);
+    assert.equal(jwk.kty, "EC");
+    assert.equal(jwk.crv, "sm2p256v1");
+    assert.equal(Buffer.from(jwk.x, "base64url").length, 32);
+    const data = Buffer.from("acme-sm2-jws");
+    const signature = signSm2Jws(privateKeyPem, data);
+    assert.equal(verifySm2Jws(publicKeyPem, data, signature), true);
+    assert.equal(verifySm2Jws(publicKeyPem, data, Buffer.from("bad")), false);
+  });
+
+  it("HttpClient 为 SM2 账户密钥生成 SM2-with-SM3 JWS", () => {
+    const client = new HttpClient("https://ca.example.com/directory", Buffer.from(privateKeyPem));
+    const body = client.createSignedBody("https://ca.example.com/order", { identifiers: [] }, { nonce: "nonce-1" });
+    const header = JSON.parse(Buffer.from(body.protected, "base64url").toString("utf8"));
+    assert.equal(header.alg, "SM2-with-SM3");
+    assert.equal(header.jwk.crv, "sm2p256v1");
+    const signingInput = Buffer.from(`${body.protected}.${body.payload}`);
+    assert.equal(verifySm2Jws(publicKeyPem, signingInput, Buffer.from(body.signature, "base64url")), true);
+  });
+});

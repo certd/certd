@@ -228,12 +228,19 @@ function keyTypeOfPrivateKey(privateKey: crypto.KeyObject): { keyType: LocalCaKe
 }
 
 async function detectKeyTypeOfPrivateKey(privateKeyPem: string): Promise<{ keyType: LocalCaKeyType; keySize: number }> {
+  // 部分 Node/OpenSSL 组合会把 SM2 私钥识别为 EC 或空类型，必须优先按 SM2 OID 判断
+  let isSm2 = false;
+  try {
+    isSm2 = await detectSm2PrivateKey(privateKeyPem);
+  } catch (e) {
+    // OpenSSL 不可用时继续按 Node 密钥类型判断，避免影响 RSA/ECDSA 导入
+  }
+  if (isSm2) {
+    return { keyType: "sm2", keySize: 256 };
+  }
   const privateKey = crypto.createPrivateKey(privateKeyPem);
   if (privateKey.asymmetricKeyType) {
     return keyTypeOfPrivateKey(privateKey);
-  }
-  if (await detectSm2PrivateKey(privateKeyPem)) {
-    return { keyType: "sm2", keySize: 256 };
   }
   throw new Error("仅支持 RSA、ECDSA 或 SM2 私钥");
 }

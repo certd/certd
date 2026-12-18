@@ -9,6 +9,7 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import asn1js from 'asn1js';
 import x509 from '@peculiar/x509';
+import { isSm2Key, createSm2Jwk } from './sm2.js';
 
 
 const randomInt = promisify(crypto.randomInt);
@@ -35,8 +36,14 @@ function getKeyInfo(keyPem) {
     const result = {
         isRSA: false,
         isECDSA: false,
+        isSM2: false,
         publicKey: crypto.createPublicKey(keyPem),
     };
+
+    if (isSm2Key(keyPem)) {
+        result.isSM2 = true;
+        return result;
+    }
 
     if (result.publicKey.asymmetricKeyType === 'rsa') {
         result.isRSA = true;
@@ -106,6 +113,18 @@ export const createPrivateKey = createPrivateRsaKey;
  * ```
  */
 
+export const createPrivateSm2Key = async (encodingType = 'pkcs8'): Promise<Buffer> => {
+    const pair = await generateKeyPair('ec', {
+        namedCurve: 'sm2',
+        privateKeyEncoding: {
+            type: encodingType,
+            format: 'pem',
+        },
+    });
+
+    return Buffer.from(pair.privateKey);
+};
+
 export const createPrivateEcdsaKey = async (namedCurve = 'P-256', encodingType = 'pkcs8'): Promise<Buffer> => {
     const pair = await generateKeyPair('ec', {
         namedCurve,
@@ -134,7 +153,7 @@ export const getPublicKey = (keyPem): Buffer => {
     const info = getKeyInfo(keyPem);
 
     const publicKey = info.publicKey.export({
-        type: info.isECDSA ? 'spki' : 'pkcs1',
+        type: info.isSM2 || info.isECDSA ? 'spki' : 'pkcs1',
         format: 'pem',
     });
 
@@ -156,6 +175,13 @@ export const getPublicKey = (keyPem): Buffer => {
  */
 
 export function getJwk(keyPem) {
+    if (isSm2Key(keyPem)) {
+        const jwk = createSm2Jwk(keyPem);
+        return Object.keys(jwk).sort().reduce((result, k) => {
+            result[k] = jwk[k];
+            return result;
+        }, {});
+    }
     const jwk = crypto.createPublicKey(keyPem).export({
         format: 'jwk',
     });

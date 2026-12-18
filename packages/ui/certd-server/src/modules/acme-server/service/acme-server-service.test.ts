@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { AcmeServerService, sanitizePublicJwk } from "./acme-server-service.js";
 import { base64urlEncode, jwkThumbprint, verifyJwsSignature } from "../protocol/acme-jws.js";
+import { createSm2Jwk, generateSm2PrivateKey, signSm2Data } from "@certd/plugin-lib";
 
 function createJwsBody(header: any, payload: any = null) {
   return {
@@ -41,6 +42,13 @@ describe("AcmeServerService account JWK", () => {
     assert.equal((sanitizePublicJwk(p384) as any).crv, "P-384");
   });
 
+  it("接受 SM2 JWK，拒绝无效坐标", async () => {
+    const privateKeyPem = await generateSm2PrivateKey();
+    const jwk = createSm2Jwk(privateKeyPem);
+    assert.deepEqual(sanitizePublicJwk({ ...jwk, use: "sig" }), jwk);
+    assert.throws(() => sanitizePublicJwk({ ...jwk, x: "bad" }), /SM2 JWK公钥坐标必须为32字节/);
+  });
+
   it("拒绝弱密钥：RSA<2048、EC P-521、OKP", () => {
     assert.throws(
       () => sanitizePublicJwk(rsaJwk(1024)),
@@ -69,6 +77,22 @@ describe("AcmeServerService JWS签名算法与曲线约束", () => {
       signature,
     } as any;
   }
+
+  it("SM2-with-SM3 JWS 可通过验签，篡改签名失败", async () => {
+    const privateKeyPem = await generateSm2PrivateKey();
+    const jwk = createSm2Jwk(privateKeyPem);
+    const header = { alg: "SM2-with-SM3", jwk, url: "https://ca.example.com/order", nonce: "nonce-1" };
+    const protectedB64 = base64urlEncode(JSON.stringify(header));
+    const payloadB64 = base64urlEncode(JSON.stringify({ identifiers: [{ type: "dns", value: "sm2.example.com" }] }));
+    const signingInput = Buffer.from(`${protectedB64}.${payloadB64}`);
+    const signature = await signSm2Data({ privateKeyPem, data: signingInput });
+    const jws = { header, payloadRaw: payloadB64, payload: {}, signingInput, signature } as any;
+    assert.equal(verifyJwsSignature(jws, jwk), true);
+    const tampered = Buffer.from(signature);
+    tampered[tampered.length - 1] ^= 0x01;
+    assert.equal(verifyJwsSignature({ ...jws, signature: tampered }, jwk), false);
+    assert.throws(() => verifyJwsSignature({ ...jws, header: { ...header, alg: "ES256" } }, jwk), /SM2曲线不支持签名算法/);
+  });
 
   it("ES256对应P-256可通过真实签名验证", () => {
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });

@@ -79,7 +79,7 @@ export default {
   customAcmeAllowPrivateNetworks: "Allow private validation targets",
   customAcmeAllowPrivateNetworksHelper: "Allow HTTP-01/TLS-ALPN to access private and loopback addresses. Enable only for controlled internal ACME servers.",
   customAcmeSupportsSm2: "Support SM2 (GM)",
-  customAcmeSupportsSm2Helper: "Enable only when the ACME server accepts SM2 CSRs and issues SM2 certificates. The SM2 key option then appears in certificate requests. The ACME account key still uses RSA/EC.",
+  customAcmeSupportsSm2Helper: "Enable only when the ACME server supports SM2. The SM2 key option then appears in certificate requests, and new ACME accounts use SM2 account keys with SM2-with-SM3 JWS.",
   customAcmeBuiltIn: "Built-in",
   customAcmeTag: "Custom",
   customAcmeDeleteConfirmTitle: "Delete Custom ACME",
