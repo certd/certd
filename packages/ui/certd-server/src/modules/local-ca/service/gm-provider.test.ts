@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import {
   buildSm2Auth01Message,
   createSm2Auth01Signature,
+  createSm2Csr,
   createSm2Jwk,
   generateSm2PrivateKey,
   getGmCapabilities,
@@ -10,6 +11,7 @@ import {
   signSm2Data,
   verifySm2Data,
 } from "@certd/plugin-lib";
+import { getCsrDomains } from "../../cert/service/cert-utils.js";
 
 describe("GM OpenSSL provider ACME primitives", () => {
   async function createKeys() {
@@ -17,6 +19,12 @@ describe("GM OpenSSL provider ACME primitives", () => {
     const publicKeyPem = crypto.createPublicKey(privateKeyPem).export({ type: "spki", format: "pem" }).toString();
     return { privateKeyPem, publicKeyPem };
   }
+
+  it("SM2 CSR 可被 ACME 域名解析逻辑读取", async () => {
+    const { csrPem } = await createSm2Csr({ domains: ["sm2.example.com", "www.sm2.example.com"], commonName: "sm2.example.com" });
+    const domains = getCsrDomains(csrPem).map(item => item.toLowerCase()).sort();
+    assert.deepEqual(domains, ["sm2.example.com", "www.sm2.example.com"]);
+  });
 
   it("检测 OpenSSL 的 SM2/SM3/SM4 能力", async () => {
     const capabilities = await getGmCapabilities();
