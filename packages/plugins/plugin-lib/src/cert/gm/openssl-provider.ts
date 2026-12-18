@@ -147,7 +147,9 @@ async function generateSm2KeyFile(dir: string, name = "key.pem") {
   return keyPath;
 }
 
-export async function getGmCapabilities(): Promise<GmCapabilities> {
+let gmCapabilityPromise: Promise<GmCapabilities> | undefined;
+
+async function detectGmCapabilities(): Promise<GmCapabilities> {
   const version = await runOpenSsl(["version"]);
   const versionText = String(version.stdout || "").trim();
   const curves = await runOpenSsl(["ecparam", "-list_curves"]);
@@ -161,7 +163,25 @@ export async function getGmCapabilities(): Promise<GmCapabilities> {
   };
 }
 
+export async function getGmCapabilities(): Promise<GmCapabilities> {
+  if (!gmCapabilityPromise) {
+    gmCapabilityPromise = detectGmCapabilities();
+  }
+  return await gmCapabilityPromise;
+}
+
+export async function assertGmCapabilities(required: Array<"sm2" | "sm3" | "sm4">): Promise<GmCapabilities> {
+  const capabilities = await getGmCapabilities();
+  for (const algorithm of required) {
+    if (!capabilities[algorithm]) {
+      throw new Error(`当前运行环境OpenSSL不支持${algorithm.toUpperCase()}，无法执行国密操作（${capabilities.opensslVersion}）`);
+    }
+  }
+  return capabilities;
+}
+
 export async function generateSm2PrivateKey(): Promise<string> {
+  await assertGmCapabilities(["sm2"]);
   return await withTempDir(async dir => {
     const keyPath = await generateSm2KeyFile(dir);
     return normalizePem(fs.readFileSync(keyPath, "utf8"));
@@ -169,6 +189,7 @@ export async function generateSm2PrivateKey(): Promise<string> {
 }
 
 export async function createSm2Csr(opts: { domains: string[]; commonName?: string; privateKeyPem?: string }): Promise<{ csrPem: string; privateKeyPem: string }> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   return await withTempDir(async dir => {
     const keyPath = opts.privateKeyPem ? writeFile(dir, "key.pem", opts.privateKeyPem) : await generateSm2KeyFile(dir);
     const csrPath = path.join(dir, "request.csr");
@@ -217,6 +238,7 @@ export async function createSm2RootCa(opts: {
   notAfter: number;
   pathLength?: number;
 }): Promise<GmRootCertificate> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   return await withTempDir(async dir => {
     const keyPath = await generateSm2KeyFile(dir);
     const certPath = path.join(dir, "root.crt");
@@ -266,6 +288,7 @@ export async function createSm2IntermediateCa(opts: {
   notAfter: number;
   crlDistributionPoint?: string;
 }): Promise<GmRootCertificate> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   return await withTempDir(async dir => {
     const rootCertPath = writeFile(dir, "root.crt", opts.rootCertPem);
     const rootKeyPath = writeFile(dir, "root.key", opts.rootPrivateKeyPem);
@@ -316,6 +339,7 @@ export async function verifySm2Csr(csrPem: string): Promise<boolean> {
 }
 
 export async function signSm2Csr(opts: GmSignCsrOptions): Promise<GmSignCsrResult> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   return await withTempDir(async dir => {
     const caCertPath = writeFile(dir, "ca.crt", opts.caCertPem);
     const caKeyPath = writeFile(dir, "ca.key", opts.caPrivateKeyPem);
@@ -362,6 +386,7 @@ export async function signSm2Csr(opts: GmSignCsrOptions): Promise<GmSignCsrResul
 }
 
 export async function createSm2Crl(opts: GmCrlOptions): Promise<GmCrlResult> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   return await withTempDir(async dir => {
     writeFile(dir, "ca.crt", opts.caCertPem);
     writeFile(dir, "ca.key", opts.caPrivateKeyPem);
@@ -542,6 +567,7 @@ export function parseSm2Signature(signatureDer: Buffer): { r: bigint; s: bigint;
 }
 
 export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | string }): Promise<Buffer> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
   return await withTempDir(async dir => {
     const keyPath = writeFile(dir, "key.pem", opts.privateKeyPem);
@@ -561,6 +587,7 @@ export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | 
 }
 
 export async function verifySm2Data(opts: { publicKeyPem: string; data: Buffer | string; signature: Buffer }): Promise<boolean> {
+  await assertGmCapabilities(["sm2", "sm3"]);
   const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
   return await withTempDir(async dir => {
     const keyPath = writeFile(dir, "pub.pem", opts.publicKeyPem);

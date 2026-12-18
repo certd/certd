@@ -1,7 +1,7 @@
 import { ILogger, sp, http } from "@certd/basic";
 import type { CertInfo } from "./cert-reader.js";
 import { CertReader, CertReaderHandleContext } from "./cert-reader.js";
-import { detectSm2PrivateKey } from "./gm/index.js";
+import { assertGmCapabilities, detectSm2PrivateKey } from "./gm/index.js";
 import path from "path";
 import os from "os";
 import fs from "fs";
@@ -24,6 +24,7 @@ export class CertConverter {
     } else if (opts.pfxArgs === "-nomac -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES") {
       pfxArgs = ["-nomac", "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES"];
     } else if (opts.pfxArgs === "-keypbe SM4-CBC -certpbe SM4-CBC") {
+      await assertGmCapabilities(["sm4"]);
       pfxArgs = ["-keypbe", "SM4-CBC", "-certpbe", "SM4-CBC"];
     } else if (opts.pfxArgs !== "") {
       throw new Error("不支持的PFX转换参数");

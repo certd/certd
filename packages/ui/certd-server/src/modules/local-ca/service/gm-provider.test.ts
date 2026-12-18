@@ -5,6 +5,7 @@ import {
   createSm2Auth01Signature,
   createSm2Jwk,
   generateSm2PrivateKey,
+  getGmCapabilities,
   getSm2JwkThumbprint,
   signSm2Data,
   verifySm2Data,
@@ -16,6 +17,14 @@ describe("GM OpenSSL provider ACME primitives", () => {
     const publicKeyPem = crypto.createPublicKey(privateKeyPem).export({ type: "spki", format: "pem" }).toString();
     return { privateKeyPem, publicKeyPem };
   }
+
+  it("检测 OpenSSL 的 SM2/SM3/SM4 能力", async () => {
+    const capabilities = await getGmCapabilities();
+    assert.equal(capabilities.sm2, true);
+    assert.equal(capabilities.sm3, true);
+    assert.equal(capabilities.sm4, true);
+    assert.match(capabilities.opensslVersion, /OpenSSL/i);
+  });
 
   it("生成 sm2p256v1 JWK 与 RFC7638 thumbprint", async () => {
     const { privateKeyPem } = await createKeys();

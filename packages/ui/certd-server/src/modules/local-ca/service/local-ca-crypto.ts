@@ -19,6 +19,15 @@ const webcrypto = crypto.webcrypto as unknown as Crypto;
 x509.cryptoProvider.set(webcrypto);
 
 export type LocalCaKeyType = "rsa2048" | "rsa3072" | "rsa4096" | "ecdsa256" | "ecdsa384" | "sm2";
+
+const SUPPORTED_KEY_TYPES: LocalCaKeyType[] = ["rsa2048", "rsa3072", "rsa4096", "ecdsa256", "ecdsa384", "sm2"];
+
+function assertKeyType(keyType: string): LocalCaKeyType {
+  if (!SUPPORTED_KEY_TYPES.includes(keyType as LocalCaKeyType)) {
+    throw new Error(`不支持的密钥类型：${keyType}`);
+  }
+  return keyType as LocalCaKeyType;
+}
 export type LocalCaUsage = "server" | "client" | "both";
 
 export type LocalCaSubject = {
@@ -407,7 +416,7 @@ export async function createRootCa(req: { subject: LocalCaSubject; keyType: Loca
     throw new Error("CA名称(CN)不能为空");
   }
   const validityYears = Math.max(1, Math.min(20, req.validityYears || 10));
-  const keyType = req.keyType || "rsa2048";
+  const keyType = assertKeyType(req.keyType || "rsa2048");
   const notBefore = req.notBefore != null ? new Date(req.notBefore) : new Date(Date.now() - 5 * 60 * 1000);
   const notAfter = req.notAfter != null ? new Date(req.notAfter) : new Date(notBefore.getTime() + validityYears * 365 * 24 * 3600 * 1000);
   if (notAfter.getTime() <= notBefore.getTime()) {
@@ -549,7 +558,7 @@ export async function createIntermediateCa(req: {
     throw new Error("上级根CA的pathlen=0，不能签发中间CA；请新建一个pathlen>=1的根CA");
   }
   const rootIsSm2 = await detectSm2PrivateKey(req.rootPrivateKeyPem);
-  const keyType = req.keyType || (rootIsSm2 ? "sm2" : "rsa2048");
+  const keyType = assertKeyType(req.keyType || (rootIsSm2 ? "sm2" : "rsa2048"));
   const now = Date.now();
   const notBefore = req.notBefore != null ? new Date(req.notBefore) : new Date(now - 5 * 60 * 1000);
   if (notBefore.getTime() < rootCert.notBefore.getTime() - 5 * 60 * 1000) {
@@ -833,7 +842,7 @@ export async function validateImportedIntermediateCa(req: { certPem: string; pri
 
 export async function createCsr(req: { domains: string[]; keyType: LocalCaKeyType; usage?: LocalCaUsage }): Promise<CreateCsrResult> {
   const domains = normalizeDomains(req.domains);
-  const keyType = req.keyType || "rsa2048";
+  const keyType = assertKeyType(req.keyType || "rsa2048");
   if (keyType === "sm2") {
     const cn = domains[0];
     const result = await createSm2Csr({

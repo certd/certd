@@ -537,6 +537,11 @@ describe("local-ca-crypto", function (this: any) {
     assert.equal(verified, true);
   });
 
+  it("拒绝不支持的密钥类型", async () => {
+    await assert.rejects(() => createRootCa({ subject: { CN: "Bad Key Root" }, keyType: "rsa512" as any, validityYears: 1 }), /不支持的密钥类型/);
+    await assert.rejects(() => createCsr({ domains: ["bad.example.com"], keyType: "sm9" as any }), /不支持的密钥类型/);
+  });
+
   it("有效期参数裁剪到合法范围", async () => {
     const ca = await createRootCa({
       subject: { CN: "Validity Root CA" },
