@@ -1,6 +1,7 @@
 import { ILogger, sp, http } from "@certd/basic";
 import type { CertInfo } from "./cert-reader.js";
 import { CertReader, CertReaderHandleContext } from "./cert-reader.js";
+import { detectSm2PrivateKey } from "./gm/index.js";
 import path from "path";
 import os from "os";
 import fs from "fs";
@@ -22,6 +23,8 @@ export class CertConverter {
       pfxArgs = ["-macalg", "SHA1", "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES"];
     } else if (opts.pfxArgs === "-nomac -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES") {
       pfxArgs = ["-nomac", "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES"];
+    } else if (opts.pfxArgs === "-keypbe SM4-CBC -certpbe SM4-CBC") {
+      pfxArgs = ["-keypbe", "SM4-CBC", "-certpbe", "SM4-CBC"];
     } else if (opts.pfxArgs !== "") {
       throw new Error("不支持的PFX转换参数");
     }
@@ -37,7 +40,14 @@ export class CertConverter {
       // 转der
       der = await this.convertDer(ctx);
 
-      jks = await this.convertJks(ctx, opts.pfxPassword);
+      const privateKeyPem = fs.readFileSync(ctx.tmpKeyPath, "utf8");
+      if (await detectSm2PrivateKey(privateKeyPem)) {
+        // jks-go 基于 Go 标准库，不支持 SM2 证书；跳过 JKS，避免返回无效文件
+        jks = "";
+        this.logger.warn("SM2证书暂不支持JKS转换，已跳过JKS生成");
+      } else {
+        jks = await this.convertJks(ctx, opts.pfxPassword);
+      }
 
       p7b = await this.convertP7b(ctx);
     };
@@ -201,6 +211,12 @@ export class CertConverter {
   }
   async convertJks(opts: CertReaderHandleContext, pfxPassword = "") {
     const jksPassword = pfxPassword || "123456";
+    if (opts.tmpKeyPath) {
+      const privateKeyPem = fs.readFileSync(opts.tmpKeyPath, "utf8");
+      if (await detectSm2PrivateKey(privateKeyPem)) {
+        throw new Error("jks-go不支持SM2证书转换");
+      }
+    }
     try {
       const randomStr = Math.floor(Math.random() * 1000000) + "";
       const { tmpOnePath } = opts;

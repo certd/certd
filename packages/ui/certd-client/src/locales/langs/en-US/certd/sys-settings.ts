@@ -78,6 +78,8 @@ export default {
   customAcmeMaxRedirectsHelper: "0 disables redirects. Increase for third-party ACME servers that require redirects.",
   customAcmeAllowPrivateNetworks: "Allow private validation targets",
   customAcmeAllowPrivateNetworksHelper: "Allow HTTP-01/TLS-ALPN to access private and loopback addresses. Enable only for controlled internal ACME servers.",
+  customAcmeSupportsSm2: "Support SM2 (GM)",
+  customAcmeSupportsSm2Helper: "Enable only when the ACME server accepts SM2 CSRs and issues SM2 certificates. The SM2 key option then appears in certificate requests. The ACME account key still uses RSA/EC.",
   customAcmeBuiltIn: "Built-in",
   customAcmeTag: "Custom",
   customAcmeDeleteConfirmTitle: "Delete Custom ACME",

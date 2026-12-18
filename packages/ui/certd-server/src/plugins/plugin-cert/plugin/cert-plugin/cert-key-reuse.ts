@@ -1,4 +1,5 @@
 import { createPrivateKey } from "node:crypto";
+import { detectSm2PrivateKey } from "@certd/plugin-lib";
 
 const EC_CURVES: Record<string, string[]> = {
   "256": ["prime256v1", "P-256", "secp256r1"],
@@ -10,8 +11,16 @@ export function normalizePrivateKeyPem(keyPem: string) {
   return createPrivateKey(keyPem).export({ type: "pkcs8", format: "pem" }).toString();
 }
 
-export function isPrivateKeyCompatible(keyPem: string, privateKeyType?: string) {
-  const matched = String(privateKeyType || "").match(/^(rsa|ec)_(\d+)/i);
+export async function isPrivateKeyCompatible(keyPem: string, privateKeyType?: string) {
+  const typeName = String(privateKeyType || "").toLowerCase();
+  if (typeName === "sm2") {
+    try {
+      return await detectSm2PrivateKey(keyPem);
+    } catch (e) {
+      return false;
+    }
+  }
+  const matched = typeName.match(/^(rsa|ec)_(\d+)/i);
   if (!matched) {
     return false;
   }

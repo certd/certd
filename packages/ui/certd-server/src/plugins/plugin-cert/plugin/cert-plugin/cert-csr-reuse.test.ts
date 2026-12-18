@@ -3,6 +3,7 @@ import crypto, { createPublicKey, generateKeyPairSync } from "node:crypto";
 import * as x509 from "@peculiar/x509";
 import { createOrderCsr } from "./acme.js";
 import { isPrivateKeyCompatible } from "./cert-key-reuse.js";
+import { verifySm2Csr, parseSm2Csr, generateSm2PrivateKey } from "@certd/plugin-lib";
 
 function rsaKey(bits = 2048, type: "pkcs1" | "pkcs8" = "pkcs8") {
   return generateKeyPairSync("rsa", {
@@ -51,6 +52,20 @@ describe("ACME CSR reuse integration", () => {
     });
   }
 
+  it("SM2 复用私钥时生成可验证的 SM2 CSR", async () => {
+    const sm2Key = await generateSm2PrivateKey();
+    const result = await createOrderCsr({
+      domains: ["sm2-reuse.example.com"],
+      privateKeyType: "sm2",
+      reusePrivateKey: sm2Key,
+    });
+    assert.equal(result.reused, true);
+    assert.equal(result.key.toString(), sm2Key);
+    assert.equal(await verifySm2Csr(result.csr.toString()), true);
+    const parsed = await parseSm2Csr(result.csr.toString());
+    assert.deepEqual(parsed.domains, ["sm2-reuse.example.com"]);
+  });
+
   it("未启用复用时生成新私钥", async () => {
     const oldKey = rsaKey(2048);
     const result = await createOrderCsr({ domains: ["new.example.com"], privateKeyType: "rsa_2048" });
@@ -63,7 +78,7 @@ describe("ACME CSR reuse integration", () => {
     // RSA 4096 在低配 CI 上生成可能超过默认 2s
     this.timeout(20000);
     const oldKey = rsaKey(2048);
-    assert.equal(isPrivateKeyCompatible(oldKey, "rsa_4096"), false);
+    assert.equal(await isPrivateKeyCompatible(oldKey, "rsa_4096"), false);
     const result = await createOrderCsr({ domains: ["rotate.example.com"], privateKeyType: "rsa_4096" });
     assert.notEqual(publicKeyPem(result.key.toString()), publicKeyPem(oldKey));
     await assertCsrUsesKey(result.csr, result.key.toString());

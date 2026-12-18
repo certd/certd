@@ -76,6 +76,8 @@ export default {
   customAcmeMaxRedirectsHelper: "0表示不跟随重定向；依赖跳转的第三方ACME可适当调大。",
   customAcmeAllowPrivateNetworks: "允许私网验证目标",
   customAcmeAllowPrivateNetworksHelper: "允许HTTP-01/TLS-ALPN访问私网、回环地址；仅建议受控内网ACME开启。",
+  customAcmeSupportsSm2: "支持国密SM2",
+  customAcmeSupportsSm2Helper: "仅当该ACME服务接受SM2 CSR并签发国密证书时开启；开启后证书申请页才会显示SM2选项。ACME账号密钥仍使用RSA/EC。",
   customAcmeBuiltIn: "内置",
   customAcmeTag: "自定义",
   customAcmeDeleteConfirmTitle: "删除自定义ACME",

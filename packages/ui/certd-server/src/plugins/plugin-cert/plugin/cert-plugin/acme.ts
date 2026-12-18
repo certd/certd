@@ -2,7 +2,7 @@ import * as acme from "@certd/acme-client";
 import type { Challenge, ClientExternalAccountBindingOptions, UrlMapping } from "@certd/acme-client";
 import { ILogger, utils } from "@certd/basic";
 import { IContext } from "@certd/pipeline";
-import { IDnsProvider, IDomainParser, ISubDomainsGetter } from "@certd/plugin-lib";
+import { IDnsProvider, IDomainParser, ISubDomainsGetter, createSm2Csr, generateSm2PrivateKey } from "@certd/plugin-lib";
 import punycode from "punycode.js";
 import { IOssClient } from "../../../plugin-lib/index.js";
 import { NonRetryableException } from "@certd/lib-server";
@@ -33,11 +33,25 @@ export async function createOrderCsr(req: {
     encodingType = privateKeyArr[2];
   }
   if (privateKey == null) {
-    if (type === "ec") {
+    if (type === "sm2") {
+      privateKey = Buffer.from(await generateSm2PrivateKey());
+    } else if (type === "ec") {
       privateKey = await acme.crypto.createPrivateEcdsaKey(`P-${size}` as any, encodingType);
     } else {
       privateKey = await acme.crypto.createPrivateRsaKey(size, encodingType);
     }
+  }
+  if (type === "sm2") {
+    const sm2 = await createSm2Csr({
+      domains: altNames,
+      commonName: req.csrInfo?.commonName,
+      privateKeyPem: privateKey.toString(),
+    });
+    return {
+      key: outputKey || Buffer.from(sm2.privateKeyPem),
+      csr: Buffer.from(sm2.csrPem),
+      reused: !!req.reusePrivateKey,
+    };
   }
   let createCsr: any = acme.crypto.createCsr;
   if (!req.reusePrivateKey && encodingType === "pkcs1") {
@@ -116,7 +130,7 @@ export type CertInfo = {
   p7b?: string;
 };
 export type SSLProvider = "letsencrypt" | "google" | "zerossl" | "sslcom" | "letsencrypt_staging" | "custom";
-export type PrivateKeyType = "rsa_1024" | "rsa_2048" | "rsa_3072" | "rsa_4096" | "ec_256" | "ec_384" | "ec_521";
+export type PrivateKeyType = "rsa_1024" | "rsa_2048" | "rsa_3072" | "rsa_4096" | "ec_256" | "ec_384" | "ec_521" | "sm2";
 type AcmeEabOptions = ClientExternalAccountBindingOptions & {
   id?: number;
   accountKey?: string;
