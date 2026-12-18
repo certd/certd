@@ -10,7 +10,7 @@ export type TwoFactorAuthenticator = {
 export class UserTwoFactorSetting extends BaseSettings {
   static __title__ = "用户多重认证设置";
   static __key__ = "user.two.factor";
-  static __private__ = true;
+  static __private__ = true; // 私有设置，不允许在通用的/get /save 中访问
 
   authenticator: TwoFactorAuthenticator = {
     enabled: false,
@@ -101,7 +101,7 @@ export class UserSiteInfoImportSetting extends BaseSettings {
 
 type UserSettingsModelMetadata = {
   __key__?: string;
-  __private__?: boolean;
+  __private__?: boolean; // 是否为私有设置，true = 不允许在通用的/get /save 中访问，必须专用api访问
 };
 
 const userSettingsModels: UserSettingsModelMetadata[] = [
