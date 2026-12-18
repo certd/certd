@@ -548,7 +548,8 @@ export async function createIntermediateCa(req: {
   if (constraints.pathLength === 0) {
     throw new Error("上级根CA的pathlen=0，不能签发中间CA；请新建一个pathlen>=1的根CA");
   }
-  const keyType = req.keyType || "rsa2048";
+  const rootIsSm2 = await detectSm2PrivateKey(req.rootPrivateKeyPem);
+  const keyType = req.keyType || (rootIsSm2 ? "sm2" : "rsa2048");
   const now = Date.now();
   const notBefore = req.notBefore != null ? new Date(req.notBefore) : new Date(now - 5 * 60 * 1000);
   if (notBefore.getTime() < rootCert.notBefore.getTime() - 5 * 60 * 1000) {
@@ -564,10 +565,9 @@ export async function createIntermediateCa(req: {
   if (notAfter.getTime() <= notBefore.getTime()) {
     throw new Error("上级CA剩余有效期不足，无法签发中间CA");
   }
-  const rootIsSm2 = await detectSm2PrivateKey(req.rootPrivateKeyPem);
   if (keyType === "sm2" || rootIsSm2) {
     if (!rootIsSm2 || keyType !== "sm2") {
-      throw new Error("SM2 CA 当前仅支持签发 SM2 中间CA");
+      throw new Error("当前仅支持 SM2 CA 签发 SM2 中间CA");
     }
     const cert = await createSm2IntermediateCa({
       rootCertPem: req.rootCertPem,

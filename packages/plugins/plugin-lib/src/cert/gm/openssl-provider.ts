@@ -1,10 +1,11 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import crypto from "node:crypto";
-import net from "node:net";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import crypto from "crypto";
+import net from "net";
+import { Buffer } from "buffer";
 
 const execFileAsync = promisify(execFile);
 
@@ -453,4 +454,148 @@ export async function parseSm2Csr(csrPem: string): Promise<{ commonName?: string
 
 export function getOpeningCertificateInfo(certPem: string) {
   return new crypto.X509Certificate(certPem);
+}
+
+export type Sm2Jwk = {
+  kty: "EC";
+  crv: "sm2p256v1";
+  x: string;
+  y: string;
+};
+
+const SM2_CURVE_ORDER = BigInt("0xFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFF7203DF6B21C6052B53BBF40939D54123");
+const SM2_HALF_ORDER = SM2_CURVE_ORDER / 2n;
+
+export function extractSm2PublicKeyPoint(keyPem: string): { x: Buffer; y: Buffer } {
+  const publicKey = crypto.createPublicKey(keyPem);
+  const spki = publicKey.export({ type: "spki", format: "der" });
+  if (spki.length !== 91 || spki[26] !== 0x04) {
+    throw new Error("不是有效的SM2公钥");
+  }
+  return {
+    x: spki.subarray(27, 59),
+    y: spki.subarray(59, 91),
+  };
+}
+
+export function createSm2Jwk(keyPem: string): Sm2Jwk {
+  const { x, y } = extractSm2PublicKeyPoint(keyPem);
+  return {
+    kty: "EC",
+    crv: "sm2p256v1",
+    x: x.toString("base64url"),
+    y: y.toString("base64url"),
+  };
+}
+
+export function getSm2JwkThumbprint(jwk: Sm2Jwk): string {
+  const canonical = JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y });
+  return crypto.createHash("sha256").update(canonical).digest("base64url");
+}
+
+function readDerLength(buf: Buffer, offset: number): { length: number; next: number } {
+  const first = buf[offset];
+  if (first === undefined) {
+    throw new Error("DER长度缺失");
+  }
+  if (first < 0x80) {
+    return { length: first, next: offset + 1 };
+  }
+  const count = first & 0x7f;
+  if (count === 0 || count > 4) {
+    throw new Error("不支持的DER长度编码");
+  }
+  let length = 0;
+  for (let i = 0; i < count; i++) {
+    length = (length << 8) | buf[offset + 1 + i];
+  }
+  return { length, next: offset + 1 + count };
+}
+
+function parseDerInteger(buf: Buffer, offset: number): { value: bigint; next: number } {
+  if (buf[offset] !== 0x02) {
+    throw new Error("SM2签名不是DER整数");
+  }
+  const { length, next } = readDerLength(buf, offset + 1);
+  const bytes = buf.subarray(next, next + length);
+  if (bytes.length === 0) {
+    throw new Error("SM2签名为空");
+  }
+  const value = BigInt(`0x${bytes.toString("hex")}`);
+  return { value, next: next + length };
+}
+
+export function parseSm2Signature(signatureDer: Buffer): { r: bigint; s: bigint; lowS: boolean } {
+  if (signatureDer.length < 6 || signatureDer[0] !== 0x30) {
+    throw new Error("SM2签名格式无效");
+  }
+  const { length, next } = readDerLength(signatureDer, 1);
+  if (next + length > signatureDer.length) {
+    throw new Error("SM2签名长度无效");
+  }
+  const r = parseDerInteger(signatureDer, next);
+  const s = parseDerInteger(signatureDer, r.next);
+  if (r.value <= 0n || r.value >= SM2_CURVE_ORDER || s.value <= 0n || s.value >= SM2_CURVE_ORDER) {
+    throw new Error("SM2签名r/s超出范围");
+  }
+  return { r: r.value, s: s.value, lowS: s.value <= SM2_HALF_ORDER };
+}
+
+export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | string }): Promise<Buffer> {
+  const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
+  return await withTempDir(async dir => {
+    const keyPath = writeFile(dir, "key.pem", opts.privateKeyPem);
+    const dataPath = path.join(dir, "data.bin");
+    const sigPath = path.join(dir, "sig.der");
+    fs.writeFileSync(dataPath, data);
+    // SM2 的 (r, n-s) 不是等价合法签名，低 s 要求必须通过重新采样随机数 k 获得
+    for (let attempt = 0; attempt < 32; attempt++) {
+      await runOpenSsl(["pkeyutl", "-sign", "-in", dataPath, "-inkey", keyPath, "-rawin", "-digest", "sm3", "-out", sigPath]);
+      const signature = fs.readFileSync(sigPath);
+      if (parseSm2Signature(signature).lowS) {
+        return signature;
+      }
+    }
+    throw new Error("生成SM2低s签名失败");
+  });
+}
+
+export async function verifySm2Data(opts: { publicKeyPem: string; data: Buffer | string; signature: Buffer }): Promise<boolean> {
+  const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
+  return await withTempDir(async dir => {
+    const keyPath = writeFile(dir, "pub.pem", opts.publicKeyPem);
+    const dataPath = path.join(dir, "data.bin");
+    const sigPath = path.join(dir, "sig.der");
+    fs.writeFileSync(dataPath, data);
+    fs.writeFileSync(sigPath, opts.signature);
+    try {
+      const result = await runOpenSsl(["pkeyutl", "-verify", "-in", dataPath, "-inkey", keyPath, "-pubin", "-rawin", "-digest", "sm3", "-sigfile", sigPath]);
+      return /Signature Verified Successfully/i.test(String(result.stdout || result.stderr || ""));
+    } catch (e) {
+      return false;
+    }
+  });
+}
+
+export function buildSm2Auth01Message(opts: { challengeUrl: string; token: string; accountThumbprint: string }): Buffer {
+  return Buffer.concat([
+    Buffer.from("ACME auth-01", "utf8"),
+    Buffer.from([0x00]),
+    Buffer.from(opts.challengeUrl, "utf8"),
+    Buffer.from([0x00]),
+    Buffer.from(opts.token, "utf8"),
+    Buffer.from([0x00]),
+    Buffer.from(opts.accountThumbprint, "utf8"),
+  ]);
+}
+
+export async function createSm2Auth01Signature(opts: {
+  privateKeyPem: string;
+  challengeUrl: string;
+  token: string;
+  accountThumbprint: string;
+}): Promise<string> {
+  const message = buildSm2Auth01Message(opts);
+  const signature = await signSm2Data({ privateKeyPem: opts.privateKeyPem, data: message });
+  return signature.toString("base64url");
 }

@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import {
+  buildSm2Auth01Message,
+  createSm2Auth01Signature,
+  createSm2Jwk,
+  generateSm2PrivateKey,
+  getSm2JwkThumbprint,
+  signSm2Data,
+  verifySm2Data,
+} from "@certd/plugin-lib";
+
+describe("GM OpenSSL provider ACME primitives", () => {
+  async function createKeys() {
+    const privateKeyPem = await generateSm2PrivateKey();
+    const publicKeyPem = crypto.createPublicKey(privateKeyPem).export({ type: "spki", format: "pem" }).toString();
+    return { privateKeyPem, publicKeyPem };
+  }
+
+  it("生成 sm2p256v1 JWK 与 RFC7638 thumbprint", async () => {
+    const { privateKeyPem } = await createKeys();
+    const jwk = createSm2Jwk(privateKeyPem);
+    assert.equal(jwk.kty, "EC");
+    assert.equal(jwk.crv, "sm2p256v1");
+    assert.equal(Buffer.from(jwk.x, "base64url").length, 32);
+    assert.equal(Buffer.from(jwk.y, "base64url").length, 32);
+    const canonical = JSON.stringify({ crv: "sm2p256v1", kty: "EC", x: jwk.x, y: jwk.y });
+    assert.equal(getSm2JwkThumbprint(jwk), crypto.createHash("sha256").update(canonical).digest("base64url"));
+  });
+
+  it("SM2 签名可被 OpenSSL 验签，且篡改数据验签失败", async () => {
+    const { privateKeyPem, publicKeyPem } = await createKeys();
+    const signature = await signSm2Data({ privateKeyPem, data: "certd-sm2-acme" });
+    assert.equal(await verifySm2Data({ publicKeyPem, data: "certd-sm2-acme", signature }), true);
+    assert.equal(await verifySm2Data({ publicKeyPem, data: "certd-sm2-acme-tampered", signature }), false);
+  });
+
+  it("按草案构造 auth-01 签名输入并生成可验证签名", async () => {
+    const { privateKeyPem, publicKeyPem } = await createKeys();
+    const jwk = createSm2Jwk(privateKeyPem);
+    const accountThumbprint = getSm2JwkThumbprint(jwk);
+    const opts = {
+      challengeUrl: "https://ca.example.com/acme/chall/1",
+      token: "token-123",
+      accountThumbprint,
+    };
+    const message = buildSm2Auth01Message(opts);
+    assert.equal(message.toString("utf8"), `ACME auth-01\u0000${opts.challengeUrl}\u0000${opts.token}\u0000${accountThumbprint}`);
+    const signature = await createSm2Auth01Signature({ ...opts, privateKeyPem });
+    const signatureDer = Buffer.from(signature, "base64url");
+    assert.equal(await verifySm2Data({ publicKeyPem, data: message, signature: signatureDer }), true);
+    assert.equal(await verifySm2Data({ publicKeyPem, data: message, signature: Buffer.from(signatureDer).reverse() }), false);
+  });
+});
