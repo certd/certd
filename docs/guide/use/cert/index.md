@@ -20,7 +20,7 @@
 
 ### 密钥算法和 CA 配置
 
-申请任务默认使用 RSA 2048。需要 ECC 证书时，在 **密钥算法** 选择 EC 256、EC 384 或 EC 521；如果目标设备只支持传统 RSA，可保留 RSA 选项。SSL.com、Let's Encrypt、Google 和自定义 ACME 的可用算法与证书配置以该 CA 的 Directory 能力为准。
+申请任务默认使用 RSA 2048。需要 ECC 证书时，在 **密钥算法** 选择 EC 256、EC 384 或 EC 521；如果目标设备只支持传统 RSA，可保留 RSA 选项。自定义 ACME 只有在「支持国密SM2」开启时才显示 SM2 选项，详见 [国密证书与 ACME Profile](/gm/)。标准 CA（如 Let's Encrypt、Google、SSL.com）继续使用 RSA/ECDSA，可用算法以该 CA 的 Directory 能力为准。
 
 ## 首选证书链
 
