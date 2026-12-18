@@ -765,6 +765,19 @@ describe("imported intermediate mixed CRL confirmation", () => {
     assert.equal(summary.ca, false);
     assert.ok(summary.keyUsage.includes("digitalSignature"));
 
+    const clientIssued = await issueLeafCertificate({
+      caCertPem: intermediate.certPem,
+      caPrivateKeyPem: intermediate.privateKeyPem,
+      domains: ["client.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+      usage: "client",
+      crlDistributionPoint: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    assert.equal(verifyCertIssuedBy(clientIssued.certPem, intermediate.certPem), true);
+    const clientSummary = getX509Summary(clientIssued.crt);
+    assert.ok(clientSummary.extKeyUsage.includes("clientAuth"));
+
     const crl = await createCrl({
       caCertPem: intermediate.certPem,
       caPrivateKeyPem: intermediate.privateKeyPem,
