@@ -4,6 +4,7 @@ import bcrypt from "bcryptjs";
 import { AcmeServerService, sanitizePublicJwk } from "./acme-server-service.js";
 import { base64urlEncode, jwkThumbprint, verifyJwsSignature } from "../protocol/acme-jws.js";
 import { createSm2Jwk, generateSm2PrivateKey, signSm2Data } from "@certd/plugin-lib";
+import { derToRawSm2Signature } from "@certd/acme-client";
 
 function createJwsBody(header: any, payload: any = null) {
   return {
@@ -88,6 +89,9 @@ describe("AcmeServerService JWS签名算法与曲线约束", () => {
     const signature = await signSm2Data({ privateKeyPem, data: signingInput });
     const jws = { header, payloadRaw: payloadB64, payload: {}, signingInput, signature } as any;
     assert.equal(verifyJwsSignature(jws, jwk), true);
+    const rawSignature = derToRawSm2Signature(signature);
+    assert.equal(rawSignature.length, 64);
+    assert.equal(verifyJwsSignature({ ...jws, signature: rawSignature }, jwk), true);
     const tampered = Buffer.from(signature);
     tampered[tampered.length - 1] ^= 0x01;
     assert.equal(verifyJwsSignature({ ...jws, signature: tampered }, jwk), false);

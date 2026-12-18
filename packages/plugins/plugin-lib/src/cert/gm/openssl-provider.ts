@@ -18,6 +18,8 @@ export type GmSubject = {
   L?: string;
 };
 
+export const SM2_DEFAULT_USER_ID = "1234567812345678";
+
 export type GmCapabilities = {
   opensslVersion: string;
   sm2: boolean;
@@ -593,9 +595,10 @@ export function parseSm2Signature(signatureDer: Buffer): { r: bigint; s: bigint;
   return { r: r.value, s: s.value, lowS: s.value <= SM2_HALF_ORDER };
 }
 
-export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | string }): Promise<Buffer> {
+export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | string; userId?: string }): Promise<Buffer> {
   await assertGmCapabilities(["sm2", "sm3"]);
   const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
+  const userId = opts.userId || SM2_DEFAULT_USER_ID;
   return await withTempDir(async dir => {
     const keyPath = writeFile(dir, "key.pem", opts.privateKeyPem);
     const dataPath = path.join(dir, "data.bin");
@@ -603,7 +606,7 @@ export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | 
     fs.writeFileSync(dataPath, data);
     // SM2 的 (r, n-s) 不是等价合法签名，低 s 要求必须通过重新采样随机数 k 获得
     for (let attempt = 0; attempt < 32; attempt++) {
-      await runOpenSsl(["pkeyutl", "-sign", "-in", dataPath, "-inkey", keyPath, "-rawin", "-digest", "sm3", "-out", sigPath]);
+      await runOpenSsl(["pkeyutl", "-sign", "-in", dataPath, "-inkey", keyPath, "-rawin", "-digest", "sm3", "-pkeyopt", `distid:${userId}`, "-out", sigPath]);
       const signature = fs.readFileSync(sigPath);
       if (parseSm2Signature(signature).lowS) {
         return signature;
@@ -613,9 +616,10 @@ export async function signSm2Data(opts: { privateKeyPem: string; data: Buffer | 
   });
 }
 
-export async function verifySm2Data(opts: { publicKeyPem: string; data: Buffer | string; signature: Buffer }): Promise<boolean> {
+export async function verifySm2Data(opts: { publicKeyPem: string; data: Buffer | string; signature: Buffer; userId?: string }): Promise<boolean> {
   await assertGmCapabilities(["sm2", "sm3"]);
   const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
+  const userId = opts.userId || SM2_DEFAULT_USER_ID;
   return await withTempDir(async dir => {
     const keyPath = writeFile(dir, "pub.pem", opts.publicKeyPem);
     const dataPath = path.join(dir, "data.bin");
@@ -623,7 +627,7 @@ export async function verifySm2Data(opts: { publicKeyPem: string; data: Buffer |
     fs.writeFileSync(dataPath, data);
     fs.writeFileSync(sigPath, opts.signature);
     try {
-      const result = await runOpenSsl(["pkeyutl", "-verify", "-in", dataPath, "-inkey", keyPath, "-pubin", "-rawin", "-digest", "sm3", "-sigfile", sigPath]);
+      const result = await runOpenSsl(["pkeyutl", "-verify", "-in", dataPath, "-inkey", keyPath, "-pubin", "-rawin", "-digest", "sm3", "-pkeyopt", `distid:${userId}`, "-sigfile", sigPath]);
       return /Signature Verified Successfully/i.test(String(result.stdout || result.stderr || ""));
     } catch (e) {
       return false;
@@ -648,9 +652,10 @@ export async function createSm2Auth01Signature(opts: {
   challengeUrl: string;
   token: string;
   accountThumbprint: string;
+  userId?: string;
 }): Promise<string> {
   const message = buildSm2Auth01Message(opts);
-  const signature = await signSm2Data({ privateKeyPem: opts.privateKeyPem, data: message });
+  const signature = await signSm2Data({ privateKeyPem: opts.privateKeyPem, data: message, userId: opts.userId });
   return signature.toString("base64url");
 }
 

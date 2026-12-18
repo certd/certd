@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import HttpClient from "../http.js";
 import { createSm2Jwk, signSm2Jws, verifySm2Jws } from "./sm2.js";
+import { createCsr, readCsrDomains } from "./index.js";
 
 describe("acme-client SM2 JWS", () => {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "sm2" });
@@ -16,7 +17,9 @@ describe("acme-client SM2 JWS", () => {
     assert.equal(Buffer.from(jwk.x, "base64url").length, 32);
     const data = Buffer.from("acme-sm2-jws");
     const signature = signSm2Jws(privateKeyPem, data);
+    assert.equal(signature.length, 64);
     assert.equal(verifySm2Jws(publicKeyPem, data, signature), true);
+    assert.equal(verifySm2Jws(publicKeyPem, data, signature, "different-user-id"), false);
     assert.equal(verifySm2Jws(publicKeyPem, data, Buffer.from("bad")), false);
   });
 
@@ -27,6 +30,15 @@ describe("acme-client SM2 JWS", () => {
     assert.equal(header.alg, "SM2-with-SM3");
     assert.equal(header.jwk.crv, "sm2p256v1");
     const signingInput = Buffer.from(`${body.protected}.${body.payload}`);
+    assert.equal(Buffer.from(body.signature, "base64url").length, 64);
     assert.equal(verifySm2Jws(publicKeyPem, signingInput, Buffer.from(body.signature, "base64url")), true);
+  });
+
+  it("通用 createCsr 支持 SM2 私钥", async () => {
+    const [key, csr] = await createCsr({ commonName: "sm2.example.com", altNames: ["sm2.example.com", "www.sm2.example.com"] }, privateKeyPem);
+    assert.equal(key.toString(), privateKeyPem);
+    const domains = readCsrDomains(csr.toString());
+    assert.equal(domains.commonName, "sm2.example.com");
+    assert.ok(domains.altNames.includes("www.sm2.example.com"));
   });
 });

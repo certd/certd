@@ -7,9 +7,21 @@ const SM4_PREFIX = "v2:sm4-gcm:";
 export class Encryptor {
   secretKey: Buffer;
   algorithm: EncryptorAlgorithm;
-  constructor(encryptSecret: string, encoding: BufferEncoding = "base64", algorithm: EncryptorAlgorithm = "auto") {
+  constructor(encryptSecret: string, encoding: BufferEncoding = "base64", algorithm?: EncryptorAlgorithm) {
     this.secretKey = Buffer.from(encryptSecret, encoding);
-    this.algorithm = algorithm;
+    this.algorithm = algorithm || this.resolveDefaultAlgorithm();
+  }
+
+  private resolveDefaultAlgorithm(): EncryptorAlgorithm {
+    const value = String(process.env.CERTD_ENCRYPT_ALGORITHM || "").trim();
+    if (!value) {
+      // 默认保持 AES，SM4-GCM 通过部署环境统一配置，避免集群节点因 OpenSSL 能力不同产生混合密文
+      return "aes-256-cbc";
+    }
+    if (!["auto", "sm4-gcm", "aes-256-cbc"].includes(value)) {
+      throw new Error(`不支持的加密算法配置：${value}`);
+    }
+    return value as EncryptorAlgorithm;
   }
 
   private supportsSm4() {

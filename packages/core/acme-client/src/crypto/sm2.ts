@@ -4,7 +4,9 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { execFileSync } from 'child_process';
+import net from 'net';
 
+export const SM2_DEFAULT_USER_ID = '1234567812345678';
 const SM2_CURVE_OID = Buffer.from('06082a811ccf5501822d', 'hex');
 const SM2_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a811ccf5501822d03420004', 'hex');
 
@@ -42,7 +44,56 @@ export function sm2JwkToPublicKeyPem(jwk) {
     return `-----BEGIN PUBLIC KEY-----\n${body}\n-----END PUBLIC KEY-----\n`;
 }
 
-export function signSm2Jws(privateKeyPem, data) {
+function readDerLength(buf, offset) {
+    const first = buf[offset];
+    if (first === undefined) {
+        throw new Error('Invalid DER length');
+    }
+    if (first < 0x80) {
+        return { length: first, next: offset + 1 };
+    }
+    const count = first & 0x7f;
+    if (count === 0 || count > 4) {
+        throw new Error('Unsupported DER length');
+    }
+    let length = 0;
+    for (let i = 0; i < count; i++) {
+        length = (length << 8) | buf[offset + 1 + i];
+    }
+    return { length, next: offset + 1 + count };
+}
+
+function parseDerInteger(buf, offset) {
+    if (buf[offset] !== 0x02) {
+        throw new Error('Invalid DER integer');
+    }
+    const { length, next } = readDerLength(buf, offset + 1);
+    const bytes = buf.subarray(next, next + length);
+    let start = 0;
+    while (start < bytes.length - 1 && bytes[start] === 0) {
+        start++;
+    }
+    return { bytes: bytes.subarray(start), next: next + length };
+}
+
+export function derToRawSm2Signature(signatureDer) {
+    const der = Buffer.isBuffer(signatureDer) ? signatureDer : Buffer.from(signatureDer);
+    if (der.length < 6 || der[0] !== 0x30) {
+        throw new Error('Invalid SM2 DER signature');
+    }
+    const { next } = readDerLength(der, 1);
+    const r = parseDerInteger(der, next);
+    const s = parseDerInteger(der, r.next);
+    if (r.bytes.length > 32 || s.bytes.length > 32) {
+        throw new Error('SM2 signature integer too long');
+    }
+    const raw = Buffer.alloc(64);
+    r.bytes.copy(raw, 32 - r.bytes.length);
+    s.bytes.copy(raw, 64 - s.bytes.length);
+    return raw;
+}
+
+export function signSm2Jws(privateKeyPem, data, userId = SM2_DEFAULT_USER_ID) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-jws-'));
     try {
         const keyPath = path.join(dir, 'key.pem');
@@ -50,12 +101,12 @@ export function signSm2Jws(privateKeyPem, data) {
         const sigPath = path.join(dir, 'sig.der');
         fs.writeFileSync(keyPath, privateKeyPem);
         fs.writeFileSync(dataPath, Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8'));
-        execFileSync(process.env.OPENSSL_BIN || 'openssl', ['pkeyutl', '-sign', '-in', dataPath, '-inkey', keyPath, '-rawin', '-digest', 'sm3', '-out', sigPath], {
+        execFileSync(process.env.OPENSSL_BIN || 'openssl', ['pkeyutl', '-sign', '-in', dataPath, '-inkey', keyPath, '-rawin', '-digest', 'sm3', '-pkeyopt', `distid:${userId}`, '-out', sigPath], {
             cwd: dir,
             encoding: 'utf8',
             maxBuffer: 20 * 1024 * 1024,
         });
-        return fs.readFileSync(sigPath);
+        return derToRawSm2Signature(fs.readFileSync(sigPath));
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -90,7 +141,7 @@ export function normalizeSm2JwsSignature(signature) {
     return sig;
 }
 
-export function verifySm2Jws(publicKeyPem, data, signature) {
+export function verifySm2Jws(publicKeyPem, data, signature, userId = SM2_DEFAULT_USER_ID) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-jws-verify-'));
     try {
         const keyPath = path.join(dir, 'pub.pem');
@@ -99,7 +150,7 @@ export function verifySm2Jws(publicKeyPem, data, signature) {
         fs.writeFileSync(keyPath, publicKeyPem);
         fs.writeFileSync(dataPath, Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8'));
         fs.writeFileSync(sigPath, normalizeSm2JwsSignature(signature));
-        const output = execFileSync(process.env.OPENSSL_BIN || 'openssl', ['pkeyutl', '-verify', '-in', dataPath, '-inkey', keyPath, '-pubin', '-rawin', '-digest', 'sm3', '-sigfile', sigPath], {
+        const output = execFileSync(process.env.OPENSSL_BIN || 'openssl', ['pkeyutl', '-verify', '-in', dataPath, '-inkey', keyPath, '-pubin', '-rawin', '-digest', 'sm3', '-pkeyopt', `distid:${userId}`, '-sigfile', sigPath], {
             cwd: dir,
             encoding: 'utf8',
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -108,6 +159,30 @@ export function verifySm2Jws(publicKeyPem, data, signature) {
         return /Signature Verified Successfully/i.test(output);
     } catch (e) {
         return false;
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+export function createSm2Csr(data, keyPem) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-csr-'));
+    try {
+        const keyPath = path.join(dir, 'key.pem');
+        const csrPath = path.join(dir, 'request.csr');
+        fs.writeFileSync(keyPath, keyPem);
+        const subject = data.commonName ? `/CN=${String(data.commonName).replace(/([\\/=])/g, '\\$1')}` : '/';
+        const args = ['req', '-new', '-key', keyPath, '-sm3', '-subj', subject, '-out', csrPath];
+        const altNames = data.altNames || [];
+        if (altNames.length > 0) {
+            const san = altNames.map((domain) => net.isIP(domain) ? `IP:${domain}` : `DNS:${domain}`).join(',');
+            args.push('-addext', `subjectAltName=${san}`);
+        }
+        execFileSync(process.env.OPENSSL_BIN || 'openssl', args, {
+            cwd: dir,
+            encoding: 'utf8',
+            maxBuffer: 20 * 1024 * 1024,
+        });
+        return fs.readFileSync(csrPath);
     } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }

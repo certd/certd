@@ -9,7 +9,7 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import asn1js from 'asn1js';
 import x509 from '@peculiar/x509';
-import { isSm2Key, createSm2Jwk } from './sm2.js';
+import { isSm2Key, createSm2Jwk, createSm2Csr } from './sm2.js';
 
 
 const randomInt = promisify(crypto.randomInt);
@@ -204,6 +204,9 @@ export function getJwk(keyPem) {
 
 async function getWebCryptoKeyPair(keyPem) {
     const info = getKeyInfo(keyPem);
+    if (info.isSM2) {
+        throw new Error('SM2密钥不支持WebCrypto导入，请使用SM2专用签名/CSR路径');
+    }
     const jwk = getJwk(keyPem);
 
     /* Signing algorithm */
@@ -490,6 +493,11 @@ export const createCsr = async (data, keyPem = null) => {
         data.altNames.unshift(data.commonName);
     }
 
+    if (isSm2Key(keyPem)) {
+        const csr = createSm2Csr(data, keyPem);
+        return [keyPem, Buffer.from(csr)];
+    }
+
     /* CryptoKeyPair and signing algorithm from private key */
     const [keys, signingAlgorithm] = await getWebCryptoKeyPair(keyPem);
 
@@ -560,6 +568,11 @@ export const createAlpnCertificate = async (authz, keyAuthorization, keyPem = nu
     /* Pseudo-random serial - max 20 bytes, 11 for epoch (year 5138), 9 random */
     const random = await randomInt(1, 999999999);
     const serialNumber = `${Math.floor(now.getTime() / 1000)}${random}`;
+
+    if (isSm2Key(keyPem)) {
+        const csr = createSm2Csr(data, keyPem);
+        return [keyPem, Buffer.from(csr)];
+    }
 
     /* CryptoKeyPair and signing algorithm from private key */
     const [keys, signingAlgorithm] = await getWebCryptoKeyPair(keyPem);
