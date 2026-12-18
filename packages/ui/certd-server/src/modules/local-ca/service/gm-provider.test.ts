@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import {
   buildSm2Auth01Message,
   createSm2Auth01Signature,
+  CertReader,
   createSm2Csr,
   createSm2Jwk,
   generateSm2PrivateKey,
@@ -12,6 +13,7 @@ import {
   verifySm2Data,
 } from "@certd/plugin-lib";
 import { getCsrDomains } from "../../cert/service/cert-utils.js";
+import { getX509Summary, issueLeafCertificate, createRootCa } from "./local-ca-crypto.js";
 
 describe("GM OpenSSL provider ACME primitives", () => {
   async function createKeys() {
@@ -24,6 +26,24 @@ describe("GM OpenSSL provider ACME primitives", () => {
     const { csrPem } = await createSm2Csr({ domains: ["sm2.example.com", "www.sm2.example.com"], commonName: "sm2.example.com" });
     const domains = getCsrDomains(csrPem).map(item => item.toLowerCase()).sort();
     assert.deepEqual(domains, ["sm2.example.com", "www.sm2.example.com"]);
+  });
+
+  it("SM2 证书详情可被查看且不报错", async () => {
+    const root = await createRootCa({ subject: { CN: "SM2 Detail Root" }, keyType: "sm2", validityYears: 2 });
+    const issued = await issueLeafCertificate({
+      caCertPem: root.certPem,
+      caPrivateKeyPem: root.privateKeyPem,
+      domains: ["detail.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+    });
+    const parsed = CertReader.readCertDetail(issued.crt);
+    assert.equal(parsed.detail.domains.commonName, "detail.sm2.example.com");
+    assert.ok((parsed.detail as any).fingerprints?.fingerprint256);
+    const summary = getX509Summary(issued.crt);
+    assert.match(summary.signatureAlgorithm, /SM2/i);
+    assert.ok(summary.keyUsage.includes("digitalSignature"));
+    assert.equal(summary.ca, false);
   });
 
   it("检测 OpenSSL 的 SM2/SM3/SM4 能力", async () => {
