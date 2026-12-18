@@ -1,6 +1,6 @@
 import crypto, { KeyObject, X509Certificate } from "node:crypto";
 import dns from "node:dns/promises";
-import { createCustomResolver } from "@certd/acme-client";
+import { createCustomResolver, sm2JwkToPublicKeyPem } from "@certd/acme-client";
 import net from "node:net";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
@@ -9,6 +9,7 @@ import { In, LessThan, MoreThan, Not, Repository } from "typeorm";
 import type { AcmeIssuerBackend } from "../acme-issuer-backend.js";
 import type { AcmeIssuedCertificateStore } from "../acme-issued-certificate-store.js";
 import { getCsrDomains, matchAllowedDomains, normalizeDomains, verifyCertIssuedBy } from "../../cert/service/cert-utils.js";
+import { buildSm2Auth01Message, verifySm2Data } from "@certd/plugin-lib";
 import { AcmeAccountEntity, AcmeAuthzEntity, AcmeChallengeEntity, AcmeEabEntity, AcmeOrderEntity } from "../entity/acme-server.js";
 import { AcmeProblem, assertJwkStrength, base64urlDecode, decodeJws, jwkThumbprint, randomId, sha256Base64Url, verifyJwsSignature } from "../protocol/acme-jws.js";
 import { DEFAULT_INTRANET_RULES, matchIpAllowlist, matchesIpRule, resolveClientIp } from "../protocol/acme-access.js";
@@ -254,6 +255,40 @@ export class AcmeServerService {
       const now = Date.now();
       const expiresTime = now + ORDER_TTL;
       const authzIds: string[] = [];
+
+      const authKey = payload.authKey;
+      if (authKey != null) {
+        if (authKey.kty !== "EC" || authKey.crv !== "sm2p256v1" || !authKey.x || !authKey.y) {
+          throw new AcmeProblem("malformed", "authKey必须是sm2p256v1 JWK");
+        }
+        const authz = authzRepo.create({
+          id: randomId(),
+          caId,
+          orderId,
+          accountId: account.id,
+          identifierType: identifiers[0].type,
+          identifierValue: identifiers[0].value.startsWith("*.") ? identifiers[0].value.slice(2) : identifiers[0].value,
+          wildcard: false,
+          status: directIssue ? "valid" : "pending",
+          expiresTime,
+        });
+        await authzRepo.save(authz);
+        authzIds.push(authz.id);
+        const token = crypto.randomBytes(32).toString("base64url");
+        const challenge = challengeRepo.create({
+          id: randomId(),
+          caId,
+          orderId,
+          authzId: authz.id,
+          accountId: account.id,
+          type: "auth-01",
+          token,
+          keyAuthorization: JSON.stringify(authKey),
+          status: directIssue ? "valid" : "pending",
+          validatedTime: directIssue ? now : null,
+        });
+        await challengeRepo.save(challenge);
+      }
 
       for (const identifier of identifiers) {
         const wildcard = identifier.type === "dns" && identifier.value.startsWith("*.");
@@ -875,7 +910,7 @@ export class AcmeServerService {
     challenge.updateTime = new Date();
     await this.challengeRepository.save(challenge);
     try {
-      await this.performValidation(challenge, authz, ca.dnsServer);
+      await this.performValidation(challenge, authz, ca.dnsServer, payload);
       challenge.status = "valid";
       challenge.validatedTime = Date.now();
       authz.status = "valid";
@@ -894,7 +929,26 @@ export class AcmeServerService {
     await this.refreshOrderStatus(ca, authz.orderId);
   }
 
-  private async performValidation(challenge: AcmeChallengeEntity, authz: AcmeAuthzEntity, dnsServer?: string | null) {
+  private async performValidation(challenge: AcmeChallengeEntity, authz: AcmeAuthzEntity, dnsServer?: string | null, payload?: any) {
+    if (challenge.type === "auth-01") {
+      const authKey = JSON.parse(challenge.keyAuthorization);
+      const signatureValue = payload?.authSignature;
+      if (typeof signatureValue !== "string") {
+        throw new Error("auth-01缺少authSignature");
+      }
+      const account = await this.accountRepository.findOne({ where: { id: challenge.accountId, caId: challenge.caId } });
+      if (!account) {
+        throw new Error("auth-01账户不存在");
+      }
+      const challengeUrl = `${await this.baseUrl(challenge.caId)}/challenge/${challenge.id}`;
+      const message = buildSm2Auth01Message({ challengeUrl, token: challenge.token, accountThumbprint: account.thumbprint });
+      const publicKeyPem = sm2JwkToPublicKeyPem(authKey);
+      const verified = await verifySm2Data({ publicKeyPem, data: message, signature: base64urlDecode(signatureValue) });
+      if (!verified) {
+        throw new Error("auth-01签名验证失败");
+      }
+      return;
+    }
     if (challenge.type === "dns-01") {
       const expected = sha256Base64Url(challenge.keyAuthorization);
       let records: string[][];

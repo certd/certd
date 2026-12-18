@@ -45,6 +45,7 @@ export type GmSignCsrOptions = {
   subjectCn?: string;
   domains?: string[];
   usage?: "server" | "client" | "both";
+  keyUsage?: string;
   crlDistributionPoint?: string;
 };
 
@@ -400,7 +401,7 @@ export async function signSm2Csr(opts: GmSignCsrOptions): Promise<GmSignCsrResul
 
     const extensions = [
       "basicConstraints=critical,CA:FALSE",
-      "keyUsage=critical,digitalSignature",
+      `keyUsage=critical,${opts.keyUsage || "digitalSignature"}`,
       `extendedKeyUsage=${opts.usage === "client" ? "clientAuth" : opts.usage === "both" ? "serverAuth,clientAuth" : "serverAuth"}`,
       "subjectKeyIdentifier=hash",
       "authorityKeyIdentifier=keyid,issuer",
@@ -728,5 +729,15 @@ export async function sm2Decrypt(opts: { privateKeyPem: string; encrypted: Buffe
     fs.writeFileSync(encPath, opts.encrypted);
     await runOpenSsl(["pkeyutl", "-decrypt", "-in", encPath, "-inkey", keyPath, "-out", decPath]);
     return fs.readFileSync(decPath);
+  });
+}
+
+export async function getSm2PublicKeyPem(privateKeyPem: string): Promise<string> {
+  await assertGmCapabilities(["sm2"]);
+  return await withTempDir(async dir => {
+    const keyPath = writeFile(dir, "key.pem", privateKeyPem);
+    const pubPath = path.join(dir, "pub.pem");
+    await runOpenSsl(["pkey", "-in", keyPath, "-pubout", "-out", pubPath]);
+    return normalizePem(fs.readFileSync(pubPath, "utf8"));
   });
 }

@@ -4,7 +4,7 @@ import dgram from "node:dgram";
 import { AcmeServerService } from "./acme-server-service.js";
 import { AcmeAccountEntity, AcmeChallengeEntity, AcmeEabEntity, AcmeOrderEntity, AcmeAuthzEntity } from "../entity/acme-server.js";
 import { acmeNonceStore } from "../protocol/acme-nonce.js";
-import { createSm2Csr, createSm2Jwk, generateSm2PrivateKey } from "@certd/plugin-lib";
+import { createSm2Auth01Signature, createSm2Csr, createSm2Jwk, generateSm2PrivateKey } from "@certd/plugin-lib";
 import { createRootCa, signCsr } from "../../local-ca/service/local-ca-crypto.js";
 import { signSm2Jws } from "@certd/acme-client";
 
@@ -241,9 +241,11 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     const accountInfo = await service.getAccount(ctxFor(`/api/acme/1/account/${account.id}`), 1, makeJws(accountInfoUrl, null, { kid }));
     assert.equal(accountInfo.status, "valid");
 
+    const authKeyPrivatePem = await generateSm2PrivateKey();
+    const authKey = createSm2Jwk(authKeyPrivatePem);
     const newOrderUrl = "https://certd.example.com/api/acme/1/new-order";
     const newOrderCtx = ctxFor("/api/acme/1/new-order");
-    const createdOrder = await service.newOrder(newOrderCtx, 1, makeJws(newOrderUrl, { identifiers: [{ type: "dns", value: "sm2-acme-test.example" }] }, { kid }));
+    const createdOrder = await service.newOrder(newOrderCtx, 1, makeJws(newOrderUrl, { identifiers: [{ type: "dns", value: "sm2-acme-test.example" }], authKey }, { kid }));
     assert.equal(createdOrder.status, "pending");
     const order = [...orders.values()][0];
     assert.ok(order?.id);
@@ -251,7 +253,9 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     assert.equal(orderInfo.status, "pending");
     const challenge = [...challenges.values()].find(item => item.type === "dns-01");
     assert.ok(challenge);
-    const authz = [...authzs.values()][0];
+    const auth01Challenge = [...challenges.values()].find(item => item.type === "auth-01");
+    assert.ok(auth01Challenge);
+    const authz = authzs.get(challenge.authzId);
     assert.ok(authz?.id);
 
     const expectedTxt = crypto.createHash("sha256").update(challenge.keyAuthorization).digest("base64url");
@@ -267,10 +271,22 @@ describe("ACME Server SM2 集成路径", function (this: any) {
       await new Promise<void>(resolve => dnsServer.server.close(() => resolve()));
     }
     assert.equal(challenged.status, "valid");
-    assert.equal(orders.get(order.id).status, "ready");
+    assert.equal(orders.get(order.id).status, "pending");
     const authzInfo = await service.getAuthorization(ctxFor(`/api/acme/1/authz/${authz.id}`), 1, authz.id, makeJws(`https://certd.example.com/api/acme/1/authz/${authz.id}`, null, { kid }));
     assert.equal(authzInfo.status, "valid");
     assert.ok(authzInfo.challenges.some((item: any) => item.status === "valid"));
+
+    const auth01ChallengeUrl = `https://certd.example.com/api/acme/1/challenge/${auth01Challenge.id}`;
+    const authSignature = await createSm2Auth01Signature({
+      privateKeyPem: authKeyPrivatePem,
+      challengeUrl: auth01ChallengeUrl,
+      token: auth01Challenge.token,
+      accountThumbprint: account.thumbprint,
+    });
+    const auth01Ctx = ctxFor(`/api/acme/1/challenge/${auth01Challenge.id}`);
+    const auth01Result = await service.postChallenge(auth01Ctx, 1, auth01Challenge.id, makeJws(auth01ChallengeUrl, { authSignature }, { kid }));
+    assert.equal(auth01Result.status, "valid");
+    assert.equal(orders.get(order.id).status, "ready");
 
     const csr = await createSm2Csr({ domains: ["sm2-acme-test.example"], commonName: "sm2-acme-test.example" });
     const csrDer = Buffer.from(csr.csrPem.replace(/-----[^-]+-----/g, "").replace(/\s/g, ""), "base64");
