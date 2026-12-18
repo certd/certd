@@ -626,3 +626,29 @@ export async function createSm2Auth01Signature(opts: {
   const signature = await signSm2Data({ privateKeyPem: opts.privateKeyPem, data: message });
   return signature.toString("base64url");
 }
+
+export async function sm2Encrypt(opts: { publicKeyPem: string; data: Buffer | string }): Promise<Buffer> {
+  await assertGmCapabilities(["sm2", "sm3"]);
+  const data = Buffer.isBuffer(opts.data) ? opts.data : Buffer.from(opts.data, "utf8");
+  return await withTempDir(async dir => {
+    const pubKey = crypto.createPublicKey(opts.publicKeyPem).export({ type: "spki", format: "pem" }).toString();
+    const keyPath = writeFile(dir, "pub.pem", pubKey);
+    const dataPath = path.join(dir, "data.bin");
+    const encPath = path.join(dir, "encrypted.bin");
+    fs.writeFileSync(dataPath, data);
+    await runOpenSsl(["pkeyutl", "-encrypt", "-in", dataPath, "-inkey", keyPath, "-pubin", "-out", encPath]);
+    return fs.readFileSync(encPath);
+  });
+}
+
+export async function sm2Decrypt(opts: { privateKeyPem: string; encrypted: Buffer }): Promise<Buffer> {
+  await assertGmCapabilities(["sm2", "sm3"]);
+  return await withTempDir(async dir => {
+    const keyPath = writeFile(dir, "key.pem", opts.privateKeyPem);
+    const encPath = path.join(dir, "encrypted.bin");
+    const decPath = path.join(dir, "decrypted.bin");
+    fs.writeFileSync(encPath, opts.encrypted);
+    await runOpenSsl(["pkeyutl", "-decrypt", "-in", encPath, "-inkey", keyPath, "-out", decPath]);
+    return fs.readFileSync(decPath);
+  });
+}
