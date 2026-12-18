@@ -254,6 +254,8 @@ export class PartitionedLocalCache<V = any> {
 
 /**
  * 认证安全状态专用存储：
+ * - 不参与普通业务 LRU 的容量淘汰，只按 TTL 清理，避免 TOTP 防重放/登录二次验证会话被提前驱逐。
+ * - 按用途分区设置上限，满载时拒绝新key（SecurityCacheCapacityError），不淘汰仍然有效的认证状态。
  * - 不参与普通业务 LRU 的容量淘汰，只按 TTL 清理，避免 Passkey Challenge/注册令牌被提前驱逐。
  * - 按用途分区设置上限，满载时拒绝新key（SecurityCacheCapacityError），不淘汰仍然有效的认证状态。
  * - 分区避免单一攻击面占满全局容量，导致 Passkey Challenge/敏感操作令牌不可用。
@@ -265,6 +267,8 @@ export const securityCache = new PartitionedLocalCache<any>({
   clearInterval: 60 * 1000,
   defaultMax: 2000,
   partitions: [
+    { prefix: "login_2fa_code:", max: 5000 },
+    { prefix: "two_factor_", max: 8000 },
     { prefix: "passkey:authentication:login:", max: 6000 },
     { prefix: "passkey:authentication:login2fa:", max: 5000 },
     { prefix: "passkey:authentication:secretAccess:", max: 3000 },

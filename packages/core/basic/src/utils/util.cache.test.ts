@@ -94,6 +94,16 @@ describe("LocalCache security state operations", () => {
     assert.equal(store.get("totp:1"), 3);
   });
 
+  it("TOTP分区耗尽时拒绝新状态且保留已有防重放记录", () => {
+    const store = new PartitionedLocalCache<number>({
+      defaultMax: 1,
+      clearInterval: 60 * 60 * 1000,
+      partitions: [{ prefix: "two_factor_", max: 1 }],
+    });
+    store.set("two_factor_used_code:1:123456", 1, 60000);
+    assert.throws(() => store.set("two_factor_used_code:2:654321", 2, 60000), SecurityCacheCapacityError);
+    assert.equal(store.get("two_factor_used_code:1:123456"), 1);
+  });
   it("Passkey Challenge分区耗尽时拒绝新Challenge且保留已有Challenge", () => {
     const store = new PartitionedLocalCache<number>({
       defaultMax: 1,
