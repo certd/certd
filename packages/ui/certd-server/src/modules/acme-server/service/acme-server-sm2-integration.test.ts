@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { AcmeServerService } from "./acme-server-service.js";
 import { AcmeAccountEntity, AcmeChallengeEntity, AcmeEabEntity, AcmeOrderEntity, AcmeAuthzEntity } from "../entity/acme-server.js";
-import { jwkThumbprint } from "../protocol/acme-jws.js";
 import { acmeNonceStore } from "../protocol/acme-nonce.js";
 import { createSm2Csr, createSm2Jwk, generateSm2PrivateKey } from "@certd/plugin-lib";
 import { createRootCa, signCsr } from "../../local-ca/service/local-ca-crypto.js";
@@ -26,6 +25,9 @@ function createRepo(store: Map<string, any>, manager: any, key = "id") {
         }
       }
       return null;
+    },
+    async count() {
+      return 0;
     },
     async update(where: any, patch: any) {
       let affected = 0;
@@ -80,33 +82,6 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     const eabRepo = createRepo(eabs, manager);
 
     const now = Date.now();
-    const account: any = {
-      id: "account-1",
-      caId: 1,
-      userId: 1,
-      projectId: null,
-      jwk: JSON.stringify(jwk),
-      thumbprint: jwkThumbprint(jwk),
-      eabId: "eab-1",
-      status: "valid",
-      contact: "[]",
-      createTime: new Date(),
-      updateTime: new Date(),
-    };
-    accounts.set(account.id, account);
-    const order: any = {
-      id: "order-1",
-      caId: 1,
-      accountId: account.id,
-      status: "ready",
-      identifiers: JSON.stringify([{ type: "dns", value: "sm2.example.com" }]),
-      authzIds: "[]",
-      expiresTime: now + 3600_000,
-      directIssue: false,
-      createTime: new Date(now - 1000),
-      updateTime: new Date(now - 1000),
-    };
-    orders.set(order.id, order);
 
     let revoked = false;
     let savedCertificate: any = null;
@@ -125,6 +100,7 @@ describe("ACME Server SM2 集成路径", function (this: any) {
         revoked = value.serialNumber === savedCertificate.serialNumber;
       },
     };
+    const hmacKey = crypto.randomBytes(32).toString("base64url");
     const issuer: any = {
       async getAcmeCa(id: number) {
         assert.equal(id, 1);
@@ -135,6 +111,12 @@ describe("ACME Server SM2 集成路径", function (this: any) {
       },
       async getAcmeEabProfile() {
         return { id: "eab-1", allowedDomains: null, privileged: false };
+      },
+      async getAcmeEabSecret() {
+        return { id: "eab-1", hmacKey, disabled: false, revoked: false, maxUses: 0, usedCount: 0, expiresTime: null, userId: 1, projectId: null };
+      },
+      async consumeAcmeEab() {
+        return true;
       },
       async getAcmeCaForUpdate() {
         return ca;
@@ -166,43 +148,73 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     service.eabRepository = eabRepo;
     service.certificateStore = issuedCertificateStore;
 
-    const makeJws = (url: string, payload: any) => {
-      const header = {
+    const makeJws = (url: string, payload: any, opts: { kid?: string; jwk?: any } = {}) => {
+      const header: any = {
         alg: "SM2-with-SM3",
-        kid: "https://certd.example.com/api/acme/1/account/account-1",
         url,
         nonce: acmeNonceStore.create(),
       };
+      if (opts.jwk) {
+        header.jwk = opts.jwk;
+      } else {
+        header.kid = opts.kid || "https://certd.example.com/api/acme/1/account/account-1";
+      }
       const protectedB64 = Buffer.from(JSON.stringify(header)).toString("base64url");
       const payloadB64 = payload === null ? "" : Buffer.from(JSON.stringify(payload)).toString("base64url");
       const signingInput = Buffer.from(`${protectedB64}.${payloadB64}`);
       const signature = signSm2Jws(privateKeyPem, signingInput);
       return { protected: protectedB64, payload: payloadB64, signature: signature.toString("base64url") };
     };
-    const ctxFor = (path: string) => ({
-      path,
-      status: 0,
-      body: null,
-      set() {},
-    });
+    const ctxFor = (path: string) => {
+      const ctx: any = { path, status: 0, body: null, location: "", set(name: string, value: string) { if (name === "Location") ctx.location = value; } };
+      return ctx;
+    };
+
+    const accountUrl = "https://certd.example.com/api/acme/1/new-account";
+    const accountCtx = ctxFor("/api/acme/1/new-account");
+    const eabProtected = Buffer.from(JSON.stringify({ alg: "HS256", kid: "eab-1", url: accountUrl })).toString("base64url");
+    const eabPayload = Buffer.from(JSON.stringify(jwk)).toString("base64url");
+    const eabSignature = crypto.createHmac("sha256", Buffer.from(hmacKey, "base64url")).update(`${eabProtected}.${eabPayload}`).digest("base64url");
+    const eab = { protected: eabProtected, payload: eabPayload, signature: eabSignature };
+    await service.newAccount(accountCtx, 1, makeJws(accountUrl, { termsOfServiceAgreed: true, contact: ["mailto:test@example.com"], externalAccountBinding: eab }, { jwk }));
+    assert.equal(accountCtx.status, 201);
+    const account = [...accounts.values()][0];
+    assert.ok(account?.id);
+    const kid = `https://certd.example.com/api/acme/1/account/${account.id}`;
+
+    const newOrderUrl = "https://certd.example.com/api/acme/1/new-order";
+    const newOrderCtx = ctxFor("/api/acme/1/new-order");
+    const createdOrder = await service.newOrder(newOrderCtx, 1, makeJws(newOrderUrl, { identifiers: [{ type: "dns", value: "sm2.example.com" }] }, { kid }));
+    assert.equal(createdOrder.status, "pending");
+    const order = [...orders.values()][0];
+    assert.ok(order?.id);
+    const challenge = [...challenges.values()].find(item => item.type === "http-01");
+    assert.ok(challenge);
+
+    service.performValidation = async () => {};
+    const challengeUrl = `https://certd.example.com/api/acme/1/challenge/${challenge.id}`;
+    const challengeCtx = ctxFor(`/api/acme/1/challenge/${challenge.id}`);
+    const challenged = await service.postChallenge(challengeCtx, 1, challenge.id, makeJws(challengeUrl, {}, { kid }));
+    assert.equal(challenged.status, "valid");
+    assert.equal(orders.get(order.id).status, "ready");
 
     const csr = await createSm2Csr({ domains: ["sm2.example.com"], commonName: "sm2.example.com" });
     const csrDer = Buffer.from(csr.csrPem.replace(/-----[^-]+-----/g, "").replace(/\s/g, ""), "base64");
-    const finalizeUrl = "https://certd.example.com/api/acme/1/order/order-1";
-    const finalizeCtx = ctxFor("/api/acme/1/order/order-1");
-    const finalized = await service.finalizeOrder(finalizeCtx, 1, "order-1", makeJws(finalizeUrl, { csr: csrDer.toString("base64url") }));
+    const finalizeUrl = `https://certd.example.com/api/acme/1/order/${order.id}`;
+    const finalizeCtx = ctxFor(`/api/acme/1/order/${order.id}`);
+    const finalized = await service.finalizeOrder(finalizeCtx, 1, order.id, makeJws(finalizeUrl, { csr: csrDer.toString("base64url") }, { kid }));
     assert.equal(finalized.status, "valid");
     assert.ok(finalized.certificate);
 
-    const certCtx = ctxFor("/api/acme/1/order/order-1");
-    const certPem = await service.getCertificate(certCtx, 1, "order-1", makeJws(finalizeUrl, null));
+    const certCtx = ctxFor(`/api/acme/1/order/${order.id}`);
+    const certPem = await service.getCertificate(certCtx, 1, order.id, makeJws(finalizeUrl, null, { kid }));
     const leaf = new crypto.X509Certificate(certPem);
     assert.equal(leaf.verify(new crypto.X509Certificate(root.certPem).publicKey), true);
     assert.match(leaf.subjectAltName || "", /sm2\.example\.com/);
 
     const revokeUrl = "https://certd.example.com/api/acme/1/revoke-cert";
     const revokeCtx = ctxFor("/api/acme/1/revoke-cert");
-    await service.revokeCertificate(revokeCtx, 1, makeJws(revokeUrl, { certificate: Buffer.from(certPem).toString("base64url") }));
+    await service.revokeCertificate(revokeCtx, 1, makeJws(revokeUrl, { certificate: Buffer.from(certPem).toString("base64url") }, { kid }));
     assert.equal(revoked, true);
     assert.equal(revokeCtx.status, 200);
   });
