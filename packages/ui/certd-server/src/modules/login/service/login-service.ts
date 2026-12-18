@@ -282,24 +282,17 @@ export class LoginService {
         purpose: "login2fa",
         requireUserVerification: true,
       });
-      // Passkey已验证，消费登录2FA会话，避免验证码重复使用
-      cache.delete(`login_2fa_code:${req.loginId}`);
+      // Passkey已验证：原子消费2FA会话，只有消费成功且userId一致才签发JWT。
+      const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
+      if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
+        throw new AuthException("登录会话已失效，请返回重新登录");
+      }
       const user = await this.userService.info(userId);
       if (!user) {
         throw new AuthException("用户不存在");
       }
       return this.generateToken(user);
     });
-    // Passkey已验证：原子消费2FA会话，只有消费成功且userId一致才签发JWT。
-    const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
-    if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
-      throw new AuthException("登录会话已失效，请返回重新登录");
-    }
-    const user = await this.userService.info(userId);
-    if (!user) {
-      throw new AuthException("用户不存在");
-    }
-    return this.generateToken(user);
   }
 
   private async onLoginSuccess(info: UserEntity) {
