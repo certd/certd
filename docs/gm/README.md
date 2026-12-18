@@ -7,12 +7,12 @@ Certd 当前提供 **G1 单证书国密** 与 **G2 国密 ACME** 的基础实现
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
 | SM2 密钥/CSR/证书 | 支持 | SM2-with-SM3，本地 CA 支持 Root/Intermediate/Leaf |
-| SM3 摘要/HMAC | 支持 | Node/OpenSSL 运行时能力检测 |
-| SM4 加解密 | 支持 | 基础 API 支持 `ecb`、`cbc`、`ctr`、`gcm` |
-| SM2 CRL | 支持 | 保留吊销原因、CRL Number、签名 |
-| TLS-ALPN-01 SM2 | 支持 | 生成包含 critical `acmeIdentifier` 的临时自签证书 |
+| SM3 摘要/HMAC | 支持 | 标准向量自检；SM2-with-SM3 签名/证书 |
+| SM4 加解密 | 支持 | 基础 API 支持 `ecb`、`cbc`、`ctr`、`gcm`，GCM 带认证标签 |
+| SM2 CRL | 支持 | 保留吊销原因、CRL Number、签名；支持 CRL 分发 |
+| TLS-ALPN-01 SM2 | 支持 | 生成包含 SAN、critical `acmeIdentifier`、digitalSignature KeyUsage 的临时自签证书 |
 | SM2 ACME JWS | 支持 certd 自身约定 | 见下方 Profile；第三方互操作尚未认证 |
-| SM4 存储加密 | 需显式开启 | 默认仍为 AES-256-CBC |
+| SM4 存储加密 | 需显式开启 | 默认仍为 AES-256-CBC，显式配置后使用 SM4-GCM |
 | PFX/DER/P7B | SM2 支持 | PFX 额外支持 `SM4-CBC` 加密 |
 | JKS | SM2 不支持 | `jks-go` 不支持 SM2，转换时会跳过或明确报错 |
 | 双证书/KMC | 未实现 | 需要独立设计，不在单证书流程中强制 |
@@ -20,7 +20,7 @@ Certd 当前提供 **G1 单证书国密** 与 **G2 国密 ACME** 的基础实现
 
 ## 运行环境
 
-需要系统 `openssl` 支持 SM2、SM3、SM4（推荐 OpenSSL 3.x）。Certd 在运行时执行能力探测；环境缺少对应能力时返回明确错误，不回退生成错误算法证书。
+需要系统 `openssl` 支持 SM2、SM3、SM4（推荐 OpenSSL 3.x）。Certd 在运行时执行算法名称探测及真实自检（SM2 签名/验签、SM3 标准向量、SM4 加解密）；环境缺少对应能力时返回明确错误，不回退生成错误算法证书。SM2 密钥/CSR/签名由 OpenSSL 能力保证；SM3/SM4 基础能力由 Node/OpenSSL 提供并经过自检。
 
 ## SM2 JWS Profile（certd 约定）
 
@@ -52,7 +52,9 @@ CERTD_ENCRYPT_ALGORITHM=sm4-gcm
 
 ## 当前限制
 
-- 尚未完成真实 ACME 端到端测试（账户注册 → EAB → Challenge → Finalize → 续期 → 吊销 → CRL）。
+- 已覆盖本地 ACME 主流程集成测试：SM2 账户注册/EAB、订单、真实 DNS-01 与 HTTP-01 Challenge、Finalize、证书下载、吊销；续期、账户密钥轮换和吊销后 CRL 端到端验证仍未完成。
+- HTTP-01 真实测试依赖 Linux mount/network namespace 隔离（无权限或环境不支持时测试会 skip）；DNS-01 使用本地 UDP DNS 测试服务器。
 - 尚未使用 GmSSL、Tongsuo 或独立国密 ACME 客户端做交叉互操作验证。
+- 本地 CA 服务层已验证 SM2 创建、签发、吊销；SQLite 并发 EAB 测试受当前 Node 原生驱动绑定影响，需在支持的环境中补跑。
 - 双证书（签名证书 + 加密证书）、KMC 密钥托管、`auth-01` 扩展 Order 未实现。
 - 未完成 Node/OpenSSL 版本矩阵、Docker/ARM64 和生产环境验收。
