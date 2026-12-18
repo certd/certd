@@ -186,6 +186,35 @@ describe("PipelineService", () => {
     });
   }
 
+  it("filters pipeline ids by certificate remaining days", async () => {
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const service = new PipelineService();
+    service.repository = {
+      async find(options: any) {
+        assert.deepEqual(options.where, { userId: 17 });
+        return [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }];
+      },
+    } as any;
+    service.storageService = {
+      async findPipelineVars(ids: number[]) {
+        assert.deepEqual(ids, [1, 2, 3, 4, 5]);
+        return [
+          { namespace: "1", value: JSON.stringify({ value: { certExpiresTime: now + 10 * day } }) },
+          { namespace: "2", value: JSON.stringify({ value: { certExpiresTime: now + 20 * day } }) },
+          { namespace: "3", value: JSON.stringify({ value: { certExpiresTime: now + 45 * day } }) },
+          { namespace: "4", value: JSON.stringify({ value: { certExpiresTime: now - 2 * day } }) },
+          { namespace: "5", value: JSON.stringify({ value: { certDomains: ["example.com"] } }) },
+          { namespace: "6", value: "not-json" },
+        ];
+      },
+    } as any;
+
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 15), [1, 4]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 30), [1, 2, 4]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 60), [1, 2, 3, 4]);
+  });
+
   it("getCronNextTimes returns empty list for invalid cron such as Feb 31", () => {
     const service = new PipelineService();
     //2月31号：cron-parser会抛 Invalid explicit day of month definition

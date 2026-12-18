@@ -115,6 +115,19 @@ export class PipelineService extends BaseService<PipelineEntity> {
   async page(pageReq: PageReq<PipelineEntity>) {
     //模版流水线不要被查询出来
     set(pageReq, "query.isTemplate", false);
+    const query = pageReq.query as any;
+    if (query?.remainDays != null) {
+      const remainDays = Number(query.remainDays);
+      if (![15, 30, 60].includes(remainDays)) {
+        throw new ValidateException("剩余日期筛选参数错误");
+      }
+      delete query.remainDays;
+      let pipelineIds = await this.findPipelineIdsByRemainDays(query, remainDays);
+      if (query.id != null) {
+        pipelineIds = pipelineIds.filter(id => String(id) === String(query.id));
+      }
+      query.id = In(pipelineIds);
+    }
     const result = await super.page(pageReq);
     await this.fillLastVars(result.records);
 
@@ -157,6 +170,43 @@ export class PipelineService extends BaseService<PipelineEntity> {
     }
 
     return result;
+  }
+
+  private async findPipelineIdsByRemainDays(query: any, remainDays: number): Promise<number[]> {
+    const pipelines = await this.repository.find({
+      select: {
+        id: true,
+      },
+      where: query,
+    });
+    if (pipelines.length === 0) {
+      return [];
+    }
+    const pipelineIdSet = new Set(pipelines.map(item => Number(item.id)));
+    const vars = await this.storageService.findPipelineVars(pipelines.map(item => item.id));
+    const matchedIds = new Set<number>();
+    const oneDay = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    for (const varEntity of vars) {
+      const pipelineId = Number(varEntity.namespace);
+      if (!pipelineIdSet.has(pipelineId)) {
+        continue;
+      }
+      try {
+        const value = JSON.parse(varEntity.value);
+        const certExpiresTime = Number(value?.value?.certExpiresTime);
+        if (!Number.isFinite(certExpiresTime)) {
+          continue;
+        }
+        const remainingDays = (certExpiresTime - now) / oneDay;
+        if (remainingDays <= remainDays) {
+          matchedIds.add(pipelineId);
+        }
+      } catch {
+        // 历史变量可能不是合法JSON，忽略无效记录
+      }
+    }
+    return Array.from(matchedIds);
   }
 
   getCronNextTimes(cron: string, count = 1) {
@@ -1326,7 +1376,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
     return list.length;
   }
 
-  async batchRerun(ids: number[], force: boolean, userId: any, projectId?: number): Promise<number> {
+  async batchRerun(ids: number[], force: boolean, userId: any, projectId?: number, failedOnly = false): Promise<number> {
     if (!isPlus()) {
       throw new NeedVIPException("此功能需要升级Certd专业版");
     }
@@ -1344,15 +1394,23 @@ export class PipelineService extends BaseService<PipelineEntity> {
     const list = await this.repository.find({
       select: {
         id: true,
+        status: true,
       },
       where: where,
     });
 
-    ids = list.map(item => item.id);
+    let targetIds = list.map(item => item.id);
+    if (failedOnly) {
+      // 仅失败流水线：跳过已成功和正在运行的流水线，避免重复排队
+      const needRerun = list.filter(item => {
+        return item.status !== ResultType.success && item.status !== ResultType.start;
+      });
+      targetIds = needRerun.map(item => item.id);
+    }
 
     //异步执行
-    this.startBatchRerun(userId, ids, force);
-    return ids.length;
+    this.startBatchRerun(userId, targetIds, force);
+    return targetIds.length;
   }
 
   startBatchRerun(userId: number, ids: number[], force: boolean) {
