@@ -9,7 +9,7 @@ import { In, LessThan, MoreThan, Not, Repository } from "typeorm";
 import type { AcmeIssuerBackend } from "../acme-issuer-backend.js";
 import type { AcmeIssuedCertificateStore } from "../acme-issued-certificate-store.js";
 import { getCsrDomains, matchAllowedDomains, normalizeDomains, verifyCertIssuedBy } from "../../cert/service/cert-utils.js";
-import { buildSm2Auth01Message, verifySm2Data } from "@certd/plugin-lib";
+import { buildSm2Auth01Message, LocalSm2KmcProvider, verifySm2Data } from "@certd/plugin-lib";
 import { AcmeAccountEntity, AcmeAuthzEntity, AcmeChallengeEntity, AcmeEabEntity, AcmeOrderEntity } from "../entity/acme-server.js";
 import { AcmeProblem, assertJwkStrength, base64urlDecode, decodeJws, jwkThumbprint, randomId, sha256Base64Url, verifyJwsSignature } from "../protocol/acme-jws.js";
 import { DEFAULT_INTRANET_RULES, matchIpAllowlist, matchesIpRule, resolveClientIp } from "../protocol/acme-access.js";
@@ -336,6 +336,7 @@ export class AcmeServerService {
           authzIds: JSON.stringify(authzIds),
           expiresTime,
           directIssue,
+          includeEnvelope: payload.includeEnvelope === true,
         })
       );
     });
@@ -395,18 +396,25 @@ export class AcmeServerService {
     }
     const jws = decodeJws(body);
     const csrValue = jws.payload?.csr;
-    if (typeof csrValue !== "string") {
+    const auth01Challenge = await this.challengeRepository.findOne({ where: { orderId, caId, type: "auth-01" } });
+    const isEncryptionOrder = !!auth01Challenge && (csrValue == null || csrValue === "");
+    if (!isEncryptionOrder && typeof csrValue !== "string") {
       throw new AcmeProblem("badCSR", "缺少CSR");
     }
     let csrPem: string;
-    let csrDomains: string[];
-    try {
-      csrPem = toPemCsr(base64urlDecode(csrValue));
-      csrDomains = getCsrDomains(csrPem);
-    } catch (e: any) {
-      throw new AcmeProblem("badCSR", `CSR解析失败：${e.message}`);
+    let csrDomains: string[] = [];
+    if (!isEncryptionOrder) {
+      try {
+        csrPem = toPemCsr(base64urlDecode(csrValue));
+        csrDomains = getCsrDomains(csrPem);
+      } catch (e: any) {
+        throw new AcmeProblem("badCSR", `CSR解析失败：${e.message}`);
+      }
     }
     const checkCsrDomains = (order: AcmeOrderEntity) => {
+      if (isEncryptionOrder) {
+        return;
+      }
       const orderIdentifiers = JSON.parse(order.identifiers).map((item: any) => item.value);
       const expected = normalizeDomains(orderIdentifiers).sort();
       const actual = normalizeDomains(csrDomains).sort();
@@ -468,8 +476,22 @@ export class AcmeServerService {
       }
 
       let signed;
+      let envelope: any = null;
       try {
-        signed = await this.issuer.signCsrForAcme(freshCa.id, csrPem, freshConfig.validityDays, tx);
+        if (isEncryptionOrder) {
+          const authKey = JSON.parse(auth01Challenge!.keyAuthorization);
+          const recipientPublicKeyPem = sm2JwkToPublicKeyPem(authKey);
+          const kmc = new LocalSm2KmcProvider();
+          const domains = JSON.parse(order.identifiers).map((item: any) => item.value);
+          const encryptionKey = await kmc.generateEncryptionKey({ domains, commonName: domains[0] });
+          csrPem = encryptionKey.csrPem;
+          signed = await this.issuer.signCsrForAcme(freshCa.id, csrPem, freshConfig.validityDays, tx, "keyEncipherment,dataEncipherment,keyAgreement");
+          if (order.includeEnvelope === true) {
+            envelope = await kmc.createEnvelope({ privateKeyPem: encryptionKey.privateKeyPem, recipientPublicKeyPem });
+          }
+        } else {
+          signed = await this.issuer.signCsrForAcme(freshCa.id, csrPem, freshConfig.validityDays, tx);
+        }
       } catch (e: any) {
         logger.warn(`[acme] finalize signing failed ca=${freshCa.id} order=${order.id} account=${account.id}: ${e?.message || e}`);
         throw new AcmeProblem("serverInternal", `证书签发失败：${e.message}`, 500);
@@ -478,6 +500,9 @@ export class AcmeServerService {
       order.csr = csrPem;
       order.certPem = signed.fullchainPem;
       order.serialNumber = signed.serialNumber;
+      if (envelope) {
+        order.envelope = JSON.stringify(envelope);
+      }
       order.updateTime = new Date();
       await orderRepository.save(order);
       // 证书归属与签名CA保持一致：轮换期间事务外CA可能与事务内 freshCa 不同，必须用实际签发CA(freshCa.id)
@@ -1025,6 +1050,7 @@ export class AcmeServerService {
       authorizations: authzIds.map((id: string) => `${base}/authz/${id}`),
       finalize: `${base}/finalize/${order.id}`,
       ...(order.certPem ? { certificate: `${base}/cert/${order.id}` } : {}),
+      ...(order.includeEnvelope === true && order.envelope ? { envelope: order.envelope } : {}),
     };
   }
 

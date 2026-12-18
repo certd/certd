@@ -177,12 +177,13 @@ describe("ACME Server SM2 集成路径", function (this: any) {
       async getAcmeCaForUpdate() {
         return ca;
       },
-      async signCsrForAcme(_caId: number, csrPem: string, validityDays: number) {
+      async signCsrForAcme(_caId: number, csrPem: string, validityDays: number, _manager?: any, keyUsage?: string) {
         const signed = await signCsr({
           caCertPem: root.certPem,
           caPrivateKeyPem: root.privateKeyPem,
           csrPem,
           validityDays,
+          keyUsage,
         });
         return { fullchainPem: signed.fullchainPem, serialNumber: signed.serialNumber };
       },
@@ -308,6 +309,51 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     await service.revokeCertificate(revokeCtx, 1, makeJws(revokeUrl, { certificate: Buffer.from(certPem).toString("base64url") }, { kid }));
     assert.equal(revoked, true);
     assert.equal(revokeCtx.status, 200);
+
+    const encOrderUrl = "https://certd.example.com/api/acme/1/new-order";
+    await service.newOrder(ctxFor("/api/acme/1/new-order"), 1, makeJws(encOrderUrl, { identifiers: [{ type: "dns", value: "sm2-acme-test.example" }], authKey, includeEnvelope: true }, { kid }));
+    const encOrderRecord = [...orders.values()].find(item => item.id !== order.id);
+    assert.ok(encOrderRecord);
+    const encChallenges = [...challenges.values()].filter(item => item.orderId === encOrderRecord.id);
+    const encDns = encChallenges.find(item => item.type === "dns-01");
+    const encAuth01 = encChallenges.find(item => item.type === "auth-01");
+    assert.ok(encDns && encAuth01);
+    const encExpectedTxt = crypto.createHash("sha256").update(encDns.keyAuthorization).digest("base64url");
+    const encRecords = new Map<string, string[]>([["_acme-challenge.sm2-acme-test.example", [encExpectedTxt]]]);
+    const encDnsServer = await startTxtDnsServer(encRecords);
+    ca.dnsServer = `127.0.0.1:${encDnsServer.port}`;
+    try {
+      const encDnsUrl = `https://certd.example.com/api/acme/1/challenge/${encDns.id}`;
+      const dnsResult = await service.postChallenge(ctxFor(`/api/acme/1/challenge/${encDns.id}`), 1, encDns.id, makeJws(encDnsUrl, {}, { kid }));
+      assert.equal(dnsResult.status, "valid");
+    } finally {
+      await new Promise<void>(resolve => encDnsServer.server.close(() => resolve()));
+    }
+    const encAuth01Url = `https://certd.example.com/api/acme/1/challenge/${encAuth01.id}`;
+    const encAuthSignature = await createSm2Auth01Signature({
+      privateKeyPem: authKeyPrivatePem,
+      challengeUrl: encAuth01Url,
+      token: encAuth01.token,
+      accountThumbprint: account.thumbprint,
+    });
+    const encAuthResult = await service.postChallenge(ctxFor(`/api/acme/1/challenge/${encAuth01.id}`), 1, encAuth01.id, makeJws(encAuth01Url, { authSignature: encAuthSignature }, { kid }));
+    assert.equal(encAuthResult.status, "valid");
+    const encFinalizeUrl = `https://certd.example.com/api/acme/1/finalize/${encOrderRecord.id}`;
+    const encFinalized = await service.finalizeOrder(ctxFor(`/api/acme/1/finalize/${encOrderRecord.id}`), 1, encOrderRecord.id, makeJws(encFinalizeUrl, {}, { kid }));
+    assert.equal(encFinalized.status, "valid");
+    assert.ok(encFinalized.envelope);
+    const encCertUrl = `https://certd.example.com/api/acme/1/cert/${encOrderRecord.id}`;
+    const encCertPem = await service.getCertificate(ctxFor(`/api/acme/1/cert/${encOrderRecord.id}`), 1, encOrderRecord.id, makeJws(encCertUrl, null, { kid }));
+    const encCert = new crypto.X509Certificate(encCertPem);
+    assert.equal(encCert.verify(new crypto.X509Certificate(root.certPem).publicKey), true);
+    const { getX509Summary } = await import("../../local-ca/service/local-ca-crypto.js");
+    const encSummary = getX509Summary(encCertPem);
+    assert.ok(encSummary.keyUsage.includes("keyEncipherment"));
+    assert.ok(encSummary.keyUsage.includes("keyAgreement"));
+    const { LocalSm2KmcProvider } = await import("@certd/plugin-lib");
+    const kmc = new LocalSm2KmcProvider();
+    const encPrivateKey = await kmc.openEnvelope({ privateKeyPem: authKeyPrivatePem, envelope: JSON.parse(encFinalized.envelope) });
+    assert.equal(encCert.checkPrivateKey(crypto.createPrivateKey(encPrivateKey)), true);
     await assert.rejects(() => service.notImplemented(), /暂不支持/);
   });
 });

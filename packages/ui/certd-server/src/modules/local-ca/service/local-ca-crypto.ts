@@ -912,6 +912,7 @@ export async function signCsr(req: {
   maxValidityDays?: number;
   allowedDomains?: string[];
   usage?: LocalCaUsage;
+  keyUsage?: string;
   crlDistributionPoint?: string;
   /** 私有CA完全可自定义起止时间（支持backdate模拟历史证书） */
   notBefore?: number;
@@ -985,6 +986,7 @@ export async function signCsr(req: {
       subjectCn: csrCn ? String(csrCn) : undefined,
       domains,
       usage: req.usage || "server",
+      keyUsage: req.keyUsage,
       crlDistributionPoint: req.crlDistributionPoint,
     });
     const certPem = normalizePem(signed.certPem);

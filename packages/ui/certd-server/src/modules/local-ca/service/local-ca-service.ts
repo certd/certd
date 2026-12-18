@@ -148,6 +148,7 @@ export type LocalCaSignCsrReq = LocalCaScope & {
   csrPem: string;
   validityDays?: number;
   usage?: LocalCaUsage;
+  keyUsage?: string;
   internal?: boolean;
   notBefore?: number;
   notAfter?: number;
@@ -960,6 +961,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       maxValidityDays,
       allowedDomains: parseAllowedDomains(ca.allowedDomains),
       usage: (req.usage || ca.usage) as LocalCaUsage,
+      keyUsage: req.keyUsage,
       crlDistributionPoint: await this.crlService.getCrlUrl(ca),
       notBefore: req.notBefore,
       notAfter: req.notAfter,
@@ -1084,7 +1086,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
    * ACME直签编排入口：组合ACME视图校验与签发核心。
    * 保留在facade以避免ACME子服务反向依赖LocalCaService造成循环。
    */
-  async signCsrForAcme(caId: number, csrPem: string, validityDays = 90, manager?: EntityManager) {
+  async signCsrForAcme(caId: number, csrPem: string, validityDays = 90, manager?: EntityManager, keyUsage?: string) {
     const ca = await this.acmeService.getAcmeCa(caId);
     return await this.signCsr(
       {
@@ -1092,6 +1094,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         userId: 0,
         csrPem,
         validityDays,
+        keyUsage,
         internal: true,
       },
       manager
