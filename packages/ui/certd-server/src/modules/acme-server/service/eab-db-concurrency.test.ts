@@ -13,9 +13,23 @@ import mysql from "mysql2/promise";
 // @ts-ignore
 import pg from "pg";
 
-type DbKind = "mysql" | "postgres";
+type DbKind = "mysql" | "postgres" | "sqlite";
 
 async function createDataSource(kind: DbKind, dbName: string): Promise<DataSource | null> {
+  if (kind === "sqlite") {
+    try {
+      const ds = new DataSource({
+        type: "better-sqlite3",
+        database: ":memory:",
+        entities: [AcmeEabEntity, AcmeAccountEntity],
+        synchronize: true,
+      });
+      await ds.initialize();
+      return ds;
+    } catch (e) {
+      return null;
+    }
+  }
   if (kind === "mysql") {
     const host = process.env.GM_TEST_MYSQL_HOST || "127.0.0.1";
     const port = Number(process.env.GM_TEST_MYSQL_PORT || 3306);
@@ -71,7 +85,9 @@ async function createDataSource(kind: DbKind, dbName: string): Promise<DataSourc
 async function dropDatabase(kind: DbKind, ds: DataSource | null, dbName: string) {
   if (!ds) return;
   try {
-    if (kind === "mysql") {
+    if (kind === "sqlite") {
+      // in-memory database
+    } else if (kind === "mysql") {
       await ds.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
     } else {
       await ds.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}' AND pid <> pg_backend_pid()`);
@@ -114,7 +130,7 @@ function newEab(overrides: Partial<AcmeEabEntity> = {}): AcmeEabEntity {
 describe("EAB 数据库事务与并发消费", function (this: any) {
   this.timeout(60000);
 
-  for (const kind of ["mysql", "postgres"] as DbKind[]) {
+  for (const kind of ["mysql", "postgres", "sqlite"] as DbKind[]) {
     describe(kind, function (this: any) {
       let ds: DataSource | null = null;
       let dbName: string;
