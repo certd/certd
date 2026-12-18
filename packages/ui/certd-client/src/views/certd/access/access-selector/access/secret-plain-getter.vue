@@ -11,6 +11,7 @@ import { notification } from "ant-design-vue";
 import { useFormDialog } from "/@/use/use-dialog";
 import { useI18n } from "/src/locales";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 defineOptions({
   name: "SecretPlainGetter",
 });
@@ -129,27 +130,22 @@ async function handlePasskeyVerify() {
   try {
     const options = await accessApi.GeneratePasskeyAuthentication();
     const credential = await (navigator.credentials as any).get({
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rpId: options.rpId,
-        allowCredentials: (options.allowCredentials || []).map((credential: any) => ({
-          ...credential,
-          id: base64UrlToUint8Array(credential.id),
-        })),
-        timeout: options.timeout || 60000,
-        userVerification: "required",
-      },
+      publicKey: buildPasskeyAuthenticationPublicKey(options),
     });
     if (!credential) {
       throw new Error("Passkey 验证已取消");
     }
-    await accessApi.VerifyPasskeySecretAccess(credential, options.challenge);
+    await accessApi.VerifyPasskeySecretAccess(serializePasskeyAuthenticationCredential(credential), options.challenge);
     await loadPlainSecret();
     notification.success({ message: "Passkey 验证成功" });
     // 直接关闭弹窗，避免被动态验证码的必填校验卡住
     closeVerifyDialog?.();
   } catch (e: any) {
-    notification.error({ message: e.message || "Passkey 验证失败" });
+    if (isPasskeyCancelledError(e)) {
+      notification.info({ message: "已取消 Passkey 验证" });
+    } else {
+      notification.error({ message: e.message || "Passkey 验证失败" });
+    }
   } finally {
     passkeyLoading.value = false;
   }
