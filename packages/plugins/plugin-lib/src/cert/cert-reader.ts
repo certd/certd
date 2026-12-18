@@ -11,6 +11,20 @@ import JSZip from "jszip";
 export interface ICertInfoGetter {
   getByPipelineId: (pipelineId: number) => Promise<CertInfo>;
 }
+export type GmDualCertInfo = {
+  pairId?: string;
+  signature?: {
+    crt?: string;
+    key?: string;
+    serialNumber?: string;
+  };
+  encryption?: {
+    crt?: string;
+    serialNumber?: string;
+    envelope?: string;
+  };
+};
+
 export type CertInfo = {
   crt: string; //fullchain证书
   key: string; //私钥
@@ -22,6 +36,7 @@ export type CertInfo = {
   jks?: string;
   one?: string;
   p7b?: string;
+  gmDual?: GmDualCertInfo;
 };
 
 export type CertReaderHandleContext = {

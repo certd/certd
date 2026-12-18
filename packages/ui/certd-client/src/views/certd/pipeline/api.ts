@@ -169,6 +169,7 @@ export type CertInfo = {
   status?: string;
   revokeTime?: number;
   x509?: any;
+  gmDual?: any;
 };
 
 export async function GetCert(pipelineId: number): Promise<CertInfo> {
