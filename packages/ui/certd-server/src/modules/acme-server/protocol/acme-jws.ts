@@ -1,5 +1,5 @@
 import crypto, { KeyObject } from "node:crypto";
-import { sm2JwkToPublicKeyPem, verifySm2Jws } from "@certd/acme-client";
+import { SM2_JWS_COMPAT_ALGORITHMS, sm2JwkToPublicKeyPem, verifySm2Jws } from "@certd/acme-client";
 
 export type DecodedJws = {
   header: any;
@@ -103,7 +103,7 @@ export function verifyJwsSignature(jws: DecodedJws, jwk: any) {
     throw new AcmeProblem("badSignatureAlgorithm", "JWS alg不合法");
   }
   if (jwk?.kty === "EC" && jwk?.crv === "sm2p256v1") {
-    if (!["SM2-with-SM3", "SM2withSM3", "SM2"].includes(alg)) {
+    if (!SM2_JWS_COMPAT_ALGORITHMS.includes(alg)) {
       throw new AcmeProblem("badSignatureAlgorithm", `SM2曲线不支持签名算法：${alg}`);
     }
     assertJwkStrength(jwk);

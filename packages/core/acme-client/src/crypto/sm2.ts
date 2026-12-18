@@ -7,6 +7,9 @@ import { execFileSync } from 'child_process';
 import net from 'net';
 
 export const SM2_DEFAULT_USER_ID = '1234567812345678';
+export const SM2_JWS_ALGORITHM = 'SM2-with-SM3';
+export const SM2_JWS_COMPAT_ALGORITHMS = [SM2_JWS_ALGORITHM, 'SM2withSM3', 'SM2'];
+export const SM2_JWS_SIGNATURE_ENCODING = 'r||s';
 const SM2_CURVE_OID = Buffer.from('06082a811ccf5501822d', 'hex');
 const SM2_SPKI_PREFIX = Buffer.from('3059301306072a8648ce3d020106082a811ccf5501822d03420004', 'hex');
 
