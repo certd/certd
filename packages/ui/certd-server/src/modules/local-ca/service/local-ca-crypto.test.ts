@@ -267,6 +267,14 @@ describe("local-ca-crypto", function (this: any) {
     const rootCert = new X509Certificate(root.certPem);
     const intermediateCert = new X509Certificate(intermediate.certPem);
     assert.equal(intermediateCert.verify(rootCert.publicKey), true);
+    const importedIntermediate = await validateImportedIntermediateCa({
+      certPem: intermediate.certPem,
+      privateKeyPem: intermediate.privateKeyPem,
+      parentCertPem: root.certPem,
+      expectedCrlUrl: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    assert.equal(importedIntermediate.keyType, "sm2");
+    assert.equal(importedIntermediate.keySize, 256);
 
     const issued = await issueLeafCertificate({
       caCertPem: intermediate.certPem,
@@ -734,6 +742,14 @@ describe("imported intermediate mixed CRL confirmation", () => {
     });
     const intermediateCert = new X509Certificate(intermediate.certPem);
     assert.equal(intermediateCert.verify(rootCert.publicKey), true);
+    const importedIntermediate = await validateImportedIntermediateCa({
+      certPem: intermediate.certPem,
+      privateKeyPem: intermediate.privateKeyPem,
+      parentCertPem: root.certPem,
+      expectedCrlUrl: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    assert.equal(importedIntermediate.keyType, "sm2");
+    assert.equal(importedIntermediate.keySize, 256);
 
     const issued = await issueLeafCertificate({
       caCertPem: intermediate.certPem,
