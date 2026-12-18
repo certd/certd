@@ -309,14 +309,14 @@ export class AliyunDeployCertToALB extends AbstractTaskPlugin {
 
   async getAliyunCertId(access: AliyunAccess) {
     let certId: any = this.cert;
+    const sslClient = new AliyunSslClient({
+      access,
+      logger: this.logger,
+      endpoint: this.casEndpoint,
+    });
     if (typeof this.cert === "object") {
       const certInfo = this.cert as CertInfo;
       const casCert = this.cert as CasCertId;
-      const sslClient = new AliyunSslClient({
-        access,
-        logger: this.logger,
-        endpoint: this.casEndpoint,
-      });
 
       if (certInfo.crt) {
         const certName = this.buildCertName(CertReader.getMainDomain(certInfo.crt));
@@ -332,7 +332,12 @@ export class AliyunDeployCertToALB extends AbstractTaskPlugin {
       }
     }
 
-    return certId;
+    const casRegion = sslClient.getCasRegionFromEndpoint(this.casEndpoint);
+    if (casRegion === "cn-hangzhou") {
+      return certId;
+    }
+    // 国际站证书在ALB中的证书ID带有地域后缀，例如 644644-ap-southeast-1
+    return sslClient.getCertIdentifier(certId);
   }
 
   async onGetRegionList(data: any) {
