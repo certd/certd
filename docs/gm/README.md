@@ -15,8 +15,8 @@ Certd 当前提供 **G1 单证书国密** 与 **G2 国密 ACME** 的基础实现
 | SM4 存储加密 | 需显式开启 | 默认仍为 AES-256-CBC，显式配置后使用 SM4-GCM |
 | PFX/DER/P7B | SM2 支持 | PFX 额外支持 `SM4-CBC` 加密 |
 | JKS | SM2 不支持 | `jks-go` 不支持 SM2，转换时会跳过或明确报错 |
-| 双证书/KMC | 未实现 | 需要独立设计，不在单证书流程中强制 |
-| `auth-01` 草案 | 仅提供签名原语 | 尚未接入真实 Challenge 状态机 |
+| 双证书/KMC | 基础实现 | 提供本地 SM2 KMC、信封封装/解封及签名/加密证书配对服务；尚未接入生产 KMC 与完整 ACME 双订单自动签发 |
+| `auth-01` 草案 | 服务端可选扩展 | 订单携带 `authKey` 时创建专用 `auth-01` 授权/挑战并验证 SM2 签名；标准 Challenge 不受影响 |
 
 ## 运行环境
 
@@ -56,5 +56,5 @@ CERTD_ENCRYPT_ALGORITHM=sm4-gcm
 - HTTP-01 真实测试依赖 Linux mount/network namespace 隔离（无权限或环境不支持时测试会 skip）；DNS-01 使用本地 UDP DNS 测试服务器。
 - 尚未使用 GmSSL、Tongsuo 或独立国密 ACME 客户端做交叉互操作验证。
 - 本地 CA 服务层已验证 SM2 创建、签发、吊销；SQLite 并发 EAB 测试受当前 Node 原生驱动绑定影响，需在支持的环境中补跑。
-- 双证书（签名证书 + 加密证书）、KMC 密钥托管、`auth-01` 扩展 Order 未实现。
+- G3 已提供本地 KMC、SM2 信封和双证书配对服务；生产 KMC、硬件密码机、完整 ACME 双 Order 自动签发及双证书部署仍未完成。
 - 未完成 Node/OpenSSL 版本矩阵、Docker/ARM64 和生产环境验收。
