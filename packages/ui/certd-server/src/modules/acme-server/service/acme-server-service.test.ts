@@ -311,6 +311,51 @@ describe("AcmeServerService EAB不可恢复禁用", () => {
   });
 });
 
+describe("AcmeServerService EAB 限制", () => {
+  function makeEab(kid: string, jwk: any, hmacKey: string, caId = 102) {
+    const url = `https://certd.example.com/api/acme/${caId}/new-account`;
+    const protectedValue = base64urlEncode(JSON.stringify({ alg: "HS256", kid, url }));
+    const payload = base64urlEncode(JSON.stringify(jwk));
+    const signature = crypto.createHmac("sha256", Buffer.from(hmacKey, "base64url")).update(`${protectedValue}.${payload}`).digest("base64url");
+    return { protected: protectedValue, payload, signature };
+  }
+  function createEabService(secret: any) {
+    const service: any = new AcmeServerService();
+    service.issuer = {
+      async getCaBaseUrl() {
+        return "https://certd.example.com";
+      },
+      async getAcmeEabSecret() {
+        return secret;
+      },
+    };
+    return service;
+  }
+  const jwk = { kty: "EC", crv: "P-256", x: "x-value", y: "y-value" };
+  const hmacKey = crypto.randomBytes(32).toString("base64url");
+  const validSecret = { id: "eab-1", hmacKey, disabled: false, revoked: false, maxUses: 0, usedCount: 0, expiresTime: null };
+
+  it("正确 EAB 签名通过，错误 HMAC 签名拒绝", async () => {
+    const service = createEabService(validSecret);
+    const eab = makeEab("eab-1", jwk, hmacKey);
+    await assert.doesNotReject(() => service.verifyExternalAccountBinding(102, eab, jwkThumbprint(jwk)));
+    await assert.rejects(() => service.verifyExternalAccountBinding(102, { ...eab, signature: base64urlEncode("bad") }, jwkThumbprint(jwk)), /EAB签名验证失败/);
+  });
+
+  it("EAB 过期、禁用、撤销、额度耗尽均拒绝", async () => {
+    const eab = makeEab("eab-1", jwk, hmacKey);
+    for (const secret of [
+      { ...validSecret, expiresTime: Date.now() - 1000 },
+      { ...validSecret, disabled: true },
+      { ...validSecret, revoked: true },
+      { ...validSecret, maxUses: 1, usedCount: 1 },
+    ]) {
+      const service = createEabService(secret);
+      await assert.rejects(() => service.verifyExternalAccountBinding(102, eab, jwkThumbprint(jwk)), /EAB凭证不可用/);
+    }
+  });
+});
+
 describe("AcmeServerService 账户状态与EAB泄漏处置串行化", () => {
   function makeService(account: any, eab: any) {
     const service: any = new AcmeServerService();

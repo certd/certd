@@ -29,6 +29,10 @@ function createRepo(store: Map<string, any>, manager: any, key = "id") {
     async count() {
       return 0;
     },
+    async find(opts: any = {}) {
+      const where = opts.where || {};
+      return Array.from(store.values()).filter(item => Object.entries(where).every(([k, v]) => item[k] === v));
+    },
     async update(where: any, patch: any) {
       let affected = 0;
       for (const [id, item] of store.entries()) {
@@ -181,6 +185,9 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     const account = [...accounts.values()][0];
     assert.ok(account?.id);
     const kid = `https://certd.example.com/api/acme/1/account/${account.id}`;
+    const accountInfoUrl = `https://certd.example.com/api/acme/1/account/${account.id}`;
+    const accountInfo = await service.getAccount(ctxFor(`/api/acme/1/account/${account.id}`), 1, makeJws(accountInfoUrl, null, { kid }));
+    assert.equal(accountInfo.status, "valid");
 
     const newOrderUrl = "https://certd.example.com/api/acme/1/new-order";
     const newOrderCtx = ctxFor("/api/acme/1/new-order");
@@ -188,8 +195,12 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     assert.equal(createdOrder.status, "pending");
     const order = [...orders.values()][0];
     assert.ok(order?.id);
+    const orderInfo = await service.getOrder(ctxFor(`/api/acme/1/order/${order.id}`), 1, order.id, makeJws(`https://certd.example.com/api/acme/1/order/${order.id}`, null, { kid }));
+    assert.equal(orderInfo.status, "pending");
     const challenge = [...challenges.values()].find(item => item.type === "http-01");
     assert.ok(challenge);
+    const authz = [...authzs.values()][0];
+    assert.ok(authz?.id);
 
     service.performValidation = async () => {};
     const challengeUrl = `https://certd.example.com/api/acme/1/challenge/${challenge.id}`;
@@ -197,17 +208,21 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     const challenged = await service.postChallenge(challengeCtx, 1, challenge.id, makeJws(challengeUrl, {}, { kid }));
     assert.equal(challenged.status, "valid");
     assert.equal(orders.get(order.id).status, "ready");
+    const authzInfo = await service.getAuthorization(ctxFor(`/api/acme/1/authz/${authz.id}`), 1, authz.id, makeJws(`https://certd.example.com/api/acme/1/authz/${authz.id}`, null, { kid }));
+    assert.equal(authzInfo.status, "valid");
+    assert.ok(authzInfo.challenges.some((item: any) => item.status === "valid"));
 
     const csr = await createSm2Csr({ domains: ["sm2.example.com"], commonName: "sm2.example.com" });
     const csrDer = Buffer.from(csr.csrPem.replace(/-----[^-]+-----/g, "").replace(/\s/g, ""), "base64");
-    const finalizeUrl = `https://certd.example.com/api/acme/1/order/${order.id}`;
-    const finalizeCtx = ctxFor(`/api/acme/1/order/${order.id}`);
+    const finalizeUrl = `https://certd.example.com/api/acme/1/finalize/${order.id}`;
+    const finalizeCtx = ctxFor(`/api/acme/1/finalize/${order.id}`);
     const finalized = await service.finalizeOrder(finalizeCtx, 1, order.id, makeJws(finalizeUrl, { csr: csrDer.toString("base64url") }, { kid }));
     assert.equal(finalized.status, "valid");
     assert.ok(finalized.certificate);
 
-    const certCtx = ctxFor(`/api/acme/1/order/${order.id}`);
-    const certPem = await service.getCertificate(certCtx, 1, order.id, makeJws(finalizeUrl, null, { kid }));
+    const certUrl = `https://certd.example.com/api/acme/1/cert/${order.id}`;
+    const certCtx = ctxFor(`/api/acme/1/cert/${order.id}`);
+    const certPem = await service.getCertificate(certCtx, 1, order.id, makeJws(certUrl, null, { kid }));
     const leaf = new crypto.X509Certificate(certPem);
     assert.equal(leaf.verify(new crypto.X509Certificate(root.certPem).publicKey), true);
     assert.match(leaf.subjectAltName || "", /sm2\.example\.com/);
@@ -217,5 +232,6 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     await service.revokeCertificate(revokeCtx, 1, makeJws(revokeUrl, { certificate: Buffer.from(certPem).toString("base64url") }, { kid }));
     assert.equal(revoked, true);
     assert.equal(revokeCtx.status, 200);
+    await assert.rejects(() => service.notImplemented(), /暂不支持/);
   });
 });
