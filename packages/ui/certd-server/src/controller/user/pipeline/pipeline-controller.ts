@@ -352,14 +352,14 @@ export class PipelineController extends CrudController<PipelineService> {
   }
 
   @Post("/batchRerun", { description: Constants.per.authOnly, summary: "批量重新运行流水线" })
-  async batchRerun(@Body("ids") ids: number[], @Body("force") force: boolean) {
+  async batchRerun(@Body("ids") ids: number[], @Body("force") force: boolean, @Body("failedOnly") failedOnly: boolean) {
     const count = await this.checkPermissionCall(async ({ userId, projectId }) => {
-      return await this.service.batchRerun(ids, force, userId, projectId);
+      return await this.service.batchRerun(ids, force, userId, projectId, failedOnly);
     });
     this.auditLog({
       content: `批量重新执行了${count}条流水线`,
     });
-    return this.ok({});
+    return this.ok({ count });
   }
 
   @Post("/batchTransfer", { description: Constants.per.authOnly, summary: "批量迁移流水线" })

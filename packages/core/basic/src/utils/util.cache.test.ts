@@ -104,6 +104,16 @@ describe("LocalCache security state operations", () => {
     assert.throws(() => store.set("two_factor_used_code:2:654321", 2, 60000), SecurityCacheCapacityError);
     assert.equal(store.get("two_factor_used_code:1:123456"), 1);
   });
+  it("Passkey Challenge分区耗尽时拒绝新Challenge且保留已有Challenge", () => {
+    const store = new PartitionedLocalCache<number>({
+      defaultMax: 1,
+      clearInterval: 60 * 60 * 1000,
+      partitions: [{ prefix: "passkey:authentication:login:", max: 1 }],
+    });
+    store.set("passkey:authentication:login:challenge-1", 1, 60000);
+    assert.throws(() => store.set("passkey:authentication:login:challenge-2", 2, 60000), SecurityCacheCapacityError);
+    assert.equal(store.get("passkey:authentication:login:challenge-1"), 1);
+  });
 
   it("大量不同key压力下不静默丢失已有安全状态", () => {
     const store = new LocalCache<number>({ max: 100, clearInterval: 60 * 60 * 1000 });

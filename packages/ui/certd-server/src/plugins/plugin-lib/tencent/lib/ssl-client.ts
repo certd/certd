@@ -81,6 +81,10 @@ export class TencentSslClient {
     return await this.doRequest("UploadUpdateCertificateInstance", params);
   }
 
+  async DescribeCertificate(params: { CertificateId: string }) {
+    return await this.doRequest("DescribeCertificate", params);
+  }
+
   async DescribeCertificates(params: { Limit?: number; Offset?: number; SearchKey?: string }) {
     return await this.doRequest("DescribeCertificates", {
       ExpirationSort: "ASC",
