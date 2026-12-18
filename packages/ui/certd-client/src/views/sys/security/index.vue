@@ -35,7 +35,7 @@
             <b>{{ securityStatusLabel }}</b>
             <small>{{ t("certd.sys.securityMonitor.statusDescription") }} · {{ updatedLabel }}</small>
           </div>
-          <div v-if="settingStore.isPlus" class="detection-settings">
+          <div class="detection-settings">
             <div class="detection-setting">
               <span>{{ t("certd.sys.securityMonitor.urlScanEnabled") }}</span>
               <a-switch
@@ -59,22 +59,33 @@
           </div>
         </div>
       </section>
-      <section v-if="settingStore.isPlus" class="security-workspace">
+      <section class="security-workspace">
         <a-tabs v-model:active-key="activeSecurityTab" class="security-workspace-tabs">
           <a-tab-pane key="risks" tab="风险记录">
-            <SecurityRiskTable ref="riskTableRef" class="table-wrapper" @changed="refresh" />
+            <SecurityRiskTable v-if="settingStore.isPlus" ref="riskTableRef" class="table-wrapper" @changed="refresh" />
+            <div v-else class="security-locked">
+              <div class="locked-mark risk">!</div>
+              <p>升级专业版可查询风险列表</p>
+              <vip-button mode="button" />
+            </div>
           </a-tab-pane>
           <a-tab-pane key="bans" tab="封禁管理">
-            <SecurityBanManager ref="banTableRef" class="table-wrapper" @changed="refresh" />
+            <SecurityBanManager v-if="settingStore.isPlus" ref="banTableRef" class="table-wrapper" @changed="refresh" />
+            <div v-else class="security-locked">
+              <div class="locked-mark risk">!</div>
+              <p>升级专业版可管理封禁规则</p>
+              <vip-button mode="button" />
+            </div>
           </a-tab-pane>
           <a-tab-pane key="allows" tab="白名单管理">
-            <SecurityAllowManager ref="allowTableRef" class="table-wrapper" @changed="refresh" />
+            <SecurityAllowManager v-if="settingStore.isPlus" ref="allowTableRef" class="table-wrapper" @changed="refresh" />
+            <div v-else class="security-locked">
+              <div class="locked-mark risk">!</div>
+              <p>升级专业版可管理白名单</p>
+              <vip-button mode="button" />
+            </div>
           </a-tab-pane>
         </a-tabs>
-      </section>
-      <section v-else class="security-locked">
-        <div class="locked-mark" :class="{ risk: true }">!</div>
-        <p class="flex">升级专业版可查看具体风险记录和处置数据 <vip-button class="ml-10" mode="button" /></p>
       </section></div
   ></fs-page>
 </template>
@@ -137,11 +148,9 @@ async function refresh() {
   try {
     state.summary = await securityMonitorApi.summary();
     state.updatedAt = Date.now();
-    if (settingStore.isPlus) {
-      state.settingsLoaded = false;
-      state.detectionSettings = await securityMonitorApi.getDetectionSettings();
-      state.settingsLoaded = true;
-    }
+    state.settingsLoaded = false;
+    state.detectionSettings = await securityMonitorApi.getDetectionSettings();
+    state.settingsLoaded = true;
     if (settingStore.isPlus) {
       await riskTableRef.value?.refresh();
       await banTableRef.value?.refresh();

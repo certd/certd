@@ -275,6 +275,7 @@ export const securityCache = new PartitionedLocalCache<any>({
     { prefix: "passkey:registration:", max: 3000 },
     { prefix: "passkey_registration_token:", max: 2000 },
     { prefix: "passkey_rate:", max: 6000 },
+    { prefix: "login:password-bruteforce:", max: 5000 },
     { prefix: "secret_access_2fa", max: 3000 },
   ],
 });

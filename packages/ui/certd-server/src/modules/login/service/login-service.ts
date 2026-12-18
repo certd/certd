@@ -13,11 +13,15 @@ import { isPlus } from "@certd/plus-core";
 import { AddonService } from "@certd/lib-server";
 import { OauthBoundService } from "./oauth-bound-service.js";
 import { PasskeyService } from "./passkey-service.js";
-import { InviteService } from "@certd/commercial-core";
+import { InviteService, RiskRecordService } from "@certd/commercial-core";
 import { EntityManager } from "typeorm";
-import { resolveClientIp } from "../../acme-server/protocol/acme-access.js";
+import { normalizeMappedIp, resolveClientIp } from "../../acme-server/protocol/acme-access.js";
+import { isIP } from "node:net";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
+const PASSWORD_BRUTE_FORCE_WINDOW_MS = 15 * 60 * 1000;
+const PASSWORD_BRUTE_FORCE_THRESHOLD = 10;
+const PASSWORD_BRUTE_FORCE_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
 const PASSKEY_LOGIN_MAX_FAILURES = 50;
 const PASSKEY_IP_MAX_FAILURES = 100;
 const PASSKEY_LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
@@ -54,6 +58,12 @@ export class LoginService {
 
   @Inject()
   passkeyService: PasskeyService;
+
+  @Inject()
+  riskRecordService: RiskRecordService;
+
+  @Inject("notificationService")
+  notificationService: any;
 
   @Inject()
   inviteService: InviteService;
@@ -167,13 +177,18 @@ export class LoginService {
     return this.onLoginSuccess(info);
   }
 
-  async loginByPassword(req: { username: string; password: string; phoneCode: string }) {
+  async loginByPassword(req: { username: string; password: string; phoneCode: string }, ctx?: any) {
     const publicSettings = await this.sysSettingsService.getPublicSettings();
     if (publicSettings.oauthOnly && process.uptime() >= PASSWORD_LOGIN_GRACE_PERIOD_SECONDS) {
       throw new CommonException(`当前站点仅允许第三方登录，如果需要使用密码登录，请在服务重启后的前10分钟内登录`);
     }
 
-    this.checkIsBlocked(req.username);
+    try {
+      this.checkIsBlocked(req.username);
+    } catch (error) {
+      await this.recordPasswordLoginFailure(this.resolveRequestIp(ctx));
+      throw error;
+    }
     const { username, password, phoneCode } = req;
     const info = await this.userService.findOne([
       { username: username },
@@ -184,14 +199,81 @@ export class LoginService {
       },
     ]);
     if (info == null) {
+      await this.recordPasswordLoginFailure(this.resolveRequestIp(ctx));
       throw new CommonException("用户名或密码错误");
     }
     const right = await this.userService.checkPassword(password, info.password, info.passwordVersion);
     if (!right) {
+      await this.recordPasswordLoginFailure(this.resolveRequestIp(ctx));
       this.addErrorTimes(username, "用户名或密码错误", info.id);
     }
     this.clearCacheOnSuccess(username);
     return this.onLoginSuccess(info);
+  }
+
+  private async recordPasswordLoginFailure(ip?: string | null) {
+    const sourceIp = ip?.trim().toLowerCase();
+    if (!sourceIp || isIP(sourceIp) === 0) {
+      return;
+    }
+
+    const normalizedIp = normalizeMappedIp(sourceIp);
+    const attemptKey = `login:password-bruteforce:attempts:${normalizedIp}`;
+    const alertKey = `login:password-bruteforce:alert:${normalizedIp}`;
+    let attemptCount: number;
+    try {
+      attemptCount = securityCache.increment(attemptKey, { ttl: PASSWORD_BRUTE_FORCE_WINDOW_MS });
+      if (attemptCount < PASSWORD_BRUTE_FORCE_THRESHOLD || !securityCache.setIfAbsent(alertKey, true, { ttl: PASSWORD_BRUTE_FORCE_ALERT_COOLDOWN_MS })) {
+        return;
+      }
+    } catch (error) {
+      logger.error("累计登录密码错误次数失败", error);
+      return;
+    }
+
+    try {
+      await this.riskRecordService.add({
+        type: "password-brute-force",
+        level: "high",
+        ip: normalizedIp,
+        path: "/api/login",
+        status: "alerted",
+        detail: `该 IP 在 15 分钟内登录密码错误达到 ${PASSWORD_BRUTE_FORCE_THRESHOLD} 次，请核查后决定是否封禁。`,
+      });
+    } catch (error) {
+      securityCache.delete(alertKey);
+      logger.error("保存密码爆破风险记录失败", error);
+      return;
+    }
+
+    try {
+      const admins = await this.userService.getAdmins();
+      if (admins.length === 0) {
+        return;
+      }
+      const url = await this.notificationService.getBindUrl("#/sys/security/monitor");
+      await Promise.all(
+        admins.map(admin =>
+          this.notificationService.send(
+            {
+              useDefault: true,
+              useEmail: true,
+              emailAddress: admin.email,
+              logger,
+              body: {
+                title: "检测到密码爆破尝试",
+                content: `同一来源 IP 在 15 分钟内累计 ${attemptCount} 次登录密码错误。\n来源 IP：${normalizedIp}\n请在安全监控中心核查风险记录，并决定是否封禁该 IP。`,
+                url,
+                notificationType: "password-brute-force",
+              },
+            },
+            admin.id
+          )
+        )
+      );
+    } catch (error) {
+      logger.error("发送密码爆破安全提醒失败", error);
+    }
   }
 
   async checkTwoFactorEnabled(userId: number) {

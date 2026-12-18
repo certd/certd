@@ -38,7 +38,7 @@ export class LoginController extends BaseController {
       await this.captchaService.doValidate({ form: body.captcha, must: false, captchaAddonId: settings.captchaAddonId, req: { remoteIp } });
     }
     try {
-      const token = await this.loginService.loginByPassword(body);
+      const token = await this.loginService.loginByPassword(body, this.ctx);
       this.writeTokenCookie(token);
       this.auditLog({ userId: token.userId, username: token.username, content: `用户「${body.username}」登录成功` });
       return this.ok(token);

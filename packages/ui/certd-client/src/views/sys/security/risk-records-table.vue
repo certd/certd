@@ -42,6 +42,7 @@ const riskTypeDict = new DictStore({
     { label: "扫描拦截", value: "scan" },
     { label: "注入特征", value: "injection" },
     { label: "可疑流水线", value: "suspicious-pipeline" },
+    { label: "密码爆破", value: "password-brute-force" },
     { label: "已封禁", value: "scan-ban" },
   ],
 });
@@ -217,7 +218,7 @@ async function pageRequest(query: FnTablePageQuery): Promise<FnTablePageResult<R
   });
 }
 function typeLabel(type: string) {
-  return { scan: "URL 扫描", injection: "注入特征", "suspicious-pipeline": "可疑流水线", "scan-ban": "IP 封禁" }[type] || type;
+  return { scan: "URL 扫描", injection: "注入特征", "suspicious-pipeline": "可疑流水线", "password-brute-force": "密码爆破", "scan-ban": "IP 封禁" }[type] || type;
 }
 function dotClass(type: string) {
   if (type === "scan") return "green";

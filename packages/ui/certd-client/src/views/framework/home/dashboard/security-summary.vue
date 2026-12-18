@@ -10,7 +10,7 @@
             <p>{{ securityStatus.description }}</p>
           </div>
         </div>
-        <div v-if="settingsStore.isPlus && securitySummary" class="security-status-popover__issues">
+        <div v-if="securitySummary" class="security-status-popover__issues">
           <div v-for="item in securityIssueItems" :key="item.name" class="security-status-issue">
             <span>
               <span class="security-status-issue__dot" :class="`is-${item.color}`"></span>
@@ -19,7 +19,7 @@
             <strong>{{ item.value }}</strong>
           </div>
         </div>
-        <router-link v-if="settingsStore.isPlus" to="/sys/security/monitor" class="security-status-popover__link">
+        <router-link to="/sys/security/monitor" class="security-status-popover__link">
           {{ t("certd.dashboard.viewSecurityDetails") }}
           <fs-icon icon="ion:chevron-forward-outline" />
         </router-link>
@@ -36,7 +36,6 @@
 <script lang="ts" setup>
 import { computed, onMounted, ref } from "vue";
 import { notification } from "ant-design-vue";
-import { useSettingStore } from "/@/store/settings";
 import { useUserStore } from "/@/store/user";
 import { getSecurityStatus, SecurityMonitorSummary, securityMonitorApi } from "/@/views/sys/security/api";
 import { useI18n } from "/src/locales";
@@ -44,7 +43,6 @@ import { useI18n } from "/src/locales";
 defineOptions({ name: "DashboardSecuritySummary" });
 
 const { t } = useI18n();
-const settingsStore = useSettingStore();
 const userStore = useUserStore();
 const securitySummary = ref<SecurityMonitorSummary | null>(null);
 const securitySummaryFailed = ref(false);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import jwt from "jsonwebtoken";
 import esmock from "esmock";
 import { LoginService } from "./login-service.js";
-import { securityCache } from "@certd/basic";
+import { cache, securityCache } from "@certd/basic";
 
 function createLoginService() {
   const service = new LoginService();
@@ -178,6 +178,143 @@ describe("LoginService.loginByPassword oauthOnly grace period", () => {
     const result = await service.loginByPassword({ username: "alice", password: "password", phoneCode: "86" });
 
     assert.equal(result.userId, 1);
+  });
+});
+
+describe("LoginService password brute-force risk detection", () => {
+  const ip = "203.0.113.240";
+  const spoofedIp = "203.0.113.241";
+  const attemptKey = `login:password-bruteforce:attempts:${ip}`;
+  const alertKey = `login:password-bruteforce:alert:${ip}`;
+  const spoofedAttemptKey = `login:password-bruteforce:attempts:${spoofedIp}`;
+  const spoofedAlertKey = `login:password-bruteforce:alert:${spoofedIp}`;
+  const username = `brute-force-${ip}`;
+
+  afterEach(() => {
+    securityCache.delete(attemptKey);
+    securityCache.delete(alertKey);
+    securityCache.delete(spoofedAttemptKey);
+    securityCache.delete(spoofedAlertKey);
+    cache.delete(`login_error_times:${username}`);
+    cache.delete(`login_block_times:${username}`);
+    cache.delete(`login_block_duration:${username}`);
+  });
+
+  function createBruteForceLoginService() {
+    const { service } = createPasswordLoginService(false);
+    const risks: any[] = [];
+    const notifications: any[] = [];
+    service.userService = {
+      findOne: async () => null,
+      getAdmins: async () => [{ id: 1, email: "admin@example.invalid" }],
+    } as any;
+    service.riskRecordService = { add: async (risk: any) => risks.push(risk) } as any;
+    service.notificationService = {
+      getBindUrl: async (path: string) => `https://example.invalid/${path}`,
+      send: async (request: any, userId: number) => notifications.push({ request, userId }),
+    } as any;
+    (service as any).trustProxyCidrs = ["127.0.0.0/8", "::1/128"];
+    return { service, risks, notifications };
+  }
+
+  function requestContext(remoteAddress: string, forwardedFor?: string) {
+    return {
+      req: { socket: { remoteAddress } },
+      headers: forwardedFor ? { "x-forwarded-for": forwardedFor } : {},
+    };
+  }
+
+  async function assertLoginFailure(service: LoginService, username: string, context: any, expected = /用户名或密码错误/) {
+    await assert.rejects(
+      () => service.loginByPassword({ username, password: "secret", phoneCode: "86" }, context),
+      expected
+    );
+  }
+
+  it("repeated invalid passwords create an actionable risk and alert site admins", async () => {
+    const { service, risks, notifications } = createBruteForceLoginService();
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await assertLoginFailure(service, `unknown-${attempt}`, requestContext(ip));
+      assert.equal(risks.length, attempt < 9 ? 0 : 1);
+    }
+
+    assert.equal(risks[0].type, "password-brute-force");
+    assert.equal(risks[0].level, "high");
+    assert.equal(risks[0].ip, ip);
+    assert.equal(risks[0].status, "alerted");
+    assert.match(risks[0].detail, /15 分钟/);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].userId, 1);
+    assert.match(notifications[0].request.body.title, /密码爆破/);
+    assert.match(notifications[0].request.body.url, /sys\/security\/monitor/);
+    assert.doesNotMatch(notifications[0].request.body.content, /secret|unknown-/);
+  });
+
+  it("detects repeated guesses on one account after its existing login lockout", async () => {
+    const { service, risks, notifications } = createBruteForceLoginService();
+    service.userService.findOne = async () => ({ id: 1, username, password: "hash", passwordVersion: 1 }) as any;
+    service.userService.checkPassword = async () => false;
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await assertLoginFailure(service, username, requestContext(ip), /用户名或密码错误|登录失败次数过多|账号被锁定/);
+    }
+
+    assert.equal(risks.length, 1);
+    assert.equal(risks[0].type, "password-brute-force");
+    assert.equal(risks[0].ip, ip);
+    assert.equal(notifications.length, 1);
+  });
+
+  it("a notification failure does not hide the risk or change the login error", async () => {
+    const { service, risks, notifications } = createBruteForceLoginService();
+    service.notificationService.send = async (request: any, userId: number) => {
+      notifications.push({ request, userId });
+      throw new Error("notification unavailable");
+    };
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await assertLoginFailure(service, `unknown-${attempt}`, requestContext(ip));
+    }
+
+    assert.equal(risks.length, 1);
+    assert.equal(notifications.length, 1);
+  });
+
+  it("does not record risks or send alerts before the threshold or for an invalid IP", async () => {
+    const { service, risks, notifications } = createBruteForceLoginService();
+
+    for (let attempt = 0; attempt < 9; attempt++) {
+      await assertLoginFailure(service, `unknown-${attempt}`, requestContext(ip));
+    }
+    await assertLoginFailure(service, "unknown-invalid-ip", requestContext("not-an-ip"));
+
+    assert.equal(risks.length, 0);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("sends one alert and records one risk per IP during its cooldown", async () => {
+    const { service, risks, notifications } = createBruteForceLoginService();
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      await assertLoginFailure(service, `unknown-${attempt}`, requestContext(ip));
+    }
+
+    assert.equal(risks.length, 1);
+    assert.equal(notifications.length, 1);
+  });
+
+  it("ignores spoofed forwarded addresses and normalizes IPv4-mapped remote addresses", async () => {
+    const { service, risks, notifications } = createBruteForceLoginService();
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      await assertLoginFailure(service, `unknown-${attempt}`, requestContext("::ffff:203.0.113.241", ip));
+    }
+
+    assert.equal(risks.length, 1);
+    assert.equal(risks[0].ip, spoofedIp);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0].request.body.content, new RegExp(spoofedIp));
   });
 });
 
