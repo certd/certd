@@ -187,3 +187,38 @@ export function createSm2Csr(data, keyPem) {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 }
+
+function formatOpenSslTime(date) {
+    return new Date(date).toISOString().replace(/[-:T]/g, '').replace(/\.\d{3}Z$/, 'Z');
+}
+
+export function createSm2AlpnCertificate(opts) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'certd-sm2-alpn-'));
+    try {
+        const keyPath = path.join(dir, 'key.pem');
+        const certPath = path.join(dir, 'alpn.crt');
+        fs.writeFileSync(keyPath, opts.keyPem);
+        const sanType = net.isIP(opts.commonName) ? 'IP' : 'DNS';
+        const hash = crypto.createHash('sha256').update(String(opts.keyAuthorization)).digest('hex');
+        const args = [
+            'req', '-new', '-x509', '-key', keyPath, '-sm3',
+            '-subj', `/CN=${String(opts.commonName).replace(/([\\/=])/g, '\\$1')}`,
+            '-set_serial', `0x${opts.serialNumber}`,
+            '-not_before', formatOpenSslTime(opts.notBefore),
+            '-not_after', formatOpenSslTime(opts.notAfter),
+            '-addext', 'basicConstraints=critical,CA:FALSE',
+            '-addext', 'keyUsage=critical,digitalSignature',
+            '-addext', `subjectAltName=${sanType}:${opts.commonName}`,
+            '-addext', `1.3.6.1.5.5.7.1.31=critical,DER:04:20:${hash}`,
+            '-out', certPath,
+        ];
+        execFileSync(process.env.OPENSSL_BIN || 'openssl', args, {
+            cwd: dir,
+            encoding: 'utf8',
+            maxBuffer: 20 * 1024 * 1024,
+        });
+        return fs.readFileSync(certPath, 'utf8');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}

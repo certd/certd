@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import HttpClient from "../http.js";
 import { createSm2Jwk, signSm2Jws, verifySm2Jws } from "./sm2.js";
-import { createCsr, readCsrDomains } from "./index.js";
+import { createAlpnCertificate, createCsr, isAlpnCertificateAuthorizationValid, readCsrDomains } from "./index.js";
 
 describe("acme-client SM2 JWS", () => {
   const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "sm2" });
@@ -32,6 +32,14 @@ describe("acme-client SM2 JWS", () => {
     const signingInput = Buffer.from(`${body.protected}.${body.payload}`);
     assert.equal(Buffer.from(body.signature, "base64url").length, 64);
     assert.equal(verifySm2Jws(publicKeyPem, signingInput, Buffer.from(body.signature, "base64url")), true);
+  });
+
+  it("SM2 TLS-ALPN-01 生成带 acmeIdentifier 的自签证书", async () => {
+    const keyAuthorization = "token.thumbprint";
+    const [, certPem] = await createAlpnCertificate({ identifier: { value: "alpn.example.com" } }, keyAuthorization, privateKeyPem);
+    assert.equal(isAlpnCertificateAuthorizationValid(certPem.toString(), keyAuthorization), true);
+    const cert = new crypto.X509Certificate(certPem);
+    assert.match(cert.subjectAltName || "", /alpn\.example\.com/);
   });
 
   it("通用 createCsr 支持 SM2 私钥", async () => {

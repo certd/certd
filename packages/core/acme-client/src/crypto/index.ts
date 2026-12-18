@@ -9,7 +9,7 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import asn1js from 'asn1js';
 import x509 from '@peculiar/x509';
-import { isSm2Key, createSm2Jwk, createSm2Csr } from './sm2.js';
+import { isSm2Key, createSm2Jwk, createSm2Csr, createSm2AlpnCertificate } from './sm2.js';
 
 
 const randomInt = promisify(crypto.randomInt);
@@ -570,8 +570,15 @@ export const createAlpnCertificate = async (authz, keyAuthorization, keyPem = nu
     const serialNumber = `${Math.floor(now.getTime() / 1000)}${random}`;
 
     if (isSm2Key(keyPem)) {
-        const csr = createSm2Csr(data, keyPem);
-        return [keyPem, Buffer.from(csr)];
+        const pem = createSm2AlpnCertificate({
+            keyPem: keyPem.toString(),
+            commonName,
+            keyAuthorization,
+            serialNumber,
+            notBefore: now,
+            notAfter,
+        });
+        return [keyPem, Buffer.from(pem)];
     }
 
     /* CryptoKeyPair and signing algorithm from private key */
