@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import fs from "node:fs";
-import http from "node:http";
-import { execFileSync } from "node:child_process";
+import dgram from "node:dgram";
 import { AcmeServerService } from "./acme-server-service.js";
 import { AcmeAccountEntity, AcmeChallengeEntity, AcmeEabEntity, AcmeOrderEntity, AcmeAuthzEntity } from "../entity/acme-server.js";
 import { acmeNonceStore } from "../protocol/acme-nonce.js";
@@ -47,6 +45,57 @@ function createRepo(store: Map<string, any>, manager: any, key = "id") {
       return { affected };
     },
   };
+}
+
+function readDnsName(buf: Buffer, offset: number): { name: string; next: number } {
+  const labels: string[] = [];
+  let pos = offset;
+  while (pos < buf.length) {
+    const len = buf[pos++];
+    if (len === 0) {
+      break;
+    }
+    labels.push(buf.subarray(pos, pos + len).toString("utf8"));
+    pos += len;
+  }
+  return { name: labels.join("."), next: pos };
+}
+
+async function startTxtDnsServer(records: Map<string, string[]>) {
+  const server = dgram.createSocket("udp4");
+  server.on("message", (msg, rinfo) => {
+    try {
+      const id = msg.readUInt16BE(0);
+      const { name, next } = readDnsName(msg, 12);
+      const qtype = msg.readUInt16BE(next);
+      const qEnd = next + 4;
+      const question = msg.subarray(12, qEnd);
+      const values = qtype === 16 ? records.get(name.toLowerCase()) || [] : [];
+      const answers: Buffer[] = [];
+      for (const value of values) {
+        const data = Buffer.from(value, "utf8");
+        const rdata = Buffer.concat([Buffer.from([data.length]), data]);
+        const answer = Buffer.alloc(12);
+        answer.writeUInt16BE(0xc00c, 0);
+        answer.writeUInt16BE(16, 2);
+        answer.writeUInt16BE(1, 4);
+        answer.writeUInt32BE(60, 6);
+        answer.writeUInt16BE(rdata.length, 10);
+        answers.push(answer, rdata);
+      }
+      const header = Buffer.alloc(12);
+      header.writeUInt16BE(id, 0);
+      header.writeUInt16BE(0x8180, 2);
+      header.writeUInt16BE(1, 4);
+      header.writeUInt16BE(values.length, 6);
+      server.send(Buffer.concat([header, question, ...answers]), rinfo.port, rinfo.address);
+    } catch (e) {
+      // ignore malformed test query
+    }
+  });
+  await new Promise<void>(resolve => server.bind(0, "127.0.0.1", resolve));
+  const address = server.address();
+  return { server, port: address.port };
 }
 
 describe("ACME Server SM2 集成路径", function (this: any) {
@@ -200,50 +249,22 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     assert.ok(order?.id);
     const orderInfo = await service.getOrder(ctxFor(`/api/acme/1/order/${order.id}`), 1, order.id, makeJws(`https://certd.example.com/api/acme/1/order/${order.id}`, null, { kid }));
     assert.equal(orderInfo.status, "pending");
-    const challenge = [...challenges.values()].find(item => item.type === "http-01");
+    const challenge = [...challenges.values()].find(item => item.type === "dns-01");
     assert.ok(challenge);
     const authz = [...authzs.values()][0];
     assert.ok(authz?.id);
 
-    const publicIp = "203.0.114.1";
-    const hostsPath = "/etc/hosts";
-    const originalHosts = fs.readFileSync(hostsPath, "utf8");
-    let ipAdded = false;
-    let httpServer: http.Server | null = null;
+    const expectedTxt = crypto.createHash("sha256").update(challenge.keyAuthorization).digest("base64url");
+    const records = new Map<string, string[]>([["_acme-challenge.sm2-acme-test.example", [expectedTxt]]]);
+    const dnsServer = await startTxtDnsServer(records);
+    ca.dnsServer = `127.0.0.1:${dnsServer.port}`;
     let challenged: any;
     try {
-      fs.writeFileSync(hostsPath, `${originalHosts}\n${publicIp} sm2-acme-test.example\n`);
-      execFileSync("ip", ["addr", "add", `${publicIp}/32`, "dev", "lo"]);
-      ipAdded = true;
-      httpServer = http.createServer((req, res) => {
-        if (req.url === `/.well-known/acme-challenge/${challenge.token}`) {
-          res.writeHead(200);
-          res.end(challenge.keyAuthorization);
-          return;
-        }
-        res.writeHead(404);
-        res.end();
-      });
-      await new Promise<void>((resolve, reject) => {
-        httpServer!.once("error", reject);
-        httpServer!.listen(80, publicIp, resolve);
-      });
       const challengeUrl = `https://certd.example.com/api/acme/1/challenge/${challenge.id}`;
       const challengeCtx = ctxFor(`/api/acme/1/challenge/${challenge.id}`);
       challenged = await service.postChallenge(challengeCtx, 1, challenge.id, makeJws(challengeUrl, {}, { kid }));
-    } catch (e: any) {
-      if (e?.code === "EADDRINUSE") {
-        this.skip();
-      }
-      throw e;
     } finally {
-      if (httpServer) {
-        await new Promise<void>(resolve => httpServer!.close(() => resolve()));
-      }
-      if (ipAdded) {
-        execFileSync("ip", ["addr", "del", `${publicIp}/32`, "dev", "lo"]);
-      }
-      fs.writeFileSync(hostsPath, originalHosts);
+      await new Promise<void>(resolve => dnsServer.server.close(() => resolve()));
     }
     assert.equal(challenged.status, "valid");
     assert.equal(orders.get(order.id).status, "ready");
