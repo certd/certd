@@ -224,14 +224,11 @@ export class AcmeServerService {
       throw new AcmeProblem("serverInternal", "订单事务不可用", 500);
     }
     const order = await runTransaction(manager, async tx => {
-      const accountRepo = tx.getRepository(AcmeAccountEntity);
       const orderRepo = tx.getRepository(AcmeOrderEntity);
       const authzRepo = tx.getRepository(AcmeAuthzEntity);
       const challengeRepo = tx.getRepository(AcmeChallengeEntity);
-      const driverType = String(tx.connection?.options?.type || "");
-      if (!driverType.includes("sqlite")) {
-        await accountRepo.findOne({ where: { id: account.id }, lock: { mode: "pessimistic_write" } });
-      }
+      // 事务外校验后账户可能被并发停用，必须在订单事务内重新读取并确认仍为valid
+      await this.assertAccountActiveInTransaction(tx, account.id, "创建订单");
 
       const pendingCount = await orderRepo.count({
         where: { caId, accountId: account.id, status: In(["pending", "ready", "processing"]) },
@@ -401,16 +398,7 @@ export class AcmeServerService {
       const profile = await this.assertAccountEabActive(account, tx);
       // 事务内重查账户并加行锁，确认仍为valid才签发：使账户停用/泄漏处置与finalize对同一账户行串行化，
       // 避免事务外读到的旧账户对象在并发停用后仍完成签发
-      const accountRepository = tx.getRepository(AcmeAccountEntity);
-      const driverType = String(tx.connection?.options?.type || "");
-      const useAccountLock = !driverType.includes("sqlite");
-      const freshAccount = await accountRepository.findOne({
-        where: { id: account.id },
-        ...(useAccountLock ? { lock: { mode: "pessimistic_write" as const } } : {}),
-      });
-      if (!freshAccount || freshAccount.status !== "valid") {
-        throw new AcmeProblem("unauthorized", "账户已停用，无法签发", 401);
-      }
+      await this.assertAccountActiveInTransaction(tx, account.id, "签发");
       // 在事务内锁定并重新读取CA策略，确保关闭直签/收紧域名范围与签发串行化
       const freshCa = await this.issuer.getAcmeCaForUpdate(caId, tx);
       this.assertDirectIssueAllowed(order, profile);
@@ -439,6 +427,7 @@ export class AcmeServerService {
       order.csr = csrPem;
       order.certPem = signed.fullchainPem;
       order.serialNumber = signed.serialNumber;
+      order.issuedCaId = freshCa.id;
       order.updateTime = new Date();
       await orderRepository.save(order);
       // 证书归属与签名CA保持一致：轮换期间事务外CA可能与事务内 freshCa 不同，必须用实际签发CA(freshCa.id)
@@ -710,6 +699,21 @@ export class AcmeServerService {
 
   async notImplemented() {
     throw new AcmeProblem("serverInternal", "暂不支持该ACME操作", 501);
+  }
+
+  private async assertAccountActiveInTransaction(tx: any, accountId: string, action: string) {
+    const accountRepository = tx.getRepository(AcmeAccountEntity);
+    const driverType = String(tx.connection?.options?.type || "");
+    // SQLite不支持行锁，但仍需在事务内重新读取，避免沿用事务外可能过期的状态
+    const useLock = !driverType.includes("sqlite");
+    const freshAccount = await accountRepository.findOne({
+      where: { id: accountId },
+      ...(useLock ? { lock: { mode: "pessimistic_write" as const } } : {}),
+    });
+    if (!freshAccount || freshAccount.status !== "valid") {
+      throw new AcmeProblem("unauthorized", `账户已停用，无法${action}`, 401);
+    }
+    return freshAccount;
   }
 
   private async verifyAccount(ctx: any, caId: number, body: any, consume = true) {
