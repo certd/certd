@@ -74,6 +74,49 @@ export function loadBackupPrivateKey(privateKey: string, passphrase?: string): c
   return key;
 }
 
+export async function generateBackupRsaKeyPair(keySize: number, passphrase?: string): Promise<{ publicKey: string; privateKey: string }> {
+  if (![2048, 3072, 4096].includes(keySize)) {
+    throw new Error("RSA密钥长度仅支持2048、3072或4096位");
+  }
+  return await new Promise((resolve, reject) => {
+    const privateKeyEncoding: { type: "pkcs8"; format: "pem"; cipher?: string; passphrase?: string } = {
+      type: "pkcs8",
+      format: "pem",
+    };
+    if (passphrase) {
+      privateKeyEncoding.cipher = "aes-256-cbc";
+      privateKeyEncoding.passphrase = passphrase;
+    }
+    crypto.generateKeyPair(
+      "rsa",
+      {
+        modulusLength: keySize,
+        publicKeyEncoding: {
+          type: "spki",
+          format: "pem",
+        },
+        privateKeyEncoding,
+      },
+      (error, publicKey, privateKey) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve({ publicKey, privateKey });
+      }
+    );
+  });
+}
+
+export function verifyBackupRsaKeyPair(publicKey: string, privateKey: string, passphrase?: string): boolean {
+  const publicKeyObject = loadBackupPublicKey(publicKey);
+  const privateKeyObject = loadBackupPrivateKey(privateKey, passphrase);
+  const derivedPublicKey = crypto.createPublicKey(privateKeyObject);
+  const givenDer = publicKeyObject.export({ type: "spki", format: "der" });
+  const derivedDer = derivedPublicKey.export({ type: "spki", format: "der" });
+  return Buffer.from(givenDer).equals(Buffer.from(derivedDer));
+}
+
 export async function encryptBackupArchive(opts: {
   inputPath: string;
   outputPath: string;

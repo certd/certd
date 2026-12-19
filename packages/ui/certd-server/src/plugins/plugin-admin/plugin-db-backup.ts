@@ -5,7 +5,7 @@ import dayjs from "dayjs";
 import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
-import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, getDbBackupFileKind, hashFile, withTempDir } from "../../modules/db/backup/index.js";
+import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, generateBackupRsaKeyPair, getDbBackupFileKind, hashFile, verifyBackupRsaKeyPair, withTempDir } from "../../modules/db/backup/index.js";
 import { createRequire } from "node:module";
 const defaultBackupDir = "certd_backup";
 const defaultFilePrefix = "Certd_db_backup";
@@ -171,12 +171,12 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   @TaskInput({
     title: "RSA公钥加密（高等级，公钥加密/私钥解密）",
     component: {
-      name: "a-textarea",
+      name: "rsa-key-generator",
       vModel: "value",
-      rows: 4,
-      placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径",
+      action: "GenerateKeyPair",
+      placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径，也可点击生成密钥对",
     },
-    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；备份端只保存公钥，恢复时使用对应私钥解密。请用口令保护私钥并离线保存：openssl genpkey -algorithm RSA -aes-256-cbc -pkeyopt rsa_keygen_bits:4096 -out private.pem，再导出公钥 openssl pkey -in private.pem -pubout -out public.pem；私钥不得放入Certd服务器或备份目录；与ZIP密码只能填写一个",
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；备份端只保存公钥，可使用自己的公钥，并可选择性输入私钥校验公钥与私钥是否匹配。私钥仅用于本次校验，不会保存或记录；请离线管理私钥。与ZIP密码只能填写一个",
     required: false,
   })
   backupKey = "";
@@ -206,6 +206,46 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   retainDays!: number;
 
   async onInstance() {}
+
+  async onGenerateKeyPair(data: { keySize?: number; passphrase?: string } = {}) {
+    this.checkAdmin();
+    const keySize = Number(data?.keySize || 4096);
+    if (![2048, 3072, 4096].includes(keySize)) {
+      throw new Error("RSA密钥长度仅支持2048、3072或4096位");
+    }
+    const passphrase = data?.passphrase == null ? "" : String(data.passphrase);
+    if (passphrase.length > 1024) {
+      throw new Error("私钥保护口令过长");
+    }
+    const keyPair = await generateBackupRsaKeyPair(keySize, passphrase || undefined);
+    this.logger.info(`已生成RSA-${keySize}密钥对，公钥将保存到任务配置，私钥不会在服务器保存${passphrase ? "（私钥已使用口令保护）" : "（私钥未设置保护口令）"}`);
+    return {
+      publicKey: keyPair.publicKey,
+      privateKey: keyPair.privateKey,
+      keySize,
+      protected: Boolean(passphrase),
+    };
+  }
+
+  async onVerifyKeyPair(data: { publicKey?: string; privateKey?: string; passphrase?: string } = {}) {
+    this.checkAdmin();
+    const publicKey = String(data?.publicKey || this.backupKey || "").trim();
+    const privateKey = String(data?.privateKey || "");
+    const passphrase = data?.passphrase ? String(data.passphrase) : undefined;
+    if (!publicKey) {
+      throw new Error("请先配置或生成RSA公钥");
+    }
+    if (!privateKey) {
+      throw new Error("请输入需要校验的RSA私钥");
+    }
+    this.registerSecret(privateKey);
+    if (passphrase) {
+      this.registerSecret(passphrase);
+    }
+    const matched = verifyBackupRsaKeyPair(publicKey, privateKey, passphrase);
+    this.logger.info(`RSA公私钥匹配校验${matched ? "通过" : "未通过"}`);
+    return { matched };
+  }
 
   async execute(): Promise<void> {
     if (this.backupPassword) {

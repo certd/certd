@@ -5,7 +5,7 @@ import path from "node:path";
 import esmock from "esmock";
 import JSZip from "jszip";
 import crypto from "node:crypto";
-import { decryptBackupArchive, verifyBackupZip } from "../../modules/db/backup/index.js";
+import { decryptBackupArchive, loadBackupPrivateKey, verifyBackupZip } from "../../modules/db/backup/index.js";
 import { AbstractTaskPlugin, pluginRegistry } from "@certd/pipeline";
 
 describe("DBBackupPlugin", () => {
@@ -34,7 +34,19 @@ describe("DBBackupPlugin", () => {
   } = {}) {
     const sshCalls: any[] = [];
     const dumpCalls: any[] = [];
-    const logger = { info() {}, warn() {}, error() {}, addSecret() {} };
+    const logMessages: string[] = [];
+    const logger = {
+      info(...args: any[]) {
+        logMessages.push(args.map(item => String(item)).join(" "));
+      },
+      warn(...args: any[]) {
+        logMessages.push(args.map(item => String(item)).join(" "));
+      },
+      error(...args: any[]) {
+        logMessages.push(args.map(item => String(item)).join(" "));
+      },
+      addSecret() {},
+    };
     class MockSshClient {
       async uploadFiles() {}
       async exec(options: any) {
@@ -70,7 +82,7 @@ describe("DBBackupPlugin", () => {
       },
     } as any;
     plugin.logger = logger as any;
-    return { plugin, sshCalls, dumpCalls, logger };
+    return { plugin, sshCalls, dumpCalls, logger, logMessages };
   }
 
   function configureLocalBackup(plugin: any) {
@@ -224,6 +236,48 @@ describe("DBBackupPlugin", () => {
     plugin.backupPassword = "password";
     plugin.backupKey = "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----";
     await assert.rejects(() => plugin.execute(), /只能填写一个/);
+  });
+
+  it("支持生成无口令与口令保护的RSA密钥对，服务器不保存或记录私钥", async () => {
+    const { plugin, logMessages } = await loadPlugin();
+    const plain = await plugin.onGenerateKeyPair({ keySize: 2048 });
+    assert.equal(plain.keySize, 2048);
+    assert.equal(plain.protected, false);
+    assert.match(plain.publicKey, /-----BEGIN PUBLIC KEY-----/);
+    assert.match(plain.privateKey, /-----BEGIN PRIVATE KEY-----/);
+    assert.ok(loadBackupPrivateKey(plain.privateKey));
+
+    const protectedPair = await plugin.onGenerateKeyPair({ keySize: 2048, passphrase: "key-pass-123" });
+    assert.equal(protectedPair.protected, true);
+    assert.match(protectedPair.privateKey, /-----BEGIN ENCRYPTED PRIVATE KEY-----/);
+    assert.throws(() => loadBackupPrivateKey(protectedPair.privateKey, "wrong-pass"), /私钥格式无效/);
+    assert.ok(loadBackupPrivateKey(protectedPair.privateKey, "key-pass-123"));
+
+    const matched = await plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: plain.privateKey });
+    assert.equal(matched.matched, true);
+    const matchedProtected = await plugin.onVerifyKeyPair({
+      publicKey: protectedPair.publicKey,
+      privateKey: protectedPair.privateKey,
+      passphrase: "key-pass-123",
+    });
+    assert.equal(matchedProtected.matched, true);
+    plugin.backupKey = plain.publicKey;
+    const matchedFromField = await plugin.onVerifyKeyPair({ privateKey: plain.privateKey });
+    assert.equal(matchedFromField.matched, true);
+    const notMatched = await plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: protectedPair.privateKey, passphrase: "key-pass-123" });
+    assert.equal(notMatched.matched, false);
+    await assert.rejects(
+      () => plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: protectedPair.privateKey, passphrase: "wrong-pass" }),
+      /私钥格式无效/
+    );
+
+    const serialized = JSON.stringify(Object.values(plugin as any).filter(value => typeof value === "string"));
+    assert.equal(serialized.includes("PRIVATE KEY"), false);
+    assert.equal(logMessages.join("\n").includes("PRIVATE KEY"), false);
+
+    plugin.checkAdmin = AbstractTaskPlugin.prototype.checkAdmin;
+    plugin.ctx.user = { role: "user", id: 2 };
+    await assert.rejects(() => plugin.onGenerateKeyPair({ keySize: 2048 }), /管理员/);
   });
 
   it("备份命令失败时向上抛出错误并清理临时目录", async () => {
