@@ -2,9 +2,10 @@
 /**
  * ACME auto helper
  */
+import { domainToUnicode } from "url";
 import { readCsrDomains } from "./crypto/index.js";
 import { wait } from "./wait.js";
-import { CancelError } from "./error.js";
+import { AuthorizationNotValidError, CancelError, FinalizeRateLimitedError } from "./error.js";
 import { domainUtils } from '@certd/basic';
 
 
@@ -23,7 +24,82 @@ const defaultOpts = {
         throw new Error("Missing challengeRemoveFn()");
     },
     waitDnsDiffuseTime: 30,
+    // 要求下单后全部授权已为 valid（预验证），否则立即抛出 AuthorizationNotValidError
+    requireValidAuthorizations: false,
+    // 提交签发收到 429 时在同一订单上重试：{ maxRetries, delayMs, jitterMs }；默认不重试
+    finalizeRateLimitRetry: null,
 };
+
+/**
+ * 授权对应的域名，用于错误信息：标识符是下单时转换的 punycode，转回 Unicode（与用户填写的形式一致）；
+ * 泛域名授权的标识符不带 *.，需要按 wildcard 还原
+ */
+function getAuthzDomain(authz: { identifier: { value: string }; wildcard?: boolean }): string {
+    const value = domainToUnicode(authz.identifier.value) || authz.identifier.value;
+    if (authz.wildcard === true) {
+        return `*.${value}`;
+    }
+    return value;
+}
+
+/**
+ * 未通过授权中颁发机构给出的原因：取各挑战的 error（RFC 8555 §8.3），每项形如「域名：说明（问题类型）」
+ */
+function getAuthzFailureReasons(authz: { identifier: { value: string }; wildcard?: boolean; challenges?: { error?: { type?: string; detail?: string } }[] }): string[] {
+    const domain = getAuthzDomain(authz);
+    const reasons: string[] = [];
+    for (const challenge of authz.challenges || []) {
+        const problem = challenge.error;
+        if (problem && (problem.detail || problem.type)) {
+            let reason = `${domain}：${problem.detail || problem.type}`;
+            if (problem.detail && problem.type) {
+                reason = `${reason}（${problem.type}）`;
+            }
+            reasons.push(reason);
+        }
+    }
+    return reasons;
+}
+
+/**
+ * 是否为 finalize 请求本身的限流错误。
+ * finalizeOrder 调用中只有 finalize 是 POST（取 nonce 是 HEAD、取目录是 GET），
+ * 不比较地址：配置反向代理时错误里记录的是映射后的地址
+ */
+function isFinalizeRateLimitError(e: { status?: number; request?: { method?: string } } | undefined): boolean {
+    if (e?.status !== 429) {
+        return false;
+    }
+    const method = String(e?.request?.method || "").toLowerCase();
+    return method === "post";
+}
+
+/**
+ * 等待指定时长，期间收到取消信号时抛出 CancelError
+ */
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+    if (!signal) {
+        return wait(ms);
+    }
+    return new Promise((resolve, reject) => {
+        if (signal.aborted) {
+            reject(new CancelError("用户取消"));
+            return;
+        }
+        let timer = null;
+        const onAbort = () => {
+            if (timer) {
+                clearTimeout(timer);
+            }
+            reject(new CancelError("用户取消"));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        timer = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(undefined);
+        }, ms);
+    });
+}
 
 /**
  * ACME client auto mode
@@ -100,6 +176,14 @@ export default async (client, userOpts) => {
     const authorizations = await client.getAuthorizations(order);
 
     log(`[auto] Placed certificate order successfully, received ${authorizations.length} identity authorizations`);
+
+    if (opts.requireValidAuthorizations === true) {
+        const notValid = authorizations.filter((authz) => authz.status !== "valid");
+        if (notValid.length > 0) {
+            throw new AuthorizationNotValidError(notValid.map(getAuthzDomain), notValid.flatMap(getAuthzFailureReasons));
+        }
+        log("[auto] 全部授权已为 valid（预验证）");
+    }
 
     /**
      * Resolve and satisfy challenges
@@ -214,7 +298,6 @@ export default async (client, userOpts) => {
     const allChallengePromises = [];
     // eslint-disable-next-line no-restricted-syntax
     const challengePromises = [];
-    allChallengePromises.push(challengePromises);
     for (const domainSet of domainSets) {
         // eslint-disable-next-line guard-for-in,no-restricted-syntax
         for (const domain in domainSet) {
@@ -224,6 +307,11 @@ export default async (client, userOpts) => {
                 await challengeFunc(authz);
             });
         }
+    }
+    // 没有待完成的挑战任务时不建组，后续的本地校验、等待解析生效与请求验证阶段整体跳过
+    const hasChallengeTasks = challengePromises.length > 0;
+    if (hasChallengeTasks) {
+        allChallengePromises.push(challengePromises);
     }
 
     log(`[auto] challengeGroups:${allChallengePromises.length}`);
@@ -249,6 +337,16 @@ export default async (client, userOpts) => {
             await wait(waitTime);
         }
         return Promise.all(results);
+    }
+
+    function throwIfCancelled() {
+        if (opts.signal && opts.signal.aborted) {
+            throw new CancelError("用户取消");
+        }
+    }
+
+    if (!hasChallengeTasks) {
+        log("[auto] 没有需要完成的验证任务（全部授权已为 valid），跳过本地校验、等待解析生效与请求验证阶段");
     }
 
     log(`开始challenge，共${allChallengePromises.length}组`);
@@ -303,8 +401,45 @@ export default async (client, userOpts) => {
      * Finalize order and download certificate
      */
 
+    if (!hasChallengeTasks) {
+        throwIfCancelled();
+        if (order.status === "pending") {
+            // 跳过了原先的等待阶段，订单可能还没被推进到 ready，先查询到就绪再提交签发
+            log("[auto] 订单状态为 pending，等待订单就绪后再提交签发");
+            // waitForValidStatus 返回的正文不带 url，只取状态，提交签发仍使用原订单对象
+            const latest = await client.waitForValidStatus(order);
+            log(`[auto] 订单状态已变为 ${latest.status}`);
+            throwIfCancelled();
+        }
+    }
+
+    async function finalizeOrderWithRetry() {
+        const retryOpts = opts.finalizeRateLimitRetry;
+        let retries = 0;
+        // eslint-disable-next-line no-constant-condition
+        while (true) {
+            try {
+                // eslint-disable-next-line no-await-in-loop
+                return await client.finalizeOrder(order, opts.csr);
+            } catch (e) {
+                if (!retryOpts || !isFinalizeRateLimitError(e)) {
+                    throw e;
+                }
+                if (retries >= retryOpts.maxRetries) {
+                    throw new FinalizeRateLimitedError(retries, e?.response?.data?.detail, e);
+                }
+                retries += 1;
+                // 随机量避免多条流水线同步重试
+                const delay = retryOpts.delayMs + Math.floor(Math.random() * (retryOpts.jitterMs + 1));
+                log(`[auto] 提交签发被颁发机构限流（HTTP 429），${Math.round(delay / 1000)} 秒后对同一订单第 ${retries} 次重试`);
+                // eslint-disable-next-line no-await-in-loop
+                await waitWithSignal(delay, opts.signal);
+            }
+        }
+    }
+
     log("[auto] Finalizing order and downloading certificate");
-    const finalized = await client.finalizeOrder(order, opts.csr);
+    const finalized = await finalizeOrderWithRetry();
     const res = await client.getCertificate(finalized, opts.preferredChain);
     return res;
     // try {

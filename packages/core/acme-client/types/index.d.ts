@@ -55,6 +55,15 @@ export interface ClientExternalAccountBindingOptions {
     hmacKey: string;
 }
 
+export interface FinalizeRateLimitRetryOptions {
+    /** 最多重试次数 */
+    maxRetries: number;
+    /** 每次重试前的基础等待毫秒数 */
+    delayMs: number;
+    /** 在基础等待上叠加的随机毫秒数上限 */
+    jitterMs: number;
+}
+
 export interface ClientAutoOptions {
     csr: CsrBuffer | CsrString;
     challengeCreateFn: (authz: Authorization, keyAuthorization: (challenge:rfc8555.Challenge)=>Promise<string>) => Promise<{recordReq?:any,recordRes?:any,dnsProvider?:any,challenge: rfc8555.Challenge,keyAuthorization:string,httpUploader?:any}>;
@@ -66,6 +75,15 @@ export interface ClientAutoOptions {
     signal?: AbortSignal;
     profile?:string;
     waitDnsDiffuseTime?: number;
+    /**
+     * 要求下单后全部授权已为 valid（预验证）。
+     * 有未通过的授权时立即抛出 AuthorizationNotValidError，不创建任何挑战任务
+     */
+    requireValidAuthorizations?: boolean;
+    /**
+     * 提交签发（finalize）收到 HTTP 429 时在同一订单上重试；不传则 429 立即抛出
+     */
+    finalizeRateLimitRetry?: FinalizeRateLimitRetryOptions;
 }
 
 export class Client {
@@ -216,6 +234,26 @@ export const agents: any;
 
 export class CancelError extends Error {
     constructor(message?: string);
+}
+
+export class AuthorizationNotValidError extends Error {
+    domains: string[];
+    reasons: string[];
+    constructor(domains: string[], reasons?: string[]);
+}
+
+export class FinalizeRateLimitedError extends Error {
+    retries: number;
+    detail?: string;
+    type?: string;
+    constructor(retries: number, detail?: string, cause?: any);
+}
+
+export class AcmeApiError extends Error {
+    status: number;
+    type?: string;
+    detail?: string;
+    constructor(message: string, status: number, type?: string, detail?: string);
 }
 
 export function setLogger(fn: (message: any, ...args: any[]) => void): void;

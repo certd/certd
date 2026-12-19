@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { IsTaskPlugin, pluginGroups, RunStrategy, TaskInput, TaskOutput } from "@certd/pipeline";
 import { CertReader } from "@certd/plugin-lib";
 import type { CustomAcmeProvider } from "@certd/lib-server";
-import { CertApplyPlugin } from "../apply.js";
+import { AWS_ACM_CHECK_RETRY_HELPER, AWS_ACM_PRIVATE_KEY_TYPE_HELPER, AWS_ACM_SSL_PROVIDER_HELPER, CertApplyPlugin, PRE_VALIDATED_CHALLENGE_HELPER } from "../apply.js";
+import { PRE_VALIDATED_CHALLENGE_TYPE } from "../ssl-provider-features.js";
 import { CertApplyBaseConvertPlugin } from "../base-convert.js";
 import type { CertInfo } from "../acme.js";
 import type { EabAccess } from "../../../access/index.js";
@@ -616,7 +617,23 @@ if (localCaInput.sslProvider) {
 }
 if (localCaInput.version) localCaInput.version.show = false;
 const acmeModes = JSON.stringify(ACME_MODES);
-if (localCaInput.challengeType) localCaInput.challengeType.value = "auto";
+  if (localCaInput.challengeType) {
+    localCaInput.challengeType.value = "auto";
+    // 预验证仅适用于 AWS ACM，本地 CA 不提供：去掉继承来的选项与说明条目
+    localCaInput.challengeType.component.options = localCaInput.challengeType.component.options.filter((item: any) => item.value !== PRE_VALIDATED_CHALLENGE_TYPE);
+    localCaInput.challengeType.helper = localCaInput.challengeType.helper.replace(PRE_VALIDATED_CHALLENGE_HELPER, "");
+  }
+  // 本地 CA 不使用 AWS ACM：去掉继承来的说明中的 AWS ACM 条目
+  const awsAcmHelpers: Record<string, string> = {
+    sslProvider: AWS_ACM_SSL_PROVIDER_HELPER,
+    privateKeyType: AWS_ACM_PRIVATE_KEY_TYPE_HELPER,
+    maxCheckRetryCount: AWS_ACM_CHECK_RETRY_HELPER,
+  };
+  for (const [key, line] of Object.entries(awsAcmHelpers)) {
+    if (localCaInput[key]?.helper) {
+      localCaInput[key].helper = localCaInput[key].helper.replace(`\n${line}`, "");
+    }
+  }
 if (localCaInput.challengeType) localCaInput.challengeType.mergeScript = `return {
   show: ctx.compute(({ form }) => ${acmeModes}.includes(form.mode)),
   required: ctx.compute(({ form }) => ${acmeModes}.includes(form.mode)),

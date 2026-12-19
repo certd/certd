@@ -126,6 +126,7 @@ export default defineConfig({
                         {text: "腾讯云密钥获取", link: "/guide/use/tencent/"},
                         {text: "连接windows主机", link: "/guide/use/host/windows.md"},
                         {text: "Google EAB获取", link: "/guide/use/google/"},
+                        {text: "AWS ACM 证书申请", link: "/guide/use/aws-acm/"},
                         {text: "阿里云相关", link: "/guide/use/aliyun/"},
                         {text: "Azure相关", link: "/guide/use/azure/dns.md"},
                         {text: "数据备份", link: "/guide/use/backup/"},

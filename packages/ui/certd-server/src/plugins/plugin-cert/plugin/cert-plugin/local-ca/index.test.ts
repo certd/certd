@@ -332,3 +332,36 @@ describe("CertApplyLocalCa 仅本地ACME凭证", () => {
     assert.equal(provider.extraHeaders, undefined);
   });
 });
+
+describe("CertApplyLocalCa 验证方式不提供预验证", () => {
+  it("本地 CA 的验证方式选项与说明不含预验证，基类证书申请仍提供预验证", async () => {
+    const { CertApplyPlugin } = await import("../apply.js");
+    const { AWS_ACM_LINKS, PRE_VALIDATED_CHALLENGE_TYPE } = await import("../ssl-provider-features.js");
+    const localCaChallengeType = (CertApplyLocalCa as any).define.input.challengeType;
+    const baseChallengeType = (CertApplyPlugin as any).define.input.challengeType;
+
+    const localValues = localCaChallengeType.component.options.map((item: any) => item.value);
+    assert.equal(localValues.includes(PRE_VALIDATED_CHALLENGE_TYPE), false);
+    assert.equal(localValues.includes("auto"), true);
+    assert.doesNotMatch(localCaChallengeType.helper, /预验证|AWS/);
+    assert.equal(localCaChallengeType.helper.includes(AWS_ACM_LINKS.console), false);
+    // 本地 CA 自己的 mergeScript 仍然生效，没有被基类禁用下拉的脚本取代
+    assert.match(localCaChallengeType.mergeScript, /value: "auto"/);
+
+    const baseValues = baseChallengeType.component.options.map((item: any) => item.value);
+    assert.equal(baseValues.includes(PRE_VALIDATED_CHALLENGE_TYPE), true);
+  });
+
+  it("本地 CA 的颁发机构、加密算法与检查重试次数说明不含 AWS ACM 条目，基类仍保留", async () => {
+    const { CertApplyPlugin } = await import("../apply.js");
+    const localInput = (CertApplyLocalCa as any).define.input;
+    const baseInput = (CertApplyPlugin as any).define.input;
+    for (const key of ["sslProvider", "privateKeyType", "maxCheckRetryCount"]) {
+      assert.doesNotMatch(localInput[key].helper, /AWS/, key);
+      assert.match(baseInput[key].helper, /AWS ACM/, key);
+    }
+    // 基类原有的说明条目仍然保留
+    assert.match(localInput.privateKeyType.helper, /RSA 2048 pkcs1/);
+    assert.match(localInput.maxCheckRetryCount.helper, /解析生效速度慢/);
+  });
+});

@@ -1,5 +1,5 @@
 export type CertApplyStepInputPatch = {
-  challengeType?: "auto";
+  challengeType?: "auto" | "pre-validated";
   sslProvider?: string;
   acmeAccountAccessId?: number;
   renewDays?: number;
@@ -21,10 +21,24 @@ function hasInputDefine(inputDefine: Record<string, unknown> | undefined, key: k
   return inputDefine == null || Object.prototype.hasOwnProperty.call(inputDefine, key);
 }
 
+/**
+ * 验证方式只写入提供该取值的步骤：例如本地 CA 的选项副本不含预验证，写入后每次运行都会被服务端拒绝
+ */
+function isChallengeTypeOffered(inputDefine: Record<string, unknown> | undefined, challengeType: string) {
+  const options = (inputDefine?.challengeType as any)?.component?.options;
+  if (!Array.isArray(options)) {
+    return true;
+  }
+  return options.some((item: any) => item?.value === challengeType);
+}
+
 function applyPatchFields(target: Record<string, unknown>, patch: CertApplyStepInputPatch, inputDefine: Record<string, unknown> | undefined, fields: (keyof CertApplyStepInputPatch)[]) {
   let changed = false;
   for (const field of fields) {
     if (!hasPatchValue(patch, field) || !hasInputDefine(inputDefine, field)) {
+      continue;
+    }
+    if (field === "challengeType" && !isChallengeTypeOffered(inputDefine, patch.challengeType)) {
       continue;
     }
     target[field] = patch[field];

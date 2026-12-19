@@ -101,6 +101,18 @@ export type CustomAcmeProvider = {
   [key: string]: any;
 };
 
+/**
+ * 内置颁发机构 AWS ACM：每个 ACME 端点有独立的 Directory URL，由用户填写在 ACME 账号授权上，
+ * 因此这里不配置 directoryUrl。已升级实例通过一次性自动修复补入该条目，内容以此定义为准。
+ */
+export const AWS_ACM_BUILTIN_PROVIDER: CustomAcmeProvider = {
+  sslProvider: "awsacm",
+  title: "AWS ACM",
+  directoryUrl: "",
+  needEAB: true,
+  builtIn: true,
+};
+
 export class SysPrivateSettings extends BaseSettings {
   static __title__ = "系统私有设置";
   static __access__ = "private";
@@ -145,6 +157,7 @@ export class SysPrivateSettings extends BaseSettings {
     { sslProvider: "zerossl", title: "ZeroSSL", directoryUrl: "", needEAB: true, builtIn: true },
     { sslProvider: "litessl", title: "Litessl", directoryUrl: "", needEAB: true, builtIn: true },
     { sslProvider: "sslcom", title: "SSL.com", directoryUrl: "", needEAB: true, builtIn: true },
+    { ...AWS_ACM_BUILTIN_PROVIDER },
     { sslProvider: "letsencrypt_staging", title: "Let's Encrypt测试环境(只能生成测试证书)", directoryUrl: "", needEAB: false, builtIn: true },
   ];
 

@@ -3,6 +3,7 @@
  * ACME API client
  */
 import  * as util  from './util.js';
+import { AcmeApiError } from './error.js';
 
 /**
  * AcmeApi
@@ -66,7 +67,8 @@ class AcmeApi {
         const resp = await this.http.signedRequest(url, payload, { kid, includeExternalAccountBinding });
 
         if (validStatusCodes.length && (validStatusCodes.indexOf(resp.status) === -1)) {
-            throw new Error(util.formatResponseError(resp));
+            const problem = resp.data?.error || resp.data || {};
+            throw new AcmeApiError(util.formatResponseError(resp), resp.status, problem.type, problem.detail);
         }
 
         return resp;
