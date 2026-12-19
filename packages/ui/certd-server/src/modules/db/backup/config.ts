@@ -21,7 +21,16 @@ export type DbBackupDumpOptions = {
 };
 
 export function getDbBackupFileKind(type: DbBackupType) {
-  return type;
+  if (type === "sqlite") {
+    return "SQLite";
+  }
+  if (type === "mysql") {
+    return "MySQL";
+  }
+  if (type === "mariadb") {
+    return "MariaDB";
+  }
+  return "PostgreSQL";
 }
 
 export function resolveDbBackupType(rawType: unknown): DbBackupType {

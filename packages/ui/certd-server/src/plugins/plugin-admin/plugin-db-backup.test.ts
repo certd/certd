@@ -77,7 +77,7 @@ describe("DBBackupPlugin", () => {
     Object.assign(plugin, {
       backupMode: "local",
       backupDir: path.join(workDir, "out"),
-      filePrefix: "db_backup",
+      filePrefix: "Certd_db_backup",
       withUpload: false,
       retainDays: 0,
     });
@@ -109,7 +109,7 @@ describe("DBBackupPlugin", () => {
 
   it("rejects non-integer retention days", async () => {
     const { plugin } = await loadPlugin();
-    Object.assign(plugin, { filePrefix: "db_backup", retainDays: "1; touch /tmp/no", backupMode: "ssh" });
+    Object.assign(plugin, { filePrefix: "Certd_db_backup", retainDays: "1; touch /tmp/no", backupMode: "ssh" });
 
     await assert.rejects(() => plugin.execute(), /保留天数必须是非负整数/);
   });
@@ -130,15 +130,15 @@ describe("DBBackupPlugin", () => {
 
     assert.equal(dumpCalls.length, 1);
     assert.equal(dumpCalls[0].config.type, "mysql");
-    assert.match(dumpCalls[0].outputPath, /db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_mysql\.sql$/);
+    assert.match(dumpCalls[0].outputPath, /Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_MySQL\.sql$/);
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
-    assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_mysql\.zip$/);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_MySQL\.zip$/);
     const zip = await JSZip.loadAsync(await fs.promises.readFile(path.join(plugin.backupDir, files[0])));
     const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
     assert.equal(entries.length, 2);
     assert.ok(entries.includes("manifest.json"));
-    assert.ok(entries.some(name => /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_mysql\.sql$/.test(name)));
+    assert.ok(entries.some(name => /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_MySQL\.sql$/.test(name)));
   });
 
   it("支持 PostgreSQL 与 SQLite 统一 ZIP 备份文件", async () => {
@@ -155,24 +155,24 @@ describe("DBBackupPlugin", () => {
     configureLocalBackup(pg.plugin);
     await pg.plugin.execute();
     const pgFiles = await fs.promises.readdir(pg.plugin.backupDir);
-    assert.match(pgFiles[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_postgres\.zip$/);
+    assert.match(pgFiles[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_PostgreSQL\.zip$/);
     const pgZip = await JSZip.loadAsync(await fs.promises.readFile(path.join(pg.plugin.backupDir, pgFiles[0])));
     const pgEntries = Object.keys(pgZip.files).filter(name => !pgZip.files[name].dir);
     assert.equal(pgEntries.length, 2);
     assert.ok(pgEntries.includes("manifest.json"));
-    assert.ok(pgEntries.some(name => /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_postgres\.sql$/.test(name)));
+    assert.ok(pgEntries.some(name => /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_PostgreSQL\.sql$/.test(name)));
 
     await fs.promises.rm(pg.plugin.backupDir, { recursive: true, force: true });
     const sqlite = await loadPlugin();
     configureLocalBackup(sqlite.plugin);
     await sqlite.plugin.execute();
     const sqliteFiles = await fs.promises.readdir(sqlite.plugin.backupDir);
-    assert.match(sqliteFiles[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_sqlite\.zip$/);
+    assert.match(sqliteFiles[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_SQLite\.zip$/);
     const sqliteZip = await JSZip.loadAsync(await fs.promises.readFile(path.join(sqlite.plugin.backupDir, sqliteFiles[0])));
     const sqliteEntries = Object.keys(sqliteZip.files).filter(name => !sqliteZip.files[name].dir);
     assert.equal(sqliteEntries.length, 2);
     assert.ok(sqliteEntries.includes("manifest.json"));
-    assert.ok(sqliteEntries.some(name => /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_sqlite\.sqlite$/.test(name)));
+    assert.ok(sqliteEntries.some(name => /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_SQLite\.sqlite$/.test(name)));
   });
 
   it("设置ZIP密码后只保存WinZip AES-256加密的 zip 文件并可输入密码验证", async () => {
@@ -186,7 +186,7 @@ describe("DBBackupPlugin", () => {
 
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
-    assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_postgres\.zip$/);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_PostgreSQL\.zip$/);
     const zipPath = path.join(plugin.backupDir, files[0]);
     const manifest = await verifyBackupZip(zipPath, { password });
     assert.equal(manifest.database_type, "postgres");
@@ -208,7 +208,7 @@ describe("DBBackupPlugin", () => {
 
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
-    assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_mysql\.zip\.enc$/);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_MySQL\.zip\.enc$/);
     const encPath = path.join(plugin.backupDir, files[0]);
     const decPath = path.join(workDir, "decrypted.zip");
     await decryptBackupArchive({ inputPath: encPath, outputPath: decPath, privateKey: keyPair.privateKey });
@@ -252,8 +252,8 @@ describe("DBBackupPlugin", () => {
     const outDir = plugin.backupDir;
     await fs.promises.mkdir(outDir, { recursive: true });
     const oldDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    const oldBackup = path.join(outDir, "db_backup_20200101_000000_sqlite.zip");
-    const oldEncBackup = path.join(outDir, "db_backup_20200101_000001_pg.zip.enc");
+    const oldBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_SQLite.zip");
+    const oldEncBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_MySQL.zip.enc");
     const oldOther = path.join(outDir, "unrelated.txt");
     await fs.promises.writeFile(oldBackup, "old");
     await fs.promises.writeFile(oldEncBackup, "old-enc");
@@ -264,11 +264,11 @@ describe("DBBackupPlugin", () => {
 
     const source = path.join(workDir, "new.zip");
     await fs.promises.writeFile(source, "new");
-    await (plugin as any).localBackup(source, outDir, path.join(outDir, "db_backup_20261219_000000_postgres.zip"));
+    await (plugin as any).localBackup(source, outDir, path.join(outDir, "Certd_db_backup_20261219_v1.48.0_PostgreSQL.zip"));
 
     assert.equal(fs.existsSync(oldBackup), false);
     assert.equal(fs.existsSync(oldEncBackup), false);
     assert.equal(fs.existsSync(oldOther), true);
-    assert.equal(fs.existsSync(path.join(outDir, "db_backup_20261219_000000_postgres.zip")), true);
+    assert.equal(fs.existsSync(path.join(outDir, "Certd_db_backup_20261219_v1.48.0_PostgreSQL.zip")), true);
   });
 });

@@ -3,12 +3,12 @@ import fs from "fs";
 import path from "path";
 import dayjs from "dayjs";
 import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
-import crypto from "node:crypto";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
 import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, getDbBackupFileKind, hashFile, withTempDir } from "../../modules/db/backup/index.js";
+import { getVersion } from "../../utils/version.js";
 const defaultBackupDir = "certd_backup";
-const defaultFilePrefix = "db_backup";
+const defaultFilePrefix = "Certd_db_backup";
 
 @IsTaskPlugin({
   name: "DBBackupPlugin",
@@ -200,9 +200,10 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const dbConfig = await this.getDbBackupConfig();
     this.logger.info(`开始备份数据库，当前数据库类型：${dbConfig.type}`);
     const dbKind = getDbBackupFileKind(dbConfig.type);
-    const timestamp = dayjs().format("YYYYMMDD_HHmmss_SSS");
-    const randomSuffix = crypto.randomBytes(2).toString("hex");
-    const backupBaseName = `${this.filePrefix}_${timestamp}_${randomSuffix}_${dbKind}`;
+    const certdVersion = await getVersion();
+    const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
+    const dateLabel = dayjs().format("YYYYMMDD");
+    const backupBaseName = `${this.filePrefix}_${dateLabel}_${versionLabel}_${dbKind}`;
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
     const dbZipFilename = `${backupBaseName}.zip`;
 
