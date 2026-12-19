@@ -4,22 +4,18 @@ import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
-const HEADER_MAGIC = Buffer.from("CDBKENC1", "ascii");
-const HEADER_LENGTH = 40;
-const SALT_LENGTH = 16;
+const HEADER_MAGIC = Buffer.from("CDBKKEY1", "ascii");
+const HEADER_FIXED_LENGTH = 28;
 const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
-const SCRYPT_N = 32768;
-const SCRYPT_R = 8;
-const SCRYPT_P = 1;
-const SCRYPT_MAXMEM = 64 * 1024 * 1024;
+const MAX_WRAPPED_KEY_LENGTH = 16 * 1024;
 
 function usage() {
   console.error(
     "用法:\n" +
-      "  node scripts/decrypt-db-backup.mjs --input backup.zip.enc --output backup.zip --password '密码'\n" +
-      "  node scripts/decrypt-db-backup.mjs --input backup.zip.enc --output backup.zip --key '<64位hex或Base64密钥>'\n" +
-      "可选 --password-file <文件> / --key-file <文件> 避免在命令行暴露密钥"
+      "  node scripts/decrypt-db-backup.mjs --input backup.zip.enc --output backup.zip --private-key-file private.key\n" +
+      "  node scripts/decrypt-db-backup.mjs --input backup.zip.enc --output backup.zip --private-key '<PEM私钥>'\n" +
+      "可选 --private-key-passphrase-file <文件> 或 --private-key-passphrase <口令>"
   );
   process.exit(1);
 }
@@ -47,33 +43,6 @@ function parseArgs(argv) {
   return args;
 }
 
-function parseKey(key) {
-  const trimmed = key.trim();
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-    return Buffer.from(trimmed, "hex");
-  }
-  const normalized = trimmed.replaceAll("-", "+").replaceAll("_", "/");
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
-    const buffer = Buffer.from(normalized, "base64");
-    if (buffer.length === 32) {
-      return buffer;
-    }
-  }
-  throw new Error("加密密钥格式无效：需要32字节Hex或Base64密钥");
-}
-
-function derivePasswordKey(password, salt) {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, 32, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, maxmem: SCRYPT_MAXMEM }, (error, key) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve(key);
-      }
-    });
-  });
-}
-
 async function readExact(handle, buffer, length, position) {
   let offset = 0;
   while (offset < length) {
@@ -85,61 +54,80 @@ async function readExact(handle, buffer, length, position) {
   }
 }
 
+function loadPrivateKey(value, passphrase) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error("RSA私钥不能为空");
+  }
+  const pem = trimmed.includes("-----BEGIN") ? trimmed : fs.readFileSync(trimmed, "utf8");
+  const key = crypto.createPrivateKey({ key: pem, passphrase });
+  if (key.asymmetricKeyType !== "rsa") {
+    throw new Error("仅支持RSA私钥");
+  }
+  return key;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  let password = args.password;
-  let key = args.key;
-  if (args["password-file"]) {
-    password = fs.readFileSync(args["password-file"], "utf8").replace(/\r?\n$/, "");
+  let privateKey = args["private-key"];
+  if (args["private-key-file"]) {
+    privateKey = fs.readFileSync(args["private-key-file"], "utf8");
   }
-  if (args["key-file"]) {
-    key = fs.readFileSync(args["key-file"], "utf8").trim();
+  if (!privateKey) {
+    throw new Error("请提供 --private-key-file 或 --private-key");
   }
-  if ((password && key) || (!password && !key)) {
-    throw new Error("必须且只能提供密码或密钥其中一种");
+  let passphrase = args["private-key-passphrase"];
+  if (args["private-key-passphrase-file"]) {
+    passphrase = fs.readFileSync(args["private-key-passphrase-file"], "utf8").replace(/\r?\n$/, "");
   }
   const handle = await fs.promises.open(args.input, "r");
   let fileSize;
-  let header;
+  let headerFixed;
+  let wrappedKey;
   let tag;
   try {
     const stat = await handle.stat();
     fileSize = stat.size;
-    if (fileSize < HEADER_LENGTH + TAG_LENGTH) {
+    if (fileSize < HEADER_FIXED_LENGTH + TAG_LENGTH) {
       throw new Error("备份加密文件长度无效，可能已被截断");
     }
-    header = Buffer.alloc(HEADER_LENGTH);
-    await readExact(handle, header, HEADER_LENGTH, 0);
+    headerFixed = Buffer.alloc(HEADER_FIXED_LENGTH);
+    await readExact(handle, headerFixed, HEADER_FIXED_LENGTH, 0);
+    if (!headerFixed.subarray(0, 8).equals(HEADER_MAGIC) || headerFixed.readUInt8(8) !== 1 || headerFixed.readUInt8(9) !== 1 || headerFixed.readUInt8(10) !== 1) {
+      throw new Error("备份加密文件格式无效或版本不支持");
+    }
+    const wrappedKeyLength = headerFixed.readUInt32LE(12);
+    if (wrappedKeyLength <= 0 || wrappedKeyLength > MAX_WRAPPED_KEY_LENGTH) {
+      throw new Error("备份加密文件头损坏：封装密钥长度无效");
+    }
+    const headerLength = HEADER_FIXED_LENGTH + wrappedKeyLength;
+    if (fileSize < headerLength + TAG_LENGTH) {
+      throw new Error("备份加密文件已截断");
+    }
+    wrappedKey = Buffer.alloc(wrappedKeyLength);
+    await readExact(handle, wrappedKey, wrappedKeyLength, HEADER_FIXED_LENGTH);
     tag = Buffer.alloc(TAG_LENGTH);
     await readExact(handle, tag, TAG_LENGTH, fileSize - TAG_LENGTH);
   } finally {
     await handle.close();
   }
-  if (!header.subarray(0, 8).equals(HEADER_MAGIC) || header.readUInt8(8) !== 1 || header.readUInt8(9) !== 1) {
-    throw new Error("备份加密文件格式无效或版本不支持");
-  }
-  const kdfId = header.readUInt8(10);
-  const salt = header.subarray(12, 12 + SALT_LENGTH);
-  const iv = header.subarray(28, 28 + IV_LENGTH);
+  const key = loadPrivateKey(privateKey, passphrase);
   let dataKey;
-  if (kdfId === 1) {
-    if (!password) {
-      throw new Error("该备份使用密码加密，请提供 --password 或 --password-file");
-    }
-    dataKey = await derivePasswordKey(password, salt);
-  } else if (kdfId === 2) {
-    if (!key) {
-      throw new Error("该备份使用密钥加密，请提供 --key 或 --key-file");
-    }
-    dataKey = parseKey(key);
-  } else {
-    throw new Error(`不支持的密钥派生方式：${kdfId}`);
+  try {
+    dataKey = crypto.privateDecrypt(
+      { key, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+      wrappedKey
+    );
+  } catch (e) {
+    throw new Error("备份文件解密失败：私钥不匹配或文件已损坏");
   }
-  const ciphertextLength = fileSize - HEADER_LENGTH - TAG_LENGTH;
+  const header = Buffer.concat([headerFixed, wrappedKey]);
+  const iv = headerFixed.subarray(16, 16 + IV_LENGTH);
+  const ciphertextLength = fileSize - header.length - TAG_LENGTH;
   const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
   decipher.setAAD(header);
   decipher.setAuthTag(tag);
-  const input = ciphertextLength > 0 ? fs.createReadStream(args.input, { start: HEADER_LENGTH, end: fileSize - TAG_LENGTH - 1 }) : Readable.from([]);
+  const input = ciphertextLength > 0 ? fs.createReadStream(args.input, { start: header.length, end: fileSize - TAG_LENGTH - 1 }) : Readable.from([]);
   const output = fs.createWriteStream(args.output, { flags: "w", mode: 0o600 });
   try {
     await pipeline(input, decipher, output);
@@ -147,7 +135,7 @@ async function main() {
   } catch (e) {
     output.destroy();
     await fs.promises.rm(args.output, { force: true }).catch(() => undefined);
-    throw new Error("备份文件解密失败：密码/密钥错误或文件已损坏");
+    throw new Error("备份文件解密失败：私钥错误或文件已损坏");
   }
   console.log(`解密完成：${args.output}`);
 }

@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import JSZip from "jszip";
 import type { DbBackupConfig } from "./backup/index.js";
-import { createBackupArchive, createDatabaseDump, decryptBackupArchive, encryptBackupArchive, withTempDir } from "./backup/index.js";
+import { createBackupArchive, createDatabaseDump, decryptBackupArchive, encryptBackupArchive, extractBackupZipEntry, verifyBackupZip, withTempDir } from "./backup/index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
 
@@ -103,13 +103,36 @@ async function verifyArchiveAndExtract(opts: { dumpPath: string; dumpFilename: s
   return { manifest, dumpBuffer };
 }
 
-async function verifyAuthenticatedArchive(opts: {
+async function verifyZipPasswordArchive(opts: {
   tempDir: string;
   dumpPath: string;
   dumpFilename: string;
   dbType: DbBackupConfig["type"];
-  password?: string;
-  key?: string;
+  password: string;
+}) {
+  const zipPath = path.join(opts.tempDir, `zip-password-${crypto.randomBytes(4).toString("hex")}.zip`);
+  await createBackupArchive({
+    dumpPath: opts.dumpPath,
+    dumpFilename: opts.dumpFilename,
+    dbType: opts.dbType,
+    outputZipPath: zipPath,
+    withUpload: false,
+    zipPassword: opts.password,
+    logger,
+  });
+  const manifest = await verifyBackupZip(zipPath, { password: opts.password });
+  assert.equal(manifest.database_type, opts.dbType);
+  const extracted = await extractBackupZipEntry(zipPath, opts.dumpFilename, { password: opts.password });
+  return extracted.data;
+}
+
+async function verifyRsaPublicKeyArchive(opts: {
+  tempDir: string;
+  dumpPath: string;
+  dumpFilename: string;
+  dbType: DbBackupConfig["type"];
+  publicKey: string;
+  privateKey: string;
 }) {
   const plainZipPath = path.join(opts.tempDir, `plain-${crypto.randomBytes(4).toString("hex")}.zip`);
   const encryptedPath = path.join(opts.tempDir, `backup-${crypto.randomBytes(4).toString("hex")}.zip.enc`);
@@ -125,17 +148,15 @@ async function verifyAuthenticatedArchive(opts: {
   const encrypted = await encryptBackupArchive({
     inputPath: plainZipPath,
     outputPath: encryptedPath,
-    password: opts.password,
-    key: opts.key,
+    publicKey: opts.publicKey,
     logger,
   });
-  assert.equal(encrypted.algorithm, "aes-256-gcm");
-  assert.equal((await fs.promises.readFile(encryptedPath)).subarray(0, 8).toString(), "CDBKENC1");
+  assert.equal(encrypted.algorithm, "rsa-oaep-sha256+aes-256-gcm");
+  assert.equal((await fs.promises.readFile(encryptedPath)).subarray(0, 8).toString(), "CDBKKEY1");
   await decryptBackupArchive({
     inputPath: encryptedPath,
     outputPath: decryptedZipPath,
-    password: opts.password,
-    key: opts.key,
+    privateKey: opts.privateKey,
   });
   const { dumpBuffer } = await readAndVerifyZip(decryptedZipPath, opts.dumpFilename, opts.dbType);
   return dumpBuffer;
@@ -250,7 +271,7 @@ describe("database backup real database integration", () => {
     : null;
   const describeMysql = mysqlConfig ? describe : describe.skip;
   describeMysql("MySQL 真实导出、加密、校验和恢复", () => {
-    it("导出后可校验 manifest，支持AES-256-GCM密码/密钥认证加密并恢复数据", async () => {
+    it("导出后可校验 manifest，支持ZIP AES-256密码和RSA公钥加密并恢复数据", async () => {
       await withTempDir("db-backup-mysql-it-", async tempDir => {
         const config = mysqlConfig as DbBackupConfig;
         const table = `certd_backup_it_${process.pid}`;
@@ -305,7 +326,7 @@ describe("database backup real database integration", () => {
           assert.match(sqlText, /特殊字符/);
           await restoreAndVerify(dumpBuffer);
 
-          const passwordDump = await verifyAuthenticatedArchive({
+          const passwordDump = await verifyZipPasswordArchive({
             tempDir,
             dumpPath: finalDumpPath,
             dumpFilename,
@@ -315,12 +336,18 @@ describe("database backup real database integration", () => {
           assert.deepEqual(passwordDump, dumpBuffer);
           await restoreAndVerify(passwordDump);
 
-          const keyDump = await verifyAuthenticatedArchive({
+          const keyPair = crypto.generateKeyPairSync("rsa", {
+            modulusLength: 2048,
+            publicKeyEncoding: { type: "spki", format: "pem" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+          });
+          const keyDump = await verifyRsaPublicKeyArchive({
             tempDir,
             dumpPath: finalDumpPath,
             dumpFilename,
             dbType: "mysql",
-            key: crypto.randomBytes(32).toString("hex"),
+            publicKey: keyPair.publicKey,
+            privateKey: keyPair.privateKey,
           });
           assert.deepEqual(keyDump, dumpBuffer);
           await restoreAndVerify(keyDump);
@@ -415,7 +442,7 @@ describe("database backup real database integration", () => {
     : null;
   const describePg = pgConfig ? describe : describe.skip;
   describePg("PostgreSQL 真实导出、加密、校验和恢复", () => {
-    it("导出后可校验 manifest，支持AES-256-GCM密码/密钥认证加密并恢复数据", async () => {
+    it("导出后可校验 manifest，支持ZIP AES-256密码和RSA公钥加密并恢复数据", async () => {
       await withTempDir("db-backup-pg-it-", async tempDir => {
         const config = pgConfig as DbBackupConfig;
         const table = `certd_backup_it_${process.pid}`;
@@ -468,7 +495,7 @@ describe("database backup real database integration", () => {
           assert.match(sqlText, /特殊字符/);
           await restoreAndVerify(dumpBuffer, 1);
 
-          const passwordDump = await verifyAuthenticatedArchive({
+          const passwordDump = await verifyZipPasswordArchive({
             tempDir,
             dumpPath: finalDumpPath,
             dumpFilename,
@@ -478,12 +505,18 @@ describe("database backup real database integration", () => {
           assert.deepEqual(passwordDump, dumpBuffer);
           await restoreAndVerify(passwordDump, 2);
 
-          const keyDump = await verifyAuthenticatedArchive({
+          const keyPair = crypto.generateKeyPairSync("rsa", {
+            modulusLength: 2048,
+            publicKeyEncoding: { type: "spki", format: "pem" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+          });
+          const keyDump = await verifyRsaPublicKeyArchive({
             tempDir,
             dumpPath: finalDumpPath,
             dumpFilename,
             dbType: "postgres",
-            key: crypto.randomBytes(32).toString("hex"),
+            publicKey: keyPair.publicKey,
+            privateKey: keyPair.privateKey,
           });
           assert.deepEqual(keyDump, dumpBuffer);
           await restoreAndVerify(keyDump, 3);

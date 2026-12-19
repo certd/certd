@@ -14,8 +14,8 @@ const defaultFilePrefix = "db_backup";
   name: "DBBackupPlugin",
   title: "数据库备份",
   icon: "lucide:database-backup",
-  desc: "【仅管理员可用】自动识别当前数据库（SQLite/MySQL/PostgreSQL）并备份，支持AES-256-GCM认证加密",
-  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Automatically detect and back up the current database (SQLite/MySQL/PostgreSQL), with AES-256-GCM authenticated encryption." } },
+  desc: "【仅管理员可用】自动识别当前数据库（SQLite/MySQL/PostgreSQL）并备份，支持ZIP AES-256密码和RSA公钥加密",
+  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Automatically detect and back up the current database (SQLite/MySQL/PostgreSQL), with AES-256 ZIP password or RSA public-key encryption." } },
   group: pluginGroups.admin.key,
   showRunStrategy: true,
   default: {
@@ -143,25 +143,26 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   withUpload = true;
 
   @TaskInput({
-    title: "备份加密密码（AES-256-GCM）",
+    title: "ZIP密码（AES-256）",
     component: {
       name: "input-password",
       vModel: "value",
       placeholder: "留空则不启用",
     },
-    helper: "使用 scrypt 派生密钥并进行 AES-256-GCM 认证加密，输出 .zip.enc；这是对称口令加密，不是RSA公钥加密；忘记密码无法恢复",
+    helper: "标准 WinZip AES-256 加密ZIP，输出仍为 .zip，可在 Windows/普通系统使用支持AES-256 ZIP的解压工具（如7-Zip、WinRAR等）直接输入密码解压；忘记密码无法恢复",
     required: false,
   })
   backupPassword = "";
 
   @TaskInput({
-    title: "备份加密密钥（AES-256-GCM，高等级）",
+    title: "RSA公钥加密（高等级，公钥加密/私钥解密）",
     component: {
-      name: "input-password",
+      name: "a-textarea",
       vModel: "value",
-      placeholder: "32字节Hex或Base64密钥",
+      rows: 4,
+      placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径",
     },
-    helper: "直接使用32字节密钥（64位hex或Base64，可用 openssl rand -hex 32 生成）进行 AES-256-GCM 认证加密，输出 .zip.enc；与加密密码只能填写一个",
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 .zip.enc；备份端只保存公钥，恢复时使用对应私钥解密；可用 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 生成密钥对；与ZIP密码只能填写一个",
     required: false,
   })
   backupKey = "";
@@ -184,13 +185,10 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     if (this.backupPassword) {
       this.registerSecret(this.backupPassword);
     }
-    if (this.backupKey) {
-      this.registerSecret(this.backupKey);
-    }
     this.checkAdmin();
 
     if (this.backupPassword && this.backupKey) {
-      throw new Error("备份加密密码和加密密钥只能填写一个，请选择其中一种加密方式");
+      throw new Error("ZIP密码和RSA公钥加密只能填写一个，请选择其中一种加密方式");
     }
     if (!/^[A-Za-z0-9._-]+$/.test(this.filePrefix || defaultFilePrefix)) {
       throw new Error("备份文件前缀格式无效");
@@ -226,26 +224,29 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         outputZipPath: dbZipPath,
         uploadDir: path.resolve("data", "upload"),
         withUpload: this.withUpload,
+        zipPassword: this.backupPassword || undefined,
         logger: this.logger,
       });
+      if (this.backupPassword) {
+        this.logger.info("数据库备份ZIP已启用AES-256密码保护");
+      }
       this.logger.info(`数据库文件压缩完成:${dbZipPath}，sha256:${archive.zipSha256}`);
 
       let backupLocalPath = dbZipPath;
       let backupFilename = dbZipFilename;
-      if (this.backupPassword || this.backupKey) {
+      if (this.backupKey) {
         backupFilename = `${dbZipFilename}.enc`;
         const encryptedPath = path.resolve(tempDir, backupFilename);
         const encryption = await encryptBackupArchive({
           inputPath: dbZipPath,
           outputPath: encryptedPath,
-          password: this.backupPassword || undefined,
-          key: this.backupKey || undefined,
+          publicKey: this.backupKey,
           logger: this.logger,
           signal: this.ctx?.signal,
         });
         await fs.promises.rm(dbZipPath, { force: true });
         backupLocalPath = encryptedPath;
-        this.logger.info(`数据库备份文件已认证加密:${encryptedPath}，sha256:${encryption.sha256}`);
+        this.logger.info(`数据库备份文件已使用RSA公钥加密:${encryptedPath}，sha256:${encryption.sha256}`);
       }
 
       this.logger.info("开始备份，当前备份方式：", this.backupMode);

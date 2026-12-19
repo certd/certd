@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import zlib from "node:zlib";
 import crypto from "node:crypto";
-import { Readable, Writable } from "node:stream";
+import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Crc32 } from "./crc32.js";
+import { deriveWinZipAes256Keys, WinZipAesCtrTransform } from "./winzip-aes.js";
 
 type CentralEntry = {
   name: string;
@@ -13,6 +14,7 @@ type CentralEntry = {
   compressedSize: number;
   uncompressedSize: number;
   localOffset: number;
+  extra: Buffer;
 };
 
 async function readExact(handle: fs.promises.FileHandle, buffer: Buffer, length: number, position: number) {
@@ -82,6 +84,7 @@ async function readCentralEntries(filePath: string): Promise<{ entries: CentralE
         throw new Error("备份ZIP文件损坏：中央目录条目越界");
       }
       const name = centralDir.subarray(offset + 46, offset + 46 + nameLength).toString("utf8");
+      const extra = centralDir.subarray(offset + 46 + nameLength, offset + 46 + nameLength + extraLength);
       entries.push({
         name,
         flags,
@@ -90,6 +93,7 @@ async function readCentralEntries(filePath: string): Promise<{ entries: CentralE
         compressedSize,
         uncompressedSize,
         localOffset,
+        extra: Buffer.from(extra),
       });
       offset = entryEnd;
     }
@@ -117,75 +121,155 @@ async function getEntryDataStart(handle: fs.promises.FileHandle, entry: CentralE
   return dataStart;
 }
 
-async function readEntryBuffer(filePath: string, handle: fs.promises.FileHandle, entry: CentralEntry, fileSize: number, maxBytes?: number) {
-  if (entry.flags & 0x0001) {
-    throw new Error(`备份ZIP不支持已加密条目验证（${entry.name}）`);
+function parseWinZipAesExtra(extra: Buffer): { actualMethod: number } | null {
+  let offset = 0;
+  while (offset + 4 <= extra.length) {
+    const id = extra.readUInt16LE(offset);
+    const size = extra.readUInt16LE(offset + 2);
+    if (offset + 4 + size > extra.length) {
+      break;
+    }
+    if (id === 0x9901) {
+      if (size < 7) {
+        throw new Error("备份ZIP中的AES加密扩展信息损坏");
+      }
+      const version = extra.readUInt16LE(offset + 4);
+      const vendor = extra.subarray(offset + 6, offset + 8).toString("ascii");
+      const strength = extra.readUInt8(offset + 8);
+      const actualMethod = extra.readUInt16LE(offset + 9);
+      if (vendor !== "AE" || version !== 2 || strength !== 3) {
+        throw new Error("不支持的AES ZIP加密参数，仅支持WinZip AES-256 AE-2");
+      }
+      return { actualMethod };
+    }
+    offset += 4 + size;
   }
-  if (maxBytes !== undefined && entry.uncompressedSize > maxBytes) {
-    throw new Error(`备份ZIP条目过大（${entry.name}）`);
-  }
-  const dataStart = await getEntryDataStart(handle, entry, fileSize);
-  const compressed = Buffer.alloc(entry.compressedSize);
-  if (entry.compressedSize > 0) {
-    await readExact(handle, compressed, entry.compressedSize, dataStart);
-  }
-  let data: Buffer;
-  if (entry.method === 8) {
-    data = zlib.inflateRawSync(compressed);
-  } else if (entry.method === 0) {
-    data = compressed;
-  } else {
-    throw new Error(`备份ZIP使用不支持的压缩方式（${entry.name}）`);
-  }
-  if (data.length !== entry.uncompressedSize) {
-    throw new Error(`备份ZIP条目大小校验失败（${entry.name}）`);
-  }
-  const crc = new Crc32();
-  crc.update(data);
-  if (crc.digest() !== entry.crc32) {
-    throw new Error(`备份ZIP条目CRC校验失败（${entry.name}）`);
-  }
-  return data;
+  return null;
 }
 
-async function verifyEntryStream(filePath: string, handle: fs.promises.FileHandle, entry: CentralEntry, fileSize: number) {
-  if (entry.flags & 0x0001) {
-    throw new Error(`备份ZIP不支持已加密条目验证（${entry.name}）`);
-  }
+async function processEntry(
+  filePath: string,
+  handle: fs.promises.FileHandle,
+  entry: CentralEntry,
+  fileSize: number,
+  opts: { password?: string; maxBytes?: number }
+): Promise<{ size: number; sha256: string; crc32?: number; data?: Buffer }> {
   const dataStart = await getEntryDataStart(handle, entry, fileSize);
+  const isAes = entry.method === 99;
+  if (!isAes && entry.flags & 0x0001) {
+    throw new Error(`备份ZIP使用了不支持的加密格式（${entry.name}）`);
+  }
+  if (!isAes && entry.method !== 0 && entry.method !== 8) {
+    throw new Error(`备份ZIP使用了不支持的压缩方式（${entry.name}）`);
+  }
+  if (opts.maxBytes !== undefined && entry.uncompressedSize > opts.maxBytes) {
+    throw new Error(`备份ZIP条目过大（${entry.name}）`);
+  }
+
   const hash = crypto.createHash("sha256");
   const crc = new Crc32();
   let size = 0;
+  const collected: Buffer[] = [];
   const sink = new Writable({
     write(chunk, encoding, callback) {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buffer.length;
       hash.update(buffer);
       crc.update(buffer);
+      if (opts.maxBytes !== undefined) {
+        if (size > opts.maxBytes) {
+          callback(new Error(`备份ZIP条目过大（${entry.name}）`));
+          return;
+        }
+        collected.push(buffer);
+      }
       callback();
     },
   });
-  const compressedStream =
-    entry.compressedSize > 0 ? fs.createReadStream(filePath, { start: dataStart, end: dataStart + entry.compressedSize - 1 }) : Readable.from([]);
-  try {
-    if (entry.method === 8) {
-      await pipeline(compressedStream, zlib.createInflateRaw(), sink);
-    } else if (entry.method === 0) {
-      await pipeline(compressedStream, sink);
-    } else {
-      throw new Error(`不支持的压缩方式：${entry.method}`);
+
+  if (isAes) {
+    const aesInfo = parseWinZipAesExtra(entry.extra);
+    if (!aesInfo) {
+      throw new Error(`备份ZIP缺少AES加密扩展信息（${entry.name}）`);
     }
-  } catch (e) {
-    throw new Error(`备份ZIP条目解压校验失败（${entry.name}）：${(e as Error).message}`);
+    if (!opts.password) {
+      throw new Error("备份ZIP已使用密码加密，请提供ZIP密码");
+    }
+    if (entry.compressedSize < 28) {
+      throw new Error(`备份ZIP加密条目数据损坏（${entry.name}）`);
+    }
+    const salt = Buffer.alloc(16);
+    const verifier = Buffer.alloc(2);
+    const authCode = Buffer.alloc(10);
+    await readExact(handle, salt, 16, dataStart);
+    await readExact(handle, verifier, 2, dataStart + 16);
+    await readExact(handle, authCode, 10, dataStart + entry.compressedSize - 10);
+    const keys = deriveWinZipAes256Keys(opts.password, salt);
+    if (!keys.passwordVerifier.equals(verifier)) {
+      throw new Error(`备份ZIP密码错误或认证失败（${entry.name}）`);
+    }
+    const ciphertextLength = entry.compressedSize - 28;
+    const ciphertextStream =
+      ciphertextLength > 0
+        ? fs.createReadStream(filePath, { start: dataStart + 18, end: dataStart + entry.compressedSize - 11 })
+        : Readable.from([]);
+    const hmac = crypto.createHmac("sha1", keys.authenticationKey);
+    const hmacTransform = new Transform({
+      transform(chunk, encoding, callback) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        hmac.update(buffer);
+        callback(null, buffer);
+      },
+    });
+    const ctr = new WinZipAesCtrTransform(keys.encryptionKey);
+    try {
+      if (aesInfo.actualMethod === 8) {
+        await pipeline(ciphertextStream, hmacTransform, ctr, zlib.createInflateRaw(), sink);
+      } else if (aesInfo.actualMethod === 0) {
+        await pipeline(ciphertextStream, hmacTransform, ctr, sink);
+      } else {
+        throw new Error(`不支持的AES内部压缩方式：${aesInfo.actualMethod}`);
+      }
+    } catch (e) {
+      throw new Error(`备份ZIP解密解压校验失败（${entry.name}）：${(e as Error).message}`);
+    }
+    const actualAuthCode = hmac.digest().subarray(0, 10);
+    if (!actualAuthCode.equals(authCode)) {
+      throw new Error(`备份ZIP认证码校验失败：密码错误或文件已篡改（${entry.name}）`);
+    }
+  } else {
+    const compressedStream =
+      entry.compressedSize > 0 ? fs.createReadStream(filePath, { start: dataStart, end: dataStart + entry.compressedSize - 1 }) : Readable.from([]);
+    try {
+      if (entry.method === 8) {
+        await pipeline(compressedStream, zlib.createInflateRaw(), sink);
+      } else {
+        await pipeline(compressedStream, sink);
+      }
+    } catch (e) {
+      throw new Error(`备份ZIP条目解压校验失败（${entry.name}）：${(e as Error).message}`);
+    }
+    const actualCrc = crc.digest();
+    if (actualCrc !== entry.crc32) {
+      throw new Error(`备份ZIP条目CRC校验失败（${entry.name}）`);
+    }
+  }
+
+  if (size !== entry.uncompressedSize) {
+    throw new Error(`备份ZIP条目大小校验失败（${entry.name}）`);
   }
   return {
     size,
-    crc32: crc.digest(),
     sha256: hash.digest("hex"),
+    crc32: crc.digest(),
+    data: opts.maxBytes !== undefined ? Buffer.concat(collected) : undefined,
   };
 }
 
-export async function verifyBackupZip(zipPath: string): Promise<{
+export async function verifyBackupZip(
+  zipPath: string,
+  opts: { password?: string } = {}
+): Promise<{
   format_version: 1;
   database_type: string;
   created_at: string;
@@ -199,10 +283,13 @@ export async function verifyBackupZip(zipPath: string): Promise<{
   }
   const handle = await fs.promises.open(zipPath, "r");
   try {
-    const manifestBuffer = await readEntryBuffer(zipPath, handle, manifestEntry, fileSize, 1024 * 1024);
+    const manifestResult = await processEntry(zipPath, handle, manifestEntry, fileSize, {
+      password: opts.password,
+      maxBytes: 1024 * 1024,
+    });
     let manifest: any;
     try {
-      manifest = JSON.parse(manifestBuffer.toString("utf8"));
+      manifest = JSON.parse((manifestResult.data as Buffer).toString("utf8"));
     } catch (e) {
       throw new Error("备份ZIP中的manifest.json格式损坏");
     }
@@ -224,10 +311,7 @@ export async function verifyBackupZip(zipPath: string): Promise<{
       if (!expected) {
         throw new Error(`备份ZIP包含manifest中未记录的文件：${entry.name}`);
       }
-      const verified = await verifyEntryStream(zipPath, handle, entry, fileSize);
-      if (verified.size !== entry.uncompressedSize || verified.crc32 !== entry.crc32) {
-        throw new Error(`备份ZIP条目头部校验失败：${entry.name}`);
-      }
+      const verified = await processEntry(zipPath, handle, entry, fileSize, { password: opts.password });
       if (verified.size !== expected.size || verified.sha256 !== expected.sha256) {
         throw new Error(`备份ZIP条目与manifest校验不一致：${entry.name}`);
       }
@@ -237,6 +321,32 @@ export async function verifyBackupZip(zipPath: string): Promise<{
       throw new Error(`备份ZIP缺少manifest中记录的文件：${Array.from(expectedFiles.keys()).join(", ")}`);
     }
     return manifest;
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function extractBackupZipEntry(
+  zipPath: string,
+  entryName: string,
+  opts: { password?: string } = {}
+): Promise<{ size: number; sha256: string; data: Buffer }> {
+  const { entries, fileSize } = await readCentralEntries(zipPath);
+  const entry = entries.find(item => item.name === entryName);
+  if (!entry) {
+    throw new Error(`备份ZIP中不存在条目：${entryName}`);
+  }
+  const handle = await fs.promises.open(zipPath, "r");
+  try {
+    const result = await processEntry(zipPath, handle, entry, fileSize, {
+      password: opts.password,
+      maxBytes: Number.MAX_SAFE_INTEGER,
+    });
+    return {
+      size: result.size,
+      sha256: result.sha256,
+      data: result.data as Buffer,
+    };
   } finally {
     await handle.close();
   }

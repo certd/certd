@@ -9,6 +9,7 @@ import type { DbBackupType } from "./config.js";
 import { hashFile } from "./hash.js";
 import { withTempDir } from "./temp.js";
 import { verifyBackupZip } from "./zip-verify.js";
+import { createWinZipAes256Zip, type WinZipAesEntry } from "./zip-aes.js";
 
 export type BackupManifestFile = {
   name: string;
@@ -91,10 +92,11 @@ async function createArchiveInSnapshotDir(opts: {
   outputZipPath: string;
   uploadDir?: string;
   withUpload: boolean;
+  zipPassword?: string;
   logger: ILogger;
   snapshotDir: string;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
-  const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, logger, snapshotDir } = opts;
+  const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, zipPassword, logger, snapshotDir } = opts;
   const dumpStatBefore = await fs.promises.stat(dumpPath);
   if (!dumpStatBefore.isFile() || dumpStatBefore.size === 0) {
     throw new Error("数据库备份文件为空或不存在");
@@ -108,7 +110,8 @@ async function createArchiveInSnapshotDir(opts: {
     },
   ];
 
-  const uploadSnapshotFiles: Array<{ snapshotPath: string; manifestName: string }> = [];
+  const uploadSnapshotFiles: Array<{ snapshotPath: string; manifestName: string; size: number }> = [];
+  const aesEntries: WinZipAesEntry[] = [{ name: dumpFilename, sourcePath: dumpPath, size: dumpHash.size }];
   const uploadDirExists = Boolean(withUpload && uploadDir && fs.existsSync(uploadDir));
   if (uploadDirExists) {
     const entries = await collectUploadFiles(uploadDir as string, logger);
@@ -121,7 +124,8 @@ async function createArchiveInSnapshotDir(opts: {
         size: fileHash.size,
         sha256: fileHash.sha256,
       });
-      uploadSnapshotFiles.push({ snapshotPath, manifestName: entry.manifestName });
+      uploadSnapshotFiles.push({ snapshotPath, manifestName: entry.manifestName, size: fileHash.size });
+      aesEntries.push({ name: entry.manifestName, sourcePath: snapshotPath, size: fileHash.size });
       index++;
     }
   }
@@ -133,24 +137,39 @@ async function createArchiveInSnapshotDir(opts: {
     files: manifestFiles,
   };
 
-  const outputStream = fs.createWriteStream(outputZipPath);
-  const zip = new JSZip();
-  zip.file(dumpFilename, fs.createReadStream(dumpPath), { binary: true, compression: "DEFLATE" });
-  if (uploadDirExists) {
-    zip.folder("upload");
-    for (const entry of uploadSnapshotFiles) {
-      zip.file(entry.manifestName, fs.createReadStream(entry.snapshotPath), { binary: true, compression: "DEFLATE" });
+  if (zipPassword) {
+    const manifestBuffer = Buffer.from(JSON.stringify(manifest, null, 2), "utf8");
+    aesEntries.push({
+      name: "manifest.json",
+      content: manifestBuffer,
+      size: manifestBuffer.length,
+    });
+    await createWinZipAes256Zip({
+      outputPath: outputZipPath,
+      entries: aesEntries,
+      password: zipPassword,
+      logger,
+    });
+  } else {
+    const outputStream = fs.createWriteStream(outputZipPath);
+    const zip = new JSZip();
+    zip.file(dumpFilename, fs.createReadStream(dumpPath), { binary: true, compression: "DEFLATE" });
+    if (uploadDirExists) {
+      zip.folder("upload");
+      for (const entry of uploadSnapshotFiles) {
+        zip.file(entry.manifestName, fs.createReadStream(entry.snapshotPath), { binary: true, compression: "DEFLATE" });
+      }
     }
+    zip.file("manifest.json", JSON.stringify(manifest, null, 2));
+    const zipStream = zip.generateNodeStream({
+      type: "nodebuffer",
+      streamFiles: true,
+      compression: "DEFLATE",
+    });
+    await pipeline(zipStream, outputStream);
   }
-  zip.file("manifest.json", JSON.stringify(manifest, null, 2));
-  const zipStream = zip.generateNodeStream({
-    type: "nodebuffer",
-    streamFiles: true,
-    compression: "DEFLATE",
-  });
-  await pipeline(zipStream, outputStream);
 
-  const verifiedManifest = await verifyBackupZip(outputZipPath);
+  const verifiedManifest = await verifyBackupZip(outputZipPath, { password: zipPassword });
   if (JSON.stringify(verifiedManifest) !== JSON.stringify(manifest)) {
     throw new Error("备份ZIP归档校验失败：manifest与归档内容不一致");
   }
@@ -179,6 +198,7 @@ export async function createBackupArchive(opts: {
   outputZipPath: string;
   uploadDir?: string;
   withUpload: boolean;
+  zipPassword?: string;
   logger: ILogger;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
   try {

@@ -1,134 +1,114 @@
 import fs from "node:fs";
+import path from "node:path";
 import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ILogger } from "@certd/basic";
 import { hashFile } from "./hash.js";
 
-const HEADER_MAGIC = Buffer.from("CDBKENC1", "ascii");
+const HEADER_MAGIC = Buffer.from("CDBKKEY1", "ascii");
 const FORMAT_VERSION = 1;
 const CIPHER_AES_256_GCM = 1;
-const KDF_SCRYPT = 1;
-const KDF_RAW_KEY = 2;
-const HEADER_LENGTH = 40;
-const SALT_LENGTH = 16;
+const KEY_ALG_RSA_OAEP_SHA256 = 1;
+const HEADER_FIXED_LENGTH = 28;
 const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
-const SCRYPT_N = 32768;
-const SCRYPT_R = 8;
-const SCRYPT_P = 1;
-const SCRYPT_MAXMEM = 64 * 1024 * 1024;
+const MAX_WRAPPED_KEY_LENGTH = 16 * 1024;
+const MIN_RSA_MODULUS_LENGTH = 2048;
 
-export type BackupDecryptResult = {
-  kdf: "scrypt" | "raw-key";
-};
-
-function derivePasswordKey(password: string, salt: Buffer): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(
-      password,
-      salt,
-      32,
-      {
-        N: SCRYPT_N,
-        r: SCRYPT_R,
-        p: SCRYPT_P,
-        maxmem: SCRYPT_MAXMEM,
-      },
-      (error, derivedKey) => {
-        if (error) {
-          reject(error);
-        } else {
-          resolve(derivedKey);
-        }
-      }
-    );
-  });
+function readPemOrFile(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new Error(`${label}不能为空`);
+  }
+  if (trimmed.includes("-----BEGIN")) {
+    return trimmed;
+  }
+  try {
+    return fs.readFileSync(path.resolve(trimmed), "utf8");
+  } catch (e) {
+    throw new Error(`${label}文件不存在或无法读取：${trimmed}`);
+  }
 }
 
-export function parseBackupEncryptionKey(key: string): Buffer {
-  const trimmed = key.trim();
-  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
-    return Buffer.from(trimmed, "hex");
-  }
-  const normalized = trimmed.replaceAll("-", "+").replaceAll("_", "/");
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
-    const buffer = Buffer.from(normalized, "base64");
-    if (buffer.length === 32) {
-      return buffer;
+export function loadBackupPublicKey(publicKey: string): crypto.KeyObject {
+  const pem = readPemOrFile(publicKey, "RSA公钥");
+  let key: crypto.KeyObject;
+  try {
+    if (pem.includes("-----BEGIN CERTIFICATE-----")) {
+      key = new crypto.X509Certificate(pem).publicKey;
+    } else {
+      key = crypto.createPublicKey(pem);
     }
+  } catch (e) {
+    throw new Error("RSA公钥格式无效，请提供PEM格式RSA公钥或证书文件");
   }
-  throw new Error("加密密钥格式无效：请使用32字节密钥（64位十六进制或Base64字符串，可用 openssl rand -hex 32 生成）");
+  if (key.asymmetricKeyType !== "rsa") {
+    throw new Error("不支持的公钥类型：仅支持RSA公钥");
+  }
+  const modulusLength = Number(key.asymmetricKeyDetails?.modulusLength || 0);
+  if (modulusLength < MIN_RSA_MODULUS_LENGTH) {
+    throw new Error(`RSA公钥长度不足：至少需要${MIN_RSA_MODULUS_LENGTH}位`);
+  }
+  return key;
 }
 
-function buildHeader(kdfId: number, salt: Buffer, iv: Buffer) {
-  const header = Buffer.alloc(HEADER_LENGTH);
-  HEADER_MAGIC.copy(header, 0);
-  header.writeUInt8(FORMAT_VERSION, 8);
-  header.writeUInt8(CIPHER_AES_256_GCM, 9);
-  header.writeUInt8(kdfId, 10);
-  header.writeUInt8(0, 11);
-  salt.copy(header, 12, 0, SALT_LENGTH);
-  iv.copy(header, 28, 0, IV_LENGTH);
-  return header;
-}
-
-function parseHeader(header: Buffer) {
-  if (header.length !== HEADER_LENGTH || !header.subarray(0, 8).equals(HEADER_MAGIC)) {
-    throw new Error("备份加密文件格式无效");
+export function loadBackupPrivateKey(privateKey: string, passphrase?: string): crypto.KeyObject {
+  const pem = readPemOrFile(privateKey, "RSA私钥");
+  let key: crypto.KeyObject;
+  try {
+    key = crypto.createPrivateKey({
+      key: pem,
+      passphrase,
+    });
+  } catch (e) {
+    throw new Error("RSA私钥格式无效、密码错误或无法读取");
   }
-  const version = header.readUInt8(8);
-  if (version !== FORMAT_VERSION) {
-    throw new Error(`不支持的备份加密格式版本：${version}`);
+  if (key.asymmetricKeyType !== "rsa") {
+    throw new Error("不支持的私钥类型：仅支持RSA私钥");
   }
-  const cipherId = header.readUInt8(9);
-  if (cipherId !== CIPHER_AES_256_GCM) {
-    throw new Error(`不支持的备份加密算法：${cipherId}`);
+  const modulusLength = Number(key.asymmetricKeyDetails?.modulusLength || 0);
+  if (modulusLength < MIN_RSA_MODULUS_LENGTH) {
+    throw new Error(`RSA私钥长度不足：至少需要${MIN_RSA_MODULUS_LENGTH}位`);
   }
-  const kdfId = header.readUInt8(10);
-  if (kdfId !== KDF_SCRYPT && kdfId !== KDF_RAW_KEY) {
-    throw new Error(`不支持的备份密钥派生方式：${kdfId}`);
-  }
-  return {
-    kdfId,
-    salt: header.subarray(12, 12 + SALT_LENGTH),
-    iv: header.subarray(28, 28 + IV_LENGTH),
-  };
+  return key;
 }
 
 export async function encryptBackupArchive(opts: {
   inputPath: string;
   outputPath: string;
-  password?: string;
-  key?: string;
+  publicKey: string;
   logger?: ILogger;
   signal?: AbortSignal;
-}): Promise<{ size: number; sha256: string; algorithm: "aes-256-gcm" }> {
-  const { inputPath, outputPath, password, key, logger, signal } = opts;
-  if (password && key) {
-    throw new Error("备份加密密码和加密密钥只能填写一个");
-  }
-  if (!password && !key) {
-    throw new Error("未提供备份加密密码或加密密钥");
-  }
+}): Promise<{ size: number; sha256: string; algorithm: "rsa-oaep-sha256+aes-256-gcm" }> {
+  const { inputPath, outputPath, publicKey, logger, signal } = opts;
   if (signal?.aborted) {
     throw new Error("数据库备份已取消");
   }
-
-  let kdfId: number;
-  let salt: Buffer;
-  let dataKey: Buffer;
-  if (password) {
-    kdfId = KDF_SCRYPT;
-    salt = crypto.randomBytes(SALT_LENGTH);
-    dataKey = await derivePasswordKey(password, salt);
-  } else {
-    kdfId = KDF_RAW_KEY;
-    salt = Buffer.alloc(SALT_LENGTH);
-    dataKey = parseBackupEncryptionKey(key as string);
-  }
+  const key = loadBackupPublicKey(publicKey);
+  const dataKey = crypto.randomBytes(32);
   const iv = crypto.randomBytes(IV_LENGTH);
-  const header = buildHeader(kdfId, salt, iv);
+  const wrappedKey = crypto.publicEncrypt(
+    {
+      key,
+      padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: "sha256",
+    },
+    dataKey
+  );
+  if (wrappedKey.length > MAX_WRAPPED_KEY_LENGTH) {
+    throw new Error("RSA加密密钥长度异常");
+  }
+  const headerFixed = Buffer.alloc(HEADER_FIXED_LENGTH);
+  HEADER_MAGIC.copy(headerFixed, 0);
+  headerFixed.writeUInt8(FORMAT_VERSION, 8);
+  headerFixed.writeUInt8(CIPHER_AES_256_GCM, 9);
+  headerFixed.writeUInt8(KEY_ALG_RSA_OAEP_SHA256, 10);
+  headerFixed.writeUInt8(0, 11);
+  headerFixed.writeUInt32LE(wrappedKey.length, 12);
+  iv.copy(headerFixed, 16);
+  const header = Buffer.concat([headerFixed, wrappedKey]);
+
   const output = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -160,13 +140,13 @@ export async function encryptBackupArchive(opts: {
     throw e;
   }
   const stat = await fs.promises.stat(outputPath);
-  if (!stat.isFile() || stat.size <= HEADER_LENGTH + TAG_LENGTH) {
+  if (!stat.isFile() || stat.size <= header.length + TAG_LENGTH) {
     await fs.promises.rm(outputPath, { force: true }).catch(() => undefined);
     throw new Error("加密后的备份文件为空");
   }
   const hash = await hashFile(outputPath);
-  logger?.info(`备份文件已使用AES-256-GCM认证加密`);
-  return { size: stat.size, sha256: hash.sha256, algorithm: "aes-256-gcm" };
+  logger?.info("备份文件已使用RSA-OAEP公钥封装 + AES-256-GCM认证加密");
+  return { size: stat.size, sha256: hash.sha256, algorithm: "rsa-oaep-sha256+aes-256-gcm" };
 }
 
 async function readExact(handle: fs.promises.FileHandle, buffer: Buffer, length: number, position: number) {
@@ -183,54 +163,74 @@ async function readExact(handle: fs.promises.FileHandle, buffer: Buffer, length:
 export async function decryptBackupArchive(opts: {
   inputPath: string;
   outputPath: string;
-  password?: string;
-  key?: string;
+  privateKey: string;
+  privateKeyPassphrase?: string;
   signal?: AbortSignal;
-}): Promise<BackupDecryptResult> {
-  const { inputPath, outputPath, password, key, signal } = opts;
-  if (password && key) {
-    throw new Error("解密密码和解密密钥只能提供一个");
-  }
+}): Promise<{ algorithm: "rsa-oaep-sha256+aes-256-gcm" }> {
+  const { inputPath, outputPath, privateKey, privateKeyPassphrase, signal } = opts;
   const handle = await fs.promises.open(inputPath, "r");
   let fileSize: number;
-  let headerBuffer: Buffer;
+  let headerFixed: Buffer;
+  let wrappedKey: Buffer;
   let tag: Buffer;
   try {
     const stat = await handle.stat();
     fileSize = stat.size;
-    if (fileSize < HEADER_LENGTH + TAG_LENGTH) {
+    if (fileSize < HEADER_FIXED_LENGTH + TAG_LENGTH) {
       throw new Error("备份加密文件长度无效，可能已被截断");
     }
-    headerBuffer = Buffer.alloc(HEADER_LENGTH);
-    await readExact(handle, headerBuffer, HEADER_LENGTH, 0);
+    headerFixed = Buffer.alloc(HEADER_FIXED_LENGTH);
+    await readExact(handle, headerFixed, HEADER_FIXED_LENGTH, 0);
+    if (!headerFixed.subarray(0, 8).equals(HEADER_MAGIC)) {
+      throw new Error("备份加密文件格式无效");
+    }
+    if (headerFixed.readUInt8(8) !== FORMAT_VERSION) {
+      throw new Error("不支持的备份加密格式版本");
+    }
+    if (headerFixed.readUInt8(9) !== CIPHER_AES_256_GCM || headerFixed.readUInt8(10) !== KEY_ALG_RSA_OAEP_SHA256) {
+      throw new Error("不支持的备份加密算法");
+    }
+    const wrappedKeyLength = headerFixed.readUInt32LE(12);
+    if (wrappedKeyLength <= 0 || wrappedKeyLength > MAX_WRAPPED_KEY_LENGTH) {
+      throw new Error("备份加密文件头损坏：封装密钥长度无效");
+    }
+    const headerLength = HEADER_FIXED_LENGTH + wrappedKeyLength;
+    if (fileSize < headerLength + TAG_LENGTH) {
+      throw new Error("备份加密文件已截断");
+    }
+    wrappedKey = Buffer.alloc(wrappedKeyLength);
+    await readExact(handle, wrappedKey, wrappedKeyLength, HEADER_FIXED_LENGTH);
     tag = Buffer.alloc(TAG_LENGTH);
     await readExact(handle, tag, TAG_LENGTH, fileSize - TAG_LENGTH);
   } finally {
     await handle.close();
   }
-  const { kdfId, salt, iv } = parseHeader(headerBuffer);
+  const header = Buffer.concat([headerFixed, wrappedKey]);
+  const key = loadBackupPrivateKey(privateKey, privateKeyPassphrase);
   let dataKey: Buffer;
-  let kdf: "scrypt" | "raw-key";
-  if (kdfId === KDF_SCRYPT) {
-    if (!password) {
-      throw new Error("该备份使用密码加密，请提供解密密码");
-    }
-    kdf = "scrypt";
-    dataKey = await derivePasswordKey(password, salt);
-  } else {
-    if (!key) {
-      throw new Error("该备份使用密钥加密，请提供解密密钥");
-    }
-    kdf = "raw-key";
-    dataKey = parseBackupEncryptionKey(key);
+  try {
+    dataKey = crypto.privateDecrypt(
+      {
+        key,
+        padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+        oaepHash: "sha256",
+      },
+      wrappedKey
+    );
+  } catch (e) {
+    throw new Error("备份文件解密失败：私钥不匹配或文件已损坏");
   }
-  const ciphertextLength = fileSize - HEADER_LENGTH - TAG_LENGTH;
+  if (dataKey.length !== 32) {
+    throw new Error("备份文件解密失败：数据密钥长度无效");
+  }
+  const iv = headerFixed.subarray(16, 16 + IV_LENGTH);
+  const ciphertextLength = fileSize - header.length - TAG_LENGTH;
   const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
-  decipher.setAAD(headerBuffer);
+  decipher.setAAD(header);
   decipher.setAuthTag(tag);
   const input =
     ciphertextLength > 0
-      ? fs.createReadStream(inputPath, { start: HEADER_LENGTH, end: fileSize - TAG_LENGTH - 1 })
+      ? fs.createReadStream(inputPath, { start: header.length, end: fileSize - TAG_LENGTH - 1 })
       : Readable.from([]);
   const output = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
   try {
@@ -246,7 +246,7 @@ export async function decryptBackupArchive(opts: {
     if (signal?.aborted) {
       throw new Error("数据库备份解密已取消");
     }
-    throw new Error("备份文件解密失败：密码/密钥错误或文件已损坏");
+    throw new Error("备份文件解密失败：私钥错误或文件已损坏");
   }
-  return { kdf };
+  return { algorithm: "rsa-oaep-sha256+aes-256-gcm" };
 }

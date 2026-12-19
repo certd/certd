@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import esmock from "esmock";
 import JSZip from "jszip";
-import { decryptBackupArchive } from "../../modules/db/backup/index.js";
+import crypto from "node:crypto";
+import { decryptBackupArchive, verifyBackupZip } from "../../modules/db/backup/index.js";
 import { AbstractTaskPlugin, pluginRegistry } from "@certd/pipeline";
 
 describe("DBBackupPlugin", () => {
@@ -174,35 +175,35 @@ describe("DBBackupPlugin", () => {
     assert.ok(sqliteEntries.some(name => /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_sqlite\.sqlite$/.test(name)));
   });
 
-  it("设置加密密码后只保存 AES-256-GCM 认证加密的 zip.enc 文件并可解密", async () => {
+  it("设置ZIP密码后只保存WinZip AES-256加密的 zip 文件并可输入密码验证", async () => {
     const { plugin } = await loadPlugin({
       dbConfig: { type: "postgres", database: "certd" },
     });
-    const password = "p@ss word:中文!";
+    const password = "zip-pass:中文!";
     configureLocalBackup(plugin);
     plugin.backupPassword = password;
     await plugin.execute();
 
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
-    assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_postgres\.zip\.enc$/);
-    const encPath = path.join(plugin.backupDir, files[0]);
-    const decPath = path.join(workDir, "decrypted.zip");
-    await decryptBackupArchive({ inputPath: encPath, outputPath: decPath, password });
-    const zip = await JSZip.loadAsync(await fs.promises.readFile(decPath), { checkCRC32: true });
-    const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
-    assert.equal(entries.length, 2);
-    assert.ok(entries.includes("manifest.json"));
-    assert.ok(entries.some(name => /_postgres\.sql$/.test(name)));
+    assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_postgres\.zip$/);
+    const zipPath = path.join(plugin.backupDir, files[0]);
+    const manifest = await verifyBackupZip(zipPath, { password });
+    assert.equal(manifest.database_type, "postgres");
+    await assert.rejects(() => verifyBackupZip(zipPath, { password: "wrong-password" }), /密码错误|认证失败/);
   });
 
-  it("设置32字节加密密钥后只保存 AES-256-GCM 认证加密的 zip.enc 文件并可解密", async () => {
+  it("设置RSA公钥后只保存 zip.enc 文件并可用私钥解密", async () => {
     const { plugin } = await loadPlugin({
       dbConfig: { type: "mysql", database: "certd" },
     });
-    const key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    const keyPair = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
     configureLocalBackup(plugin);
-    plugin.backupKey = key;
+    plugin.backupKey = keyPair.publicKey;
     await plugin.execute();
 
     const files = await fs.promises.readdir(plugin.backupDir);
@@ -210,18 +211,18 @@ describe("DBBackupPlugin", () => {
     assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_mysql\.zip\.enc$/);
     const encPath = path.join(plugin.backupDir, files[0]);
     const decPath = path.join(workDir, "decrypted.zip");
-    await decryptBackupArchive({ inputPath: encPath, outputPath: decPath, key });
+    await decryptBackupArchive({ inputPath: encPath, outputPath: decPath, privateKey: keyPair.privateKey });
     const zip = await JSZip.loadAsync(await fs.promises.readFile(decPath), { checkCRC32: true });
     const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
     assert.equal(entries.length, 2);
     assert.ok(entries.includes("manifest.json"));
   });
 
-  it("同时填写加密密码和加密密钥时拒绝执行", async () => {
+  it("同时填写ZIP密码和RSA公钥时拒绝执行", async () => {
     const { plugin } = await loadPlugin();
     configureLocalBackup(plugin);
     plugin.backupPassword = "password";
-    plugin.backupKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+    plugin.backupKey = "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----";
     await assert.rejects(() => plugin.execute(), /只能填写一个/);
   });
 
