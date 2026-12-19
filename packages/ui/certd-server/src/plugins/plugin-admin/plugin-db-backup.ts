@@ -205,11 +205,14 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const dateLabel = dayjs().format("YYYYMMDD");
     const backupBaseName = `${this.filePrefix}_${dateLabel}_${versionLabel}_${dbKind}`;
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
-    const dbZipFilename = `${backupBaseName}.zip`;
+    let archiveFilename = `${backupBaseName}.dump`;
+    if (this.backupPassword || this.backupKey) {
+      archiveFilename = `${backupBaseName}.zip`;
+    }
 
     await withTempDir("certd_backup_", async tempDir => {
       const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
-      const dbZipPath = path.resolve(tempDir, dbZipFilename);
+      const archivePath = path.resolve(tempDir, archiveFilename);
       await createDatabaseDump({
         config: dbConfig,
         outputPath: dbTmpPath,
@@ -222,7 +225,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         dumpPath: dbTmpPath,
         dumpFilename: dbTmpFilename,
         dbType: dbConfig.type,
-        outputZipPath: dbZipPath,
+        outputZipPath: archivePath,
         uploadDir: path.resolve("data", "upload"),
         withUpload: this.withUpload,
         zipPassword: this.backupPassword || undefined,
@@ -231,21 +234,21 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       if (this.backupPassword) {
         this.logger.info("数据库备份ZIP已启用AES-256密码保护");
       }
-      this.logger.info(`数据库文件压缩完成:${dbZipPath}，sha256:${archive.zipSha256}`);
+      this.logger.info(`数据库备份归档完成:${archivePath}，sha256:${archive.zipSha256}`);
 
-      let backupLocalPath = dbZipPath;
-      let backupFilename = dbZipFilename;
+      let backupLocalPath = archivePath;
+      let backupFilename = archiveFilename;
       if (this.backupKey) {
-        backupFilename = `${dbZipFilename}.enc`;
+        backupFilename = `${backupBaseName}.enc`;
         const encryptedPath = path.resolve(tempDir, backupFilename);
         const encryption = await encryptBackupArchive({
-          inputPath: dbZipPath,
+          inputPath: archivePath,
           outputPath: encryptedPath,
           publicKey: this.backupKey,
           logger: this.logger,
           signal: this.ctx?.signal,
         });
-        await fs.promises.rm(dbZipPath, { force: true });
+        await fs.promises.rm(archivePath, { force: true });
         backupLocalPath = encryptedPath;
         this.logger.info(`数据库备份文件已使用RSA公钥加密:${encryptedPath}，sha256:${encryption.sha256}`);
       }
@@ -305,8 +308,8 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       const now = Date.now();
       let count = 0;
       files.forEach(file => {
-        const isBackupZip = file.endsWith(".zip") || file.endsWith(".zip.enc");
-        if (!file.startsWith(`${this.filePrefix}_`) || !isBackupZip) {
+        const isBackupFile = file.endsWith(".dump") || file.endsWith(".zip") || file.endsWith(".enc");
+        if (!file.startsWith(`${this.filePrefix}_`) || !isBackupFile) {
           return;
         }
         const filePath = path.join(dir, file);
