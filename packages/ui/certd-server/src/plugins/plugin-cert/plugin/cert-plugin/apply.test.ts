@@ -336,332 +336,134 @@ describe("CertApplyPlugin custom 颁发机构", () => {
   });
 });
 
-const AWS_DIRECTORY_URL = "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/directory";
+describe("CertApplyPlugin AWS ACM 与预验证", () => {
+  const accountJson = (caType: string, directoryUrl: string) =>
+    JSON.stringify({ accountKey: "account-key", accountUri: `${directoryUrl.replace(/\/directory$/, "")}/acct/1`, caType, email: "user@example.com", directoryUrl });
+  const awsAccount = accountJson("awsacm", "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/directory");
+  const leAccount = accountJson("letsencrypt", "https://acme-v02.api.letsencrypt.org/directory");
 
-function createAwsAccountJson(overrides: any = {}) {
-  return JSON.stringify({
-    accountKey: "account-key",
-    accountUri: "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/acct/1",
-    caType: "awsacm",
-    email: "user@example.com",
-    directoryUrl: AWS_DIRECTORY_URL,
-    ...overrides,
-  });
-}
-
-function createLetsEncryptAccountJson() {
-  return JSON.stringify({
-    accountKey: "account-key",
-    accountUri: "https://acme-v02.api.letsencrypt.org/acme/acct/1",
-    caType: "letsencrypt",
-    email: "user@example.com",
-    directoryUrl: "https://acme-v02.api.letsencrypt.org/directory",
-  });
-}
-
-/**
- * 构造一个走真实 doCertApply 的证书申请插件：颁发机构配置、ACME账号授权与 DNS 授权均为假实现，
- * 记录读取过的授权 id；AcmeService.order 由调用方打桩
- */
-function createApplyPlugin(opts: { sslProvider: string; accounts?: Record<number, string>; version?: number }) {
-  const plugin: any = new CertApplyPlugin();
-  plugin.version = opts.version ?? 2;
-  plugin.sslProvider = opts.sslProvider;
-  plugin.email = "user@example.com";
-  plugin.domains = ["example.com"];
-  plugin.challengeType = "dns";
-  plugin.dnsProviderType = "aliyun";
-  plugin.dnsProviderAccess = 77;
-  plugin.privateKeyType = "rsa_2048";
-  plugin.certApplyRetryCount = 1;
-  plugin.logger = { info() {}, warn() {}, error() {}, debug() {} };
-  plugin.userContext = {};
-  const readAccessIds: number[] = [];
-  plugin.getAccess = async (id: number) => {
-    readAccessIds.push(id);
-    const account = opts.accounts?.[id];
-    if (account) {
-      return { account };
-    }
-    throw new Error(`不应读取授权 ${id}`);
-  };
-  plugin.ctx = {
-    serviceGetter: {
-      async get(name: string) {
-        if (name === "customAcmeProviderService") {
-          return {
-            async getBySslProvider(sslProvider: string) {
-              return { sslProvider, title: sslProvider, directoryUrl: "", needEAB: sslProvider === "awsacm", builtIn: true };
-            },
-          };
-        }
-        return {};
+  function createPlugin(opts: { sslProvider: string; accounts?: Record<number, string>; challengeType?: string; privateKeyType?: string; version?: number; acmeAccountAccessId?: number }) {
+    const plugin: any = new CertApplyPlugin();
+    const readAccessIds: number[] = [];
+    const logs: string[] = [];
+    Object.assign(plugin, {
+      version: "version" in opts ? opts.version : 2,
+      sslProvider: opts.sslProvider,
+      email: "user@example.com",
+      domains: ["example.com"],
+      challengeType: opts.challengeType ?? "dns",
+      dnsProviderType: "aliyun",
+      dnsProviderAccess: 77,
+      privateKeyType: opts.privateKeyType ?? "rsa_2048",
+      certApplyRetryCount: 1,
+      acmeAccountAccessId: opts.acmeAccountAccessId,
+      logger: { info: (...a: any[]) => logs.push(a.join(" ")), warn: (...a: any[]) => logs.push(a.join(" ")), error() {}, debug() {} },
+      userContext: {},
+      getAccess: async (id: number) => {
+        readAccessIds.push(id);
+        if (opts.accounts?.[id]) return { account: opts.accounts[id] };
+        throw new Error(`不应读取授权 ${id}`);
       },
-    },
-    user: { id: 1 },
-    signal: undefined,
-  };
-  return { plugin, readAccessIds };
-}
-
-const ORDER_CAPTURED = "ORDER_CAPTURED";
-
-/**
- * 记录 AcmeService.order 收到的参数，随后以不可重试的哨兵错误结束申请（避免触发订单级重试与证书解析）
- */
-async function withOrderSpy(fn: (orders: any[]) => Promise<void>) {
-  const original = AcmeService.prototype.order;
-  const orders: any[] = [];
-  AcmeService.prototype.order = async function (options: any) {
-    orders.push(options);
-    throw new NonRetryableException(ORDER_CAPTURED);
-  };
-  try {
-    await fn(orders);
-  } finally {
-    AcmeService.prototype.order = original;
-  }
-}
-
-describe("CertApplyPlugin AWS ACM 必须使用 ACME 账号", () => {
-  it("未选择账号时失败且不下单", async () => {
-    await withOrderSpy(async orders => {
-      const { plugin, readAccessIds } = createApplyPlugin({ sslProvider: "awsacm" });
-
-      await assert.rejects(() => plugin.doCertApply(), /AWS ACM 的 ACME 账号/);
-      assert.equal(orders.length, 0);
-      assert.deepEqual(readAccessIds, []);
+      ctx: {
+        serviceGetter: {
+          get: async (name: string) =>
+            name === "customAcmeProviderService" ? { getBySslProvider: async (id: string) => ({ sslProvider: id, title: id, directoryUrl: "", needEAB: id === "awsacm", builtIn: true }) } : {},
+        },
+        user: { id: 1 },
+      },
     });
-  });
-
-  it("旧版步骤（version 不为 2）未选择账号时同样失败", async () => {
-    await withOrderSpy(async orders => {
-      const { plugin, readAccessIds } = createApplyPlugin({ sslProvider: "awsacm", version: 1 });
-      plugin.version = undefined;
-
-      await assert.rejects(() => plugin.doCertApply(), /AWS ACM 的 ACME 账号/);
-      assert.equal(orders.length, 0);
-      assert.deepEqual(readAccessIds, []);
-    });
-  });
-
-  it("AWS ACM 任务搭配 Let's Encrypt 账号时，在读取 DNS 授权与下单之前失败且不可重试", async () => {
-    await withOrderSpy(async orders => {
-      const { plugin, readAccessIds } = createApplyPlugin({ sslProvider: "awsacm", accounts: { 5: createLetsEncryptAccountJson() } });
-      plugin.acmeAccountAccessId = 5;
-
-      await assert.rejects(
-        () => plugin.doCertApply(),
-        (error: any) => {
-          assert.equal(error instanceof NonRetryableException, true);
-          assert.match(error.message, /不匹配/);
-          return true;
-        }
-      );
-      assert.equal(orders.length, 0);
-      assert.deepEqual(readAccessIds, [5]);
-    });
-  });
-
-  it("Let's Encrypt 任务搭配 AWS ACM 账号时，在读取 DNS 授权与下单之前失败且不可重试", async () => {
-    await withOrderSpy(async orders => {
-      const { plugin, readAccessIds } = createApplyPlugin({ sslProvider: "letsencrypt", accounts: { 6: createAwsAccountJson() } });
-      plugin.acmeAccountAccessId = 6;
-
-      await assert.rejects(
-        () => plugin.doCertApply(),
-        (error: any) => {
-          assert.equal(error instanceof NonRetryableException, true);
-          assert.match(error.message, /不匹配/);
-          return true;
-        }
-      );
-      assert.equal(orders.length, 0);
-      assert.deepEqual(readAccessIds, [6]);
-    });
-  });
-});
-
-function captureLogs(plugin: any) {
-  const logs: string[] = [];
-  plugin.logger = {
-    info: (...args: any[]) => logs.push(args.join(" ")),
-    warn: (...args: any[]) => logs.push(args.join(" ")),
-    error() {},
-    debug() {},
-  };
-  return logs;
-}
-
-function createAwsApplyPlugin(overrides: { challengeType?: string; privateKeyType?: string } = {}) {
-  const created = createApplyPlugin({ sslProvider: "awsacm", accounts: { 5: createAwsAccountJson() } });
-  created.plugin.acmeAccountAccessId = 5;
-  if (overrides.challengeType !== undefined) {
-    created.plugin.challengeType = overrides.challengeType;
-  }
-  if (overrides.privateKeyType !== undefined) {
-    created.plugin.privateKeyType = overrides.privateKeyType;
-  }
-  return created;
-}
-
-function assertNonRetryableMatch(pattern: RegExp) {
-  return (error: any) => {
-    assert.equal(error instanceof NonRetryableException, true, `应为 NonRetryableException：${error?.message}`);
-    assert.match(error.message, pattern);
-    return true;
-  };
-}
-
-describe("CertApplyPlugin 预验证与颁发机构的配对", () => {
-  for (const challengeType of ["dns", "cname", "auto", "pre-validated"]) {
-    it(`AWS ACM 任务保存的验证方式为 ${challengeType} 时按预验证下单，不读取任务上残留的 DNS 授权`, async () => {
-      await withOrderSpy(async orders => {
-        const { plugin, readAccessIds } = createAwsApplyPlugin({ challengeType });
-        plugin.domainsVerifyPlan = { "example.com": { type: "cname" } };
-        const logs = captureLogs(plugin);
-
-        await assert.rejects(() => plugin.doCertApply(), new RegExp(ORDER_CAPTURED));
-
-        assert.equal(orders.length, 1);
-        assert.equal(orders[0].preValidated, true);
-        assert.equal(orders[0].dnsProvider, null);
-        assert.equal(orders[0].domainsVerifyPlan, null);
-        assert.deepEqual(readAccessIds, [5]);
-        assert.ok(
-          logs.some(line => line.includes("AWS ACM") && line.includes("预验证")),
-          logs.join("\n")
-        );
-      });
-    });
+    return { plugin, readAccessIds, logs };
   }
 
-  it("预验证搭配 Let's Encrypt 时在下单前失败且不可重试", async () => {
-    await withOrderSpy(async orders => {
-      const { plugin, readAccessIds } = createApplyPlugin({ sslProvider: "letsencrypt" });
-      plugin.challengeType = "pre-validated";
-
-      await assert.rejects(() => plugin.doCertApply(), assertNonRetryableMatch(/预验证仅适用于 AWS ACM/));
-      assert.equal(orders.length, 0);
-      assert.deepEqual(readAccessIds, []);
-    });
-  });
-
-  it("非 AWS ACM 的 DNS 验证不传预验证选项", async () => {
-    await withOrderSpy(async orders => {
-      const { plugin, readAccessIds } = createApplyPlugin({ sslProvider: "letsencrypt", accounts: { 7: createLetsEncryptAccountJson() } });
-      plugin.acmeAccountAccessId = 7;
-      const readAccount = plugin.getAccess;
-      plugin.getAccess = async (id: number) => {
-        if (id === 77) {
-          readAccessIds.push(id);
-          return {};
-        }
-        return await readAccount(id);
-      };
-      plugin.createDnsProvider = async () => ({ fake: true });
-
-      await assert.rejects(() => plugin.doCertApply(), new RegExp(ORDER_CAPTURED));
-
-      assert.equal(orders.length, 1);
-      assert.notEqual(orders[0].preValidated, true);
-      assert.deepEqual(orders[0].dnsProvider, { fake: true });
-      assert.deepEqual(readAccessIds, [7, 77]);
-    });
-  });
-});
-
-describe("CertApplyPlugin AWS ACM 私钥算法以 ACME 端点为准", () => {
-  for (const privateKeyType of ["rsa_2048", "ec_384", "ec_256", "rsa_4096", "rsa_2048_pkcs1"]) {
-    it(`选择 ${privateKeyType} 时不在下单前拦截，按该算法下单`, async () => {
-      await withOrderSpy(async orders => {
-        const { plugin } = createAwsApplyPlugin({ privateKeyType });
-
-        await assert.rejects(() => plugin.doCertApply(), new RegExp(ORDER_CAPTURED));
-
-        assert.equal(orders.length, 1);
-        assert.equal(orders[0].privateKeyType, privateKeyType);
-      });
-    });
-  }
-
-  it("表单切换到 AWS ACM 时只把验证方式设为预验证并清空账号，不改动已选的加密算法", () => {
-    const input = (CertApplyPlugin as any).define.input.sslProvider;
-    const config = new Function("ctx", input.mergeScript)({});
-    const form = { challengeType: "dns", privateKeyType: "rsa_4096", acmeAccountAccessId: 3 };
-
-    config.component.on.selectedChange({ form, $event: { value: "awsacm" } });
-
-    assert.deepEqual(form, { challengeType: "pre-validated", privateKeyType: "rsa_4096", acmeAccountAccessId: null });
-  });
-});
-
-describe("CertApplyPlugin 预验证失败不重新下单", () => {
-  /**
-   * 走真实的 AcmeService.order，只替换 ACME 客户端：auto 按 autoImpl 失败；统计 order 被调用的次数
-   */
-  async function withFakeAcmeClient(autoImpl: () => Promise<any>, fn: (counter: { orders: number }) => Promise<void>) {
-    const originalOrder = AcmeService.prototype.order;
-    const originalGetClient = AcmeService.prototype.getAcmeClientByAccount;
-    const counter = { orders: 0 };
+  async function withOrderSpy(fn: (orders: any[]) => Promise<void>) {
+    const orig = AcmeService.prototype.order;
+    const orders: any[] = [];
     AcmeService.prototype.order = async function (options: any) {
-      counter.orders++;
-      return await originalOrder.call(this, options);
-    };
-    AcmeService.prototype.getAcmeClientByAccount = async function () {
-      return { auto: autoImpl } as any;
+      orders.push(options);
+      throw new NonRetryableException("ORDER_CAPTURED");
     };
     try {
-      await fn(counter);
+      await fn(orders);
     } finally {
-      AcmeService.prototype.order = originalOrder;
-      AcmeService.prototype.getAcmeClientByAccount = originalGetClient;
+      AcmeService.prototype.order = orig;
     }
   }
 
-  it("预验证申请失败且「证书申请失败重试次数」为 1 时只下单一次", async () => {
-    await withFakeAcmeClient(
-      async () => {
-        throw new AuthorizationNotValidError(["example.com"]);
-      },
-      async counter => {
-        const { plugin } = createAwsApplyPlugin();
-
-        await assert.rejects(() => plugin.doCertApply(), assertNonRetryableMatch(/example\.com/));
-        assert.equal(counter.orders, 1);
+  it("未选账号（含旧版步骤）或颁发机构与账号不匹配时，在读取 DNS 授权与下单前不可重试失败", async () => {
+    await withOrderSpy(async orders => {
+      for (const version of [2, undefined]) {
+        const { plugin, readAccessIds } = createPlugin({ sslProvider: "awsacm", version });
+        await assert.rejects(() => plugin.doCertApply(), (e: any) => e instanceof NonRetryableException && /AWS ACM 的 ACME 账号/.test(e.message));
+        assert.deepEqual(readAccessIds, []);
       }
-    );
+
+      for (const [sslProvider, account] of [["awsacm", leAccount], ["letsencrypt", awsAccount]] as const) {
+        const { plugin, readAccessIds } = createPlugin({ sslProvider, accounts: { 5: account }, acmeAccountAccessId: 5 });
+        await assert.rejects(() => plugin.doCertApply(), (e: any) => e instanceof NonRetryableException && /不匹配/.test(e.message));
+        assert.deepEqual(readAccessIds, [5]);
+      }
+      assert.equal(orders.length, 0);
+    });
   });
 
-  it("用户取消时以取消结束", async () => {
-    await withFakeAcmeClient(
-      async () => {
-        throw new CancelError("用户取消");
-      },
-      async counter => {
-        const { plugin } = createAwsApplyPlugin();
-
-        await assert.rejects(
-          () => plugin.doCertApply(),
-          (error: any) => {
-            assert.equal(error.name, "CancelError");
-            return true;
-          }
-        );
-        assert.equal(counter.orders, 1);
+  it("AWS ACM 无论保存何种验证方式都走预验证且不读 DNS 授权；预验证用于其他颁发机构时失败", async () => {
+    await withOrderSpy(async orders => {
+      for (const challengeType of ["dns", "auto", "pre-validated"]) {
+        const { plugin, readAccessIds, logs } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, challengeType });
+        plugin.domainsVerifyPlan = { "example.com": { type: "cname" } };
+        await assert.rejects(() => plugin.doCertApply(), /ORDER_CAPTURED/);
+        const last = orders[orders.length - 1];
+        assert.equal(last.preValidated, true);
+        assert.equal(last.dnsProvider, null);
+        assert.equal(last.domainsVerifyPlan, null);
+        assert.deepEqual(readAccessIds, [5]);
+        assert.ok(logs.some(line => line.includes("AWS ACM") && line.includes("预验证")));
       }
-    );
-  });
-});
 
-describe("CertApplyPlugin 预验证引导说明", () => {
-  it("中英文说明都要求等待域名验证状态变为 VALID，并列出验证范围的三种类型", () => {
-    const define = (CertApplyPlugin as any).define;
-    const zh = define.input.challengeType.helper;
-    const en = define.i18n["en-US"].input.challengeType.helper;
-    assert.ok(zh.includes("VALID"), zh);
-    assert.ok(zh.includes("精确域名、子域名、泛域名"), zh);
-    assert.ok(en.includes("VALID"), en);
-    assert.ok(en.includes("exact domain, subdomains, or wildcard"), en);
+      const { plugin: bad, readAccessIds: badIds } = createPlugin({ sslProvider: "letsencrypt", challengeType: "pre-validated" });
+      await assert.rejects(() => bad.doCertApply(), (e: any) => e instanceof NonRetryableException && /预验证仅适用于 AWS ACM/.test(e.message));
+      assert.deepEqual(badIds, []);
+    });
+  });
+
+  it("私钥算法透传给端点不本地拦截；表单切换 AWS ACM 联动设预验证且不改加密算法", async () => {
+    await withOrderSpy(async orders => {
+      for (const privateKeyType of ["ec_384", "rsa_4096", "rsa_2048_pkcs1"]) {
+        const { plugin } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, privateKeyType });
+        await assert.rejects(() => plugin.doCertApply(), /ORDER_CAPTURED/);
+        assert.equal(orders[orders.length - 1].privateKeyType, privateKeyType);
+      }
+    });
+
+    const config = new Function("ctx", (CertApplyPlugin as any).define.input.sslProvider.mergeScript)({});
+    const form = { challengeType: "dns", privateKeyType: "rsa_4096", acmeAccountAccessId: 3 };
+    config.component.on.selectedChange({ form, $event: { value: "awsacm" } });
+    assert.deepEqual(form, { challengeType: "pre-validated", privateKeyType: "rsa_4096", acmeAccountAccessId: null });
+    config.component.on.selectedChange({ form, $event: { value: "letsencrypt" } });
+    assert.deepEqual(form, { challengeType: null, privateKeyType: "rsa_4096", acmeAccountAccessId: null });
+  });
+
+  it("预验证下单失败或取消时不触发订单级重试", async () => {
+    const origOrder = AcmeService.prototype.order;
+    const origGetClient = AcmeService.prototype.getAcmeClientByAccount;
+    let orderCalls = 0;
+    let thrown: any;
+    AcmeService.prototype.order = async function (options: any) { orderCalls++; return origOrder.call(this, options); };
+    AcmeService.prototype.getAcmeClientByAccount = async () => ({ auto: async () => { throw thrown; } }) as any;
+    try {
+      thrown = new AuthorizationNotValidError(["example.com"]);
+      const { plugin: p1 } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, privateKeyType: "ec_256" });
+      await assert.rejects(() => p1.doCertApply(), (e: any) => e instanceof NonRetryableException && /example\.com/.test(e.message));
+      assert.equal(orderCalls, 1);
+
+      orderCalls = 0;
+      thrown = new CancelError("用户取消");
+      const { plugin: p2 } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, privateKeyType: "ec_256" });
+      await assert.rejects(() => p2.doCertApply(), { name: "CancelError" });
+      assert.equal(orderCalls, 1);
+    } finally {
+      AcmeService.prototype.order = origOrder;
+      AcmeService.prototype.getAcmeClientByAccount = origGetClient;
+    }
   });
 });

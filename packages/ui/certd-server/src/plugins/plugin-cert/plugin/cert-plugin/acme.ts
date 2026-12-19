@@ -259,12 +259,18 @@ export class AcmeService {
   async resolveUrlMapping(directoryUrl: string) {
     const urlMapping = this.buildUrlMapping(directoryUrl);
     // 显式配置了反向代理地址（如自定义ACME配置的 reverseProxy）时，直接启用 urlMapping，保证反代始终生效
-    if (this.options.reverseProxy) {
+    if (this.options.reverseProxy || this.options.useMappingProxy) {
       urlMapping.enabled = true;
       return urlMapping;
     }
-    if (this.options.useMappingProxy) {
-      urlMapping.enabled = true;
+    // 仅当目录主机命中内置代理映射时才探测连通性；AWS ACM 等无内置代理映射的端点无需额外发 GET /directory
+    let host = "";
+    try {
+      host = new URL(directoryUrl).host;
+    } catch {
+      host = "";
+    }
+    if (!host || !Object.prototype.hasOwnProperty.call(urlMapping.mappings, host)) {
       return urlMapping;
     }
     const isOk = await this.testDirectory(directoryUrl);
@@ -332,16 +338,10 @@ export class AcmeService {
     return client;
   }
 
-  /**
-   * 状态查询的退避次数：颁发机构特性要求最少次数时（AWS ACM 签发需要约 2 分钟），取配置值与最少次数中的较大者
-   */
   private getBackoffAttempts(): number {
     const configured = this.options.maxCheckRetryCount || 6;
     const feature = getSslProviderFeature(this.sslProvider);
-    if (!feature) {
-      return configured;
-    }
-    return Math.max(configured, feature.minOrderPollAttempts);
+    return feature ? Math.max(configured, feature.minOrderPollAttempts) : configured;
   }
 
   async getAcmeClientByAccount(account: AcmeAccountInfo): Promise<acme.Client> {
@@ -370,10 +370,7 @@ export class AcmeService {
     });
   }
 
-  /**
-   * 账号记录的 Directory URL：端点地址来自账号的颁发机构（AWS ACM）必须符合端点格式，使用去空白后的地址；
-   * 账号 JSON 是可编辑文本，只在生成时校验不够，每次下单与吊销都要校验
-   */
+  /** 账号 JSON 可编辑，每次下单/吊销都须重新校验端点格式并使用去空白后的地址 */
   private resolveAccountDirectoryUrl(account: AcmeAccountInfo): string {
     const feature = getSslProviderFeature(account.caType);
     if (feature?.directoryUrlFromAccount) {
@@ -383,10 +380,7 @@ export class AcmeService {
       }
       return directoryUrl;
     }
-    if (account.directoryUrl) {
-      return account.directoryUrl;
-    }
-    return acme.getDirectoryUrl({ sslProvider: account.caType, pkType: this.options.privateKeyType });
+    return account.directoryUrl || acme.getDirectoryUrl({ sslProvider: account.caType, pkType: this.options.privateKeyType });
   }
 
   /**
@@ -710,57 +704,33 @@ export class AcmeService {
     }
   }
 
-  /**
-   * 预验证下单失败时包装为不可重试的错误：开头列出涉及的域名，保留颁发机构返回的原始信息，末尾追加固定引导。
-   * 授权检查失败时列出错误自带的未通过域名，其他失败列出本次申请的全部域名；用户取消原样抛出
-   */
+  /** 预验证失败包装为不可重试异常，附状态码/问题类型与排查引导；用户取消原样抛出 */
   private wrapPreValidatedError(e: any, feature: SslProviderFeature, requestedDomains: string[]) {
     if (e?.name === "CancelError") {
       return e;
     }
-    let domains = requestedDomains;
-    if (e?.name === "AuthorizationNotValidError" && Array.isArray(e.domains)) {
-      domains = e.domains;
-    }
+    const domains = e?.name === "AuthorizationNotValidError" && Array.isArray(e.domains) ? e.domains : requestedDomains;
     let reason = e?.message || String(e);
     let status: number | undefined;
-    let problemType: string | undefined;
+    let problemType: string | undefined = e?.type;
     if (e?.name === "AcmeApiError") {
       status = e.status;
-      problemType = e.type;
-    } else if (e?.name === "FinalizeRateLimitedError") {
-      // 限流重试用尽：消息已含 HTTP 429 与颁发机构的说明，只补问题类型
-      problemType = e.type;
-    } else if (typeof e?.status === "number" && e?.response?.data) {
-      // HTTP 层直接拒绝的响应（如 429）以 HttpError 抛出，消息只有状态码与地址，颁发机构的说明在响应正文里
+    } else if (e?.name !== "FinalizeRateLimitedError" && typeof e?.status === "number" && e?.response?.data) {
       const problem = e.response.data.error || e.response.data;
       status = e.status;
       problemType = problem.type;
       if (problem.detail) {
         reason = problem.detail;
       }
-    } else if (e?.type) {
-      // 订单变为 invalid 时（HTTP 200）问题类型取自订单的 error 字段，没有可附的状态码
-      problemType = e.type;
     }
     const parts: string[] = [];
-    if (status) {
-      parts.push(`HTTP ${status}`);
-    }
-    // 颁发机构没给说明时原因本身就是问题类型，不再重复
-    if (problemType && !reason.includes(problemType)) {
-      parts.push(problemType);
-    }
+    if (status) parts.push(`HTTP ${status}`);
+    if (problemType && !reason.includes(problemType)) parts.push(problemType);
     if (parts.length > 0) {
-      // 带上颁发机构的 HTTP 状态码与 ACME 问题类型，便于对照文档排查
       reason = `${reason}（${parts.join("，")}）`;
     }
-    let guidance = feature.failureGuidance;
-    if (problemType === ACME_BAD_CSR_ERROR_TYPE) {
-      guidance = feature.csrRejectedGuidance;
-    }
-    const lines = [`${feature.title} 证书申请失败，涉及域名：${domains.join(", ")}`, `原因：${reason}`, "", guidance];
-    return new NonRetryableException(lines.join("\n"));
+    const guidance = problemType === ACME_BAD_CSR_ERROR_TYPE ? feature.csrRejectedGuidance : feature.failureGuidance;
+    return new NonRetryableException([`${feature.title} 证书申请失败，涉及域名：${domains.join(", ")}`, `原因：${reason}`, "", guidance].join("\n"));
   }
 
   /**

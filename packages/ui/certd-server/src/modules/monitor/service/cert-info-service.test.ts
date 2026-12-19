@@ -757,65 +757,37 @@ describe("CertInfoService", () => {
       assert.equal(updated.set.status, CertStatus.revoked);
     });
 
-    it("证书记录关联 AWS ACM 账号时，使用账号记录的 Directory URL 吊销", async () => {
+    it("证书记录关联 AWS ACM 账号时，使用账号记录的 Directory URL 吊销且不发多余目录探测", async () => {
       const awsDirectoryUrl = "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/directory";
       const service = new CertInfoService();
       const cert = createSelfSignedCert();
-      service.info = async () =>
-        ({
-          id: 1,
-          userId: 2,
-          projectId: null,
-          status: CertStatus.inactive,
-          certInfo: JSON.stringify(cert),
-          pipelineId: 5,
-          acmeAccountAccessId: 9,
-        } as any);
+      let updated: any = null;
+      service.info = async () => ({ id: 1, userId: 2, projectId: null, status: CertStatus.inactive, certInfo: JSON.stringify(cert), pipelineId: 5, acmeAccountAccessId: 9 } as any);
       service.accessService = {
         async getAccessById() {
-          return {
-            getAccount: () => ({
-              accountKey: "account-key",
-              accountUri: "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/acct/1",
-              caType: "awsacm",
-              email: "user@example.com",
-              directoryUrl: awsDirectoryUrl,
-            }),
-          };
+          return { getAccount: () => ({ accountKey: "account-key", accountUri: `${awsDirectoryUrl.replace(/\/directory$/, "")}/acct/1`, caType: "awsacm", email: "user@example.com", directoryUrl: awsDirectoryUrl }) };
         },
       } as any;
-      let updated: any = null;
-      service.repository = {
-        async update(where: any, set: any) {
-          updated = { where, set };
-          return {} as any;
-        },
-      } as any;
-      // 替换 ACME 客户端的吊销请求，记录客户端实际使用的 Directory URL；吊销入口 AcmeService.revokeCert 不打桩
-      const originalRevokeCertificate = acme.Client.prototype.revokeCertificate;
-      const clientDirectoryUrls: string[] = [];
-      const revokedCerts: string[] = [];
-      acme.Client.prototype.revokeCertificate = async function (this: any, crt: string) {
-        clientDirectoryUrls.push(this.opts.directoryUrl);
-        revokedCerts.push(crt);
-      };
-      // 目录探测走 utils.http.request，打桩避免真实网络请求
-      const originalRequest = utils.http.request;
+      service.repository = { async update(where: any, set: any) { updated = { where, set }; return {} as any; } } as any;
+
+      const origRevoke = acme.Client.prototype.revokeCertificate;
+      const origReq = utils.http.request;
+      const clientUrls: string[] = [];
       const probedUrls: string[] = [];
-      utils.http.request = async (req: any) => {
-        probedUrls.push(req.url);
-        return {};
+      acme.Client.prototype.revokeCertificate = async function (this: any, crt: string) {
+        assert.equal(crt, cert.crt);
+        clientUrls.push(this.opts.directoryUrl);
       };
+      utils.http.request = async (req: any) => { probedUrls.push(req.url); return {}; };
       try {
         await service.revoke(1, 2);
       } finally {
-        utils.http.request = originalRequest;
-        acme.Client.prototype.revokeCertificate = originalRevokeCertificate;
+        utils.http.request = origReq;
+        acme.Client.prototype.revokeCertificate = origRevoke;
       }
 
-      assert.deepEqual(clientDirectoryUrls, [awsDirectoryUrl]);
-      assert.deepEqual(probedUrls, [awsDirectoryUrl]);
-      assert.deepEqual(revokedCerts, [cert.crt]);
+      assert.deepEqual(clientUrls, [awsDirectoryUrl]);
+      assert.deepEqual(probedUrls, []);
       assert.equal(updated.set.status, CertStatus.revoked);
     });
 

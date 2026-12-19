@@ -66,11 +66,8 @@ export interface ClientOptions {
 }
 
 export interface FinalizeRateLimitRetryOptions {
-    /** 最多重试次数 */
     maxRetries: number;
-    /** 每次重试前的基础等待毫秒数 */
     delayMs: number;
-    /** 在基础等待上叠加的随机毫秒数上限 */
     jitterMs: number;
 }
 
@@ -90,14 +87,7 @@ export interface ClientAutoOptions {
     waitDnsDiffuseTime?: number;
     dnsServers?: string[];
     allowPrivateNetworks?: boolean;
-    /**
-     * 要求下单后全部授权已为 valid（预验证）。
-     * 有未通过的授权时立即抛出 AuthorizationNotValidError，不创建任何挑战任务
-     */
     requireValidAuthorizations?: boolean;
-    /**
-     * 提交签发（finalize）收到 HTTP 429 时在同一订单上重试；不传则 429 立即抛出
-     */
     finalizeRateLimitRetry?: FinalizeRateLimitRetryOptions;
 }
 

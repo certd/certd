@@ -312,7 +312,6 @@ export class AcmeAccountAccess extends BaseAccess {
           label: provider.builtIn ? provider.title : `${provider.title}（自定义ACME）`,
           needEAB: provider.needEAB === true,
         };
-        // 端点地址由用户填在账号上的颁发机构（AWS ACM），前端据此显示 Directory URL 输入框
         if (getSslProviderFeature(provider.sslProvider)?.directoryUrlFromAccount) {
           option.needDirectoryUrl = true;
         }
@@ -345,11 +344,8 @@ export class AcmeAccountAccess extends BaseAccess {
   private async createAccountInfo(): Promise<AcmeAccountInfo> {
     const directoryUrl = await this.getDirectoryUrl();
     const provider = await this.getProvider();
-    // 自定义ACME与端点地址来自账号的颁发机构（AWS ACM）必须把 Directory URL 传给 AcmeService；其他内置颁发机构走内置端点
-    let serviceDirectoryUrl: string | undefined;
-    if (!provider?.builtIn || getSslProviderFeature(this.caType)?.directoryUrlFromAccount) {
-      serviceDirectoryUrl = directoryUrl;
-    }
+    // 自定义ACME与端点地址来自账号的颁发机构（AWS ACM）必须传 Directory URL；其他内置颁发机构走内置端点
+    const serviceDirectoryUrl = !provider?.builtIn || getSslProviderFeature(this.caType)?.directoryUrlFromAccount ? directoryUrl : undefined;
     const externalAccountBinding = this.eabKid && this.eabHmacKey ? { kid: this.eabKid, hmacKey: this.eabHmacKey } : undefined;
     // 仅本地档的本地CA颁发机构：账号生成是Certd自身的管理操作，携带内部凭证通过门禁
     let extraHeaders: Record<string, string> | undefined;

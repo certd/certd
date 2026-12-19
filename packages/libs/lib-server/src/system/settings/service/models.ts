@@ -101,10 +101,7 @@ export type CustomAcmeProvider = {
   [key: string]: any;
 };
 
-/**
- * 内置颁发机构 AWS ACM：每个 ACME 端点有独立的 Directory URL，由用户填写在 ACME 账号授权上，
- * 因此这里不配置 directoryUrl。已升级实例通过一次性自动修复补入该条目，内容以此定义为准。
- */
+/** 内置颁发机构 AWS ACM（端点 Directory URL 由用户在 ACME 账号上填写，已升级实例由一次性修复补入） */
 export const AWS_ACM_BUILTIN_PROVIDER: CustomAcmeProvider = {
   sslProvider: "awsacm",
   title: "AWS ACM",

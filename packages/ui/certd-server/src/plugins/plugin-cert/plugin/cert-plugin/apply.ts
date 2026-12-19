@@ -67,21 +67,16 @@ const preferredChainConfigs = {
 const preferredChainSupportedProviders = Object.keys(preferredChainConfigs);
 const CERT_APPLY_RETRY_DELAY_MS = 30_000;
 
-/**
- * 域名验证方式说明中的预验证条目；本地 CA 继承这段说明时整段去掉（它不提供预验证）
- */
+/** 预验证与 AWS ACM 说明条目；本地 CA 继承输入定义时按常量精准移除 */
 export const PRE_VALIDATED_CHALLENGE_HELPER = `7.  <b>预验证（仅 AWS ACM）</b>：颁发机构为 AWS ACM 时自动使用且不可更改，无需配置 DNS 授权。需要先在 AWS ACM 中为域名创建 ACME 域名验证并等待其状态变为 VALID（Certd 不会代为完成），验证范围（精确域名、子域名、泛域名）须覆盖待申请的域名，验证用的 CNAME 记录须一直保留
 [AWS ACM ACME 域名验证文档](${AWS_ACM_LINKS.domainValidationDoc})
 [AWS ACM 控制台](${AWS_ACM_LINKS.console})
 `;
-
-/**
- * 颁发机构、加密算法、检查解析重试次数说明中的 AWS ACM 条目；本地 CA 继承这些说明时去掉（它不使用 AWS ACM）
- */
 export const AWS_ACM_SSL_PROVIDER_HELPER =
   "AWS ACM：通过你在 AWS ACM 创建的 ACME 端点签发公共证书，域名需先在 AWS ACM 中完成预验证，并选择 AWS ACM 的 ACME 账号，[使用说明](https://certd.docmirror.cn/guide/use/aws-acm/)";
 export const AWS_ACM_PRIVATE_KEY_TYPE_HELPER = `AWS ACM：可用算法以 ACME 端点允许的为准，[端点说明](${AWS_ACM_LINKS.endpointDoc})`;
 export const AWS_ACM_CHECK_RETRY_HELPER = "AWS ACM：该值同时决定等待签发结果的查询次数，低于 9 时按 9 处理";
+const hideForAwsAcmMergeScript = `return { show: ctx.compute(({form}) => form.sslProvider !== '${AWS_ACM_SSL_PROVIDER}') }`;
 
 const preferredChainMergeScript = (() => {
   const configs = JSON.stringify(preferredChainConfigs);
@@ -243,14 +238,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         { value: PRE_VALIDATED_CHALLENGE_TYPE, label: "预验证（仅 AWS ACM）", disabled: true },
       ],
     },
-    mergeScript: `return {
-      component: {
-        disabled: ctx.compute(({form})=>{
-          return form.sslProvider === '${AWS_ACM_SSL_PROVIDER}'
-        })
-      }
-    }
-    `,
+    mergeScript: `return { component: { disabled: ctx.compute(({form}) => form.sslProvider === '${AWS_ACM_SSL_PROVIDER}') } }`,
     required: true,
     helper: `1. <b>DNS直接验证</b>：当域名dns解析已被本系统支持时（即下方DNS解析服务商选项中可选），推荐选择此方式
 2.  <b>DNS持久验证</b>：需要先配置ACME账号和_validation-persist持久TXT记录，续期时不再增删DNS记录；当前仅 Google证书 可以申请
@@ -661,12 +649,7 @@ ${PRE_VALIDATED_CHALLENGE_HELPER}`,
     },
     maybeNeed: true,
     helper: "跳过本地校验可以加快申请速度，同时也会增加失败概率。",
-    mergeScript: `return {
-      show: ctx.compute(({form})=>{
-        return form.sslProvider !== '${AWS_ACM_SSL_PROVIDER}'
-      })
-    }
-    `,
+    mergeScript: hideForAwsAcmMergeScript,
   })
   skipLocalVerify = false;
 
@@ -691,12 +674,7 @@ ${PRE_VALIDATED_CHALLENGE_HELPER}`,
     },
     maybeNeed: true,
     helper: "等待解析生效时长（秒），如果使用CNAME方式校验，本地验证失败，可以尝试延长此时间（比如5-10分钟）",
-    mergeScript: `return {
-      show: ctx.compute(({form})=>{
-        return form.sslProvider !== '${AWS_ACM_SSL_PROVIDER}'
-      })
-    }
-    `,
+    mergeScript: hideForAwsAcmMergeScript,
   })
   waitDnsDiffuseTime = 30;
 
