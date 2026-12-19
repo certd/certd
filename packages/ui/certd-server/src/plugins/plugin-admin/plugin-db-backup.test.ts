@@ -1,24 +1,52 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import esmock from "esmock";
+import JSZip from "jszip";
+import crypto from "node:crypto";
+import { decryptBackupArchive, generateBackupRsaKeyPair, loadBackupPrivateKey, verifyBackupZip } from "../../modules/db/backup/index.js";
 import { AbstractTaskPlugin, pluginRegistry } from "@certd/pipeline";
 
-describe("DBBackupPlugin SSH cleanup", () => {
+describe("DBBackupPlugin", () => {
   let originalRegistration: any;
+  let workDir: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     originalRegistration = pluginRegistry.getStorage().DBBackupPlugin;
+    workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-plugin-test-"));
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (originalRegistration) {
       pluginRegistry.register("DBBackupPlugin", originalRegistration);
     } else {
       pluginRegistry.unRegister("DBBackupPlugin");
     }
+    if (workDir) {
+      await fs.promises.rm(workDir, { recursive: true, force: true });
+    }
   });
 
-  async function loadPlugin() {
+  async function loadPlugin(opts: {
+    dbConfig?: any;
+    dumpError?: Error;
+  } = {}) {
     const sshCalls: any[] = [];
+    const dumpCalls: any[] = [];
+    const logMessages: string[] = [];
+    const logger = {
+      info(...args: any[]) {
+        logMessages.push(args.map(item => String(item)).join(" "));
+      },
+      warn(...args: any[]) {
+        logMessages.push(args.map(item => String(item)).join(" "));
+      },
+      error(...args: any[]) {
+        logMessages.push(args.map(item => String(item)).join(" "));
+      },
+      addSecret() {},
+    };
     class MockSshClient {
       async uploadFiles() {}
       async exec(options: any) {
@@ -28,24 +56,54 @@ describe("DBBackupPlugin SSH cleanup", () => {
     const loaded = await esmock("./plugin-db-backup.js", {
       "@certd/plugin-plus": { AbstractPlusTaskPlugin: AbstractTaskPlugin },
       "../plugin-lib/ssh/index.js": { SshClient: MockSshClient },
+      "../../modules/db/backup/index.js": {
+        createDatabaseDump: async (dumpOpts: any) => {
+          dumpCalls.push(dumpOpts);
+          if (opts.dumpError) {
+            throw opts.dumpError;
+          }
+          await fs.promises.writeFile(dumpOpts.outputPath, `dump-${dumpOpts.config.type}`);
+        },
+      },
     });
     const plugin = new loaded.DBBackupPlugin();
     plugin.checkAdmin = () => {};
     plugin.getAccess = async () => ({ windows: false });
-    plugin.ctx = { logger: { info() {}, error() {} } } as any;
-    return { plugin, sshCalls };
+    const dbConfig = opts.dbConfig || { type: "sqlite", database: path.join(workDir, "db.sqlite") };
+    plugin.ctx = {
+      logger,
+      serviceGetter: {
+        get: async (name: string) => {
+          if (name === "dbBackupConfig") {
+            return dbConfig;
+          }
+          throw new Error(`unexpected service: ${name}`);
+        },
+      },
+    } as any;
+    plugin.logger = logger as any;
+    return { plugin, sshCalls, dumpCalls, logger, logMessages };
+  }
+
+  function configureLocalBackup(plugin: any) {
+    Object.assign(plugin, {
+      backupMode: "local",
+      backupDir: path.join(workDir, "out"),
+      filePrefix: "Certd_db_backup",
+      withUpload: false,
+      retainDays: 0,
+    });
   }
 
   it("quotes remote directory and filename prefix as literal shell arguments", async () => {
-    const { plugin, sshCalls } = await loadPlugin();
+    const { plugin, sshCalls, logger } = await loadPlugin();
     Object.assign(plugin, {
       backupDir: "/srv/backup with ' quote; touch /tmp/should-not-run",
       filePrefix: "db' ; touch /tmp/also-no",
       retainDays: 20,
       sshAccessId: 1,
-      logger: {},
     });
-    Object.defineProperty(plugin, "logger", { value: { info() {}, error() {} }, writable: true, configurable: true });
+    Object.defineProperty(plugin, "logger", { value: logger, writable: true, configurable: true });
 
     await (plugin as any).sshBackup("local.zip", plugin.backupDir, `${plugin.backupDir}/file.zip`);
 
@@ -56,15 +114,213 @@ describe("DBBackupPlugin SSH cleanup", () => {
 
   it("rejects path-like filename prefixes before creating temporary files", async () => {
     const { plugin } = await loadPlugin();
-    Object.assign(plugin, { filePrefix: "../../outside", retainDays: 0, backupMode: "local", logger: {} });
+    Object.assign(plugin, { filePrefix: "../../outside", retainDays: 0, backupMode: "local" });
 
     await assert.rejects(() => plugin.execute(), /备份文件前缀格式无效/);
   });
 
   it("rejects non-integer retention days", async () => {
     const { plugin } = await loadPlugin();
-    Object.assign(plugin, { filePrefix: "db_backup", retainDays: "1; touch /tmp/no", backupMode: "ssh", logger: {} });
+    Object.assign(plugin, { filePrefix: "Certd_db_backup", retainDays: "1; touch /tmp/no", backupMode: "ssh" });
 
     await assert.rejects(() => plugin.execute(), /保留天数必须是非负整数/);
+  });
+
+  it("自动按当前数据库类型生成未加密zip备份并保存本地备份", async () => {
+    const { plugin, dumpCalls } = await loadPlugin({
+      dbConfig: {
+        type: "mysql",
+        host: "127.0.0.1",
+        port: 3306,
+        username: "root",
+        password: "secret",
+        database: "certd",
+      },
+    });
+    configureLocalBackup(plugin);
+    await plugin.execute();
+
+    assert.equal(dumpCalls.length, 1);
+    assert.equal(dumpCalls[0].config.type, "mysql");
+    assert.match(dumpCalls[0].outputPath, /Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL\.sql$/);
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL\.zip$/);
+    const zip = await JSZip.loadAsync(await fs.promises.readFile(path.join(plugin.backupDir, files[0])));
+    const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
+    assert.equal(entries.length, 2);
+    assert.ok(entries.includes("manifest.json"));
+    assert.ok(entries.some(name => /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL\.sql$/.test(name)));
+  });
+
+  it("支持 PostgreSQL 与 SQLite 统一 ZIP 备份文件", async () => {
+    const pg = await loadPlugin({
+      dbConfig: {
+        type: "postgres",
+        host: "127.0.0.1",
+        port: 5432,
+        username: "postgres",
+        password: "secret",
+        database: "certd",
+      },
+    });
+    configureLocalBackup(pg.plugin);
+    await pg.plugin.execute();
+    const pgFiles = await fs.promises.readdir(pg.plugin.backupDir);
+    assert.match(pgFiles[0], /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_PostgreSQL\.zip$/);
+    const pgZip = await JSZip.loadAsync(await fs.promises.readFile(path.join(pg.plugin.backupDir, pgFiles[0])));
+    const pgEntries = Object.keys(pgZip.files).filter(name => !pgZip.files[name].dir);
+    assert.equal(pgEntries.length, 2);
+    assert.ok(pgEntries.includes("manifest.json"));
+    assert.ok(pgEntries.some(name => /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_PostgreSQL\.sql$/.test(name)));
+
+    await fs.promises.rm(pg.plugin.backupDir, { recursive: true, force: true });
+    const sqlite = await loadPlugin();
+    configureLocalBackup(sqlite.plugin);
+    await sqlite.plugin.execute();
+    const sqliteFiles = await fs.promises.readdir(sqlite.plugin.backupDir);
+    assert.match(sqliteFiles[0], /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_SQLite\.zip$/);
+    const sqliteZip = await JSZip.loadAsync(await fs.promises.readFile(path.join(sqlite.plugin.backupDir, sqliteFiles[0])));
+    const sqliteEntries = Object.keys(sqliteZip.files).filter(name => !sqliteZip.files[name].dir);
+    assert.equal(sqliteEntries.length, 2);
+    assert.ok(sqliteEntries.includes("manifest.json"));
+    assert.ok(sqliteEntries.some(name => /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_SQLite\.sqlite$/.test(name)));
+  });
+
+  it("设置ZIP密码后只保存WinZip AES-256加密的 zip 文件并可输入密码验证", async () => {
+    const { plugin } = await loadPlugin({
+      dbConfig: { type: "postgres", database: "certd" },
+    });
+    const password = "zip-pass:中文!";
+    configureLocalBackup(plugin);
+    plugin.backupPassword = password;
+    await plugin.execute();
+
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_PostgreSQL-encrypt\.zip$/);
+    const zipPath = path.join(plugin.backupDir, files[0]);
+    const manifest = await verifyBackupZip(zipPath, { password });
+    assert.equal(manifest.database_type, "postgres");
+    await assert.rejects(() => verifyBackupZip(zipPath, { password: "wrong-password" }), /密码错误|认证失败/);
+  });
+
+  it("设置RSA公钥后只保存 -encrypt.zip.enc 文件并可用私钥解密", async () => {
+    const { plugin } = await loadPlugin({
+      dbConfig: { type: "mysql", database: "certd" },
+    });
+    const keyPair = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    configureLocalBackup(plugin);
+    plugin.backupKey = keyPair.publicKey;
+    await plugin.execute();
+
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL-encrypt\.zip\.enc$/);
+    const encPath = path.join(plugin.backupDir, files[0]);
+    const decPath = path.join(workDir, "decrypted.zip");
+    await decryptBackupArchive({ inputPath: encPath, outputPath: decPath, privateKey: keyPair.privateKey });
+    const zip = await JSZip.loadAsync(await fs.promises.readFile(decPath), { checkCRC32: true });
+    const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
+    assert.equal(entries.length, 2);
+    assert.ok(entries.includes("manifest.json"));
+  });
+
+  it("同时填写ZIP密码和RSA公钥时拒绝执行", async () => {
+    const { plugin } = await loadPlugin();
+    configureLocalBackup(plugin);
+    plugin.backupPassword = "password";
+    plugin.backupKey = "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----";
+    await assert.rejects(() => plugin.execute(), /只能填写一个/);
+  });
+
+  it("支持生成无口令/口令保护的RSA密钥并校验公私钥匹配，服务器不保存或记录私钥", async () => {
+    const { plugin, logMessages } = await loadPlugin();
+    const plain = await generateBackupRsaKeyPair(2048);
+    assert.match(plain.publicKey, /-----BEGIN PUBLIC KEY-----/);
+    assert.match(plain.privateKey, /-----BEGIN PRIVATE KEY-----/);
+    assert.match(plain.privateKey, /-----BEGIN RSA PRIVATE KEY-----|-----BEGIN PRIVATE KEY-----/);
+    assert.ok(loadBackupPrivateKey(plain.privateKey));
+
+    const protectedPair = await generateBackupRsaKeyPair(2048, "key-pass-123");
+    assert.match(protectedPair.privateKey, /-----BEGIN ENCRYPTED PRIVATE KEY-----/);
+    assert.throws(() => loadBackupPrivateKey(protectedPair.privateKey, "wrong-pass"), /私钥格式无效/);
+    assert.ok(loadBackupPrivateKey(protectedPair.privateKey, "key-pass-123"));
+
+    const matched = await plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: plain.privateKey });
+    assert.equal(matched.matched, true);
+    const matchedProtected = await plugin.onVerifyKeyPair({
+      publicKey: protectedPair.publicKey,
+      privateKey: protectedPair.privateKey,
+      passphrase: "key-pass-123",
+    });
+    assert.equal(matchedProtected.matched, true);
+    plugin.backupKey = plain.publicKey;
+    const matchedFromField = await plugin.onVerifyKeyPair({ privateKey: plain.privateKey });
+    assert.equal(matchedFromField.matched, true);
+    const notMatched = await plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: protectedPair.privateKey, passphrase: "key-pass-123" });
+    assert.equal(notMatched.matched, false);
+    await assert.rejects(
+      () => plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: protectedPair.privateKey, passphrase: "wrong-pass" }),
+      /私钥格式无效/
+    );
+
+    const serialized = JSON.stringify(Object.values(plugin as any).filter(value => typeof value === "string"));
+    assert.equal(serialized.includes("PRIVATE KEY"), false);
+    assert.equal(logMessages.join("\n").includes("PRIVATE KEY"), false);
+
+    plugin.checkAdmin = AbstractTaskPlugin.prototype.checkAdmin;
+    plugin.ctx.user = { role: "user", id: 2 };
+    await assert.rejects(() => plugin.onVerifyKeyPair({ publicKey: plain.publicKey, privateKey: plain.privateKey }), /管理员/);
+  });
+
+  it("备份命令失败时向上抛出错误并清理临时目录", async () => {
+    const { plugin, dumpCalls } = await loadPlugin({
+      dbConfig: { type: "postgres", database: "certd" },
+      dumpError: new Error("pg_dump 执行失败"),
+    });
+    configureLocalBackup(plugin);
+    await assert.rejects(() => plugin.execute(), /pg_dump 执行失败/);
+    assert.equal(dumpCalls.length, 1);
+    assert.equal(fs.existsSync(dumpCalls[0].tempDir), false);
+    assert.equal(fs.existsSync(plugin.backupDir), false);
+  });
+
+  it("无法获取数据库配置时失败而不是返回成功", async () => {
+    const { plugin } = await loadPlugin();
+    delete (plugin.ctx as any).serviceGetter;
+    configureLocalBackup(plugin);
+    await assert.rejects(() => plugin.execute(), /无法获取当前数据库配置/);
+  });
+
+  it("本地过期清理只删除当前前缀的 zip 备份文件", async () => {
+    const { plugin } = await loadPlugin();
+    configureLocalBackup(plugin);
+    plugin.retainDays = 20;
+    const outDir = plugin.backupDir;
+    await fs.promises.mkdir(outDir, { recursive: true });
+    const oldDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const oldBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_SQLite.zip");
+    const oldEncBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_MySQL.zip.enc");
+    const oldOther = path.join(outDir, "unrelated.txt");
+    await fs.promises.writeFile(oldBackup, "old");
+    await fs.promises.writeFile(oldEncBackup, "old-enc");
+    await fs.promises.writeFile(oldOther, "keep");
+    await fs.promises.utimes(oldBackup, oldDate, oldDate);
+    await fs.promises.utimes(oldEncBackup, oldDate, oldDate);
+    await fs.promises.utimes(oldOther, oldDate, oldDate);
+
+    const source = path.join(workDir, "new.zip");
+    await fs.promises.writeFile(source, "new");
+    await (plugin as any).localBackup(source, outDir, path.join(outDir, `Certd_db_backup_20261219_v${JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version}_PostgreSQL.zip`));
+
+    assert.equal(fs.existsSync(oldBackup), false);
+    assert.equal(fs.existsSync(oldEncBackup), false);
+    assert.equal(fs.existsSync(oldOther), true);
+    assert.equal(fs.existsSync(path.join(outDir, `Certd_db_backup_20261219_v${JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version}_PostgreSQL.zip`)), true);
   });
 });

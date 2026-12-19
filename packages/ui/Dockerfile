@@ -44,10 +44,18 @@ RUN if [ -f /etc/debian_version ]; then \
             iputils-ping \
             dnsutils \
             iproute2 \
+            mariadb-client \
+        && mkdir -p /usr/share/keyrings \
+        && wget -qO /usr/share/keyrings/pgdg.asc https://mirrors.aliyun.com/postgresql/repos/apt/ACCC4CF8.asc \
+        && . /etc/os-release \
+        && echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://mirrors.aliyun.com/postgresql/repos/apt ${VERSION_CODENAME}-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+        && apt-get update \
+        && apt-get install -y --no-install-recommends postgresql-client-18 \
         && apt-get clean \
         && rm -rf /var/lib/apt/lists/*; \
     elif [ -f /etc/alpine-release ]; then \
-        apk add --no-cache openssl wget ca-certificates; \
+        apk add --no-cache openssl wget ca-certificates mariadb-client \
+        && (apk add --no-cache postgresql18-client || apk add --no-cache --repository https://mirrors.aliyun.com/alpine/v3.23/main postgresql18-client); \
     else \
         echo "Unsupported base image"; exit 1; \
     fi

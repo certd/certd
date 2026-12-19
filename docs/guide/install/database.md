@@ -2,8 +2,10 @@
 
 certd支持如下几种数据库：
 1. sqlite3 (默认)
-2. mysql 
+2. mysql / mariadb
 3. postgresql
+
+数据库备份任务会自动识别当前运行配置的数据库类型，并分别使用 SQLite Online Backup API、`mysqldump`/`mariadb-dump` 或 `pg_dump` 生成一致性备份；使用 MySQL/PostgreSQL 时请确保运行环境已安装对应的客户端工具（官方 Docker 镜像已内置）。MySQL/MariaDB 如需严格的一致性快照，业务表应使用 InnoDB 引擎。
    
 您可以按如下两种方式切换数据库
 

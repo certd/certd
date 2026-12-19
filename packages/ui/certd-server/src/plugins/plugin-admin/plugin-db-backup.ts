@@ -3,20 +3,34 @@ import fs from "fs";
 import path from "path";
 import dayjs from "dayjs";
 import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
-import JSZip from "jszip";
-import * as os from "node:os";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
-import { pipeline } from "stream/promises";
+import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, getDbBackupFileKind, hashFile, verifyBackupRsaKeyPair, withTempDir } from "../../modules/db/backup/index.js";
+import { createRequire } from "node:module";
+import crypto from "node:crypto";
 const defaultBackupDir = "certd_backup";
-const defaultFilePrefix = "db_backup";
+const defaultFilePrefix = "Certd_db_backup";
+const require = createRequire(import.meta.url);
+let cachedCertdVersion: string | undefined;
+
+function getCertdVersion() {
+  if (cachedCertdVersion !== undefined) {
+    return cachedCertdVersion;
+  }
+  try {
+    cachedCertdVersion = String(require("../../../package.json").version || "unknown");
+  } catch (e) {
+    cachedCertdVersion = "unknown";
+  }
+  return cachedCertdVersion;
+}
 
 @IsTaskPlugin({
   name: "DBBackupPlugin",
   title: "数据库备份",
   icon: "lucide:database-backup",
-  desc: "【仅管理员可用】仅支持备份SQLite数据库",
-  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Back up the SQLite database." } },
+  desc: "【仅管理员可用】自动识别当前数据库（SQLite/MySQL/PostgreSQL）并备份，支持ZIP AES-256密码和RSA公钥加密",
+  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Automatically detect and back up the current database (SQLite/MySQL/PostgreSQL), with AES-256 ZIP password or RSA public-key encryption." } },
   group: pluginGroups.admin.key,
   showRunStrategy: true,
   default: {
@@ -122,6 +136,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
 
   @TaskInput({
     title: "备份文件前缀",
+    value: defaultFilePrefix,
     component: {
       name: "a-input",
       vModel: "value",
@@ -144,6 +159,54 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   withUpload = true;
 
   @TaskInput({
+    title: "ZIP密码（AES-256）",
+    component: {
+      name: "input-password",
+      vModel: "value",
+      placeholder: "留空则不启用",
+    },
+    helper: "标准 WinZip AES-256 加密ZIP，输出仍为 .zip，可在 Windows/普通系统使用支持AES-256 ZIP的解压工具（如7-Zip、WinRAR等）直接输入密码解压。注意：WinZip AES-256标准固定使用PBKDF2-SHA1 1000次派生，请使用高熵随机密码（建议16位以上），高敏感备份建议使用RSA公钥加密",
+    required: false,
+  })
+  backupPassword = "";
+
+  @TaskInput({
+    title: "RSA公钥加密（高等级，公钥加密/私钥解密）",
+    component: {
+      name: "rsa-key-generator",
+      vModel: "value",
+      placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径，也可点击生成密钥对",
+    },
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；可点击生成在浏览器本地生成无口令或口令保护密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配。服务器只保存公钥，不保存或记录私钥。与ZIP密码只能填写一个",
+    required: false,
+  })
+  backupKey = "";
+
+  @TaskInput({
+    title: "pg_dump命令路径",
+    component: {
+      name: "a-input",
+      vModel: "value",
+      placeholder: "可选，默认自动选择最高版本pg_dump",
+    },
+    helper: "备份PostgreSQL 18时需安装PostgreSQL 18客户端（postgresql-client-18）。默认自动选择/usr/lib/postgresql下最高版本pg_dump；也可指定路径，例如 /usr/lib/postgresql/18/bin/pg_dump",
+    required: false,
+  })
+  pgDumpPath = "";
+
+  @TaskInput({
+    title: "允许跳过MySQL一致性检查",
+    value: false,
+    component: {
+      name: "a-switch",
+      vModel: "checked",
+    },
+    helper: "默认关闭：MySQL备份前必须确认全部业务表为InnoDB，权限不足/客户端缺失/检测到非InnoDB表都会终止备份。仅在管理员明确接受一致性风险时开启，不推荐",
+    required: false,
+  })
+  allowMysqlEngineCheckFailure = false;
+
+  @TaskInput({
     title: "删除过期备份",
     component: {
       name: "a-input-number",
@@ -157,9 +220,31 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
 
   async onInstance() {}
 
+  async onVerifyKeyPair(data: { publicKey?: string; privateKey?: string; passphrase?: string } = {}) {
+    this.checkAdmin();
+    const publicKey = String(data?.publicKey || this.backupKey || "").trim();
+    const privateKey = String(data?.privateKey || "");
+    const passphrase = data?.passphrase ? String(data.passphrase) : undefined;
+    if (!publicKey) {
+      throw new Error("请先配置或生成RSA公钥");
+    }
+    if (!privateKey) {
+      throw new Error("请输入需要校验的RSA私钥");
+    }
+    const matched = verifyBackupRsaKeyPair(publicKey, privateKey, passphrase);
+    this.logger.info(`RSA公私钥匹配校验${matched ? "通过" : "未通过"}`);
+    return { matched };
+  }
+
   async execute(): Promise<void> {
+    if (this.backupPassword) {
+      this.registerSecret(this.backupPassword);
+    }
     this.checkAdmin();
 
+    if (this.backupPassword && this.backupKey) {
+      throw new Error("ZIP密码和RSA公钥加密只能填写一个，请选择其中一种加密方式");
+    }
     if (!/^[A-Za-z0-9._-]+$/.test(this.filePrefix || defaultFilePrefix)) {
       throw new Error("备份文件前缀格式无效");
     }
@@ -167,88 +252,100 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       throw new Error("保留天数必须是非负整数");
     }
 
-    this.logger.info("开始备份数据库");
-
-    let dbPath = process.env.certd_typeorm_dataSource_default_database;
-    dbPath = dbPath || "./data/db.sqlite";
-    if (!fs.existsSync(dbPath)) {
-      this.logger.error("数据库文件不存在：", dbPath);
-      return;
+    const dbConfig = await this.getDbBackupConfig();
+    this.logger.info(`开始备份数据库，当前数据库类型：${dbConfig.type}`);
+    const dbKind = getDbBackupFileKind(dbConfig.type);
+    const certdVersion = getCertdVersion();
+    const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
+    const now = dayjs();
+    const dateLabel = now.format("YYYYMMDD");
+    const timeLabel = now.format("HHmmss_SSS");
+    const rawStepId = String(this.ctx?.step?.id || "").replaceAll(/[^A-Za-z0-9]/g, "");
+    const uniqueTag = rawStepId.length >= 8 ? rawStepId.slice(-8) : crypto.randomBytes(4).toString("hex");
+    const backupBaseName = `${this.filePrefix}_${dateLabel}_${timeLabel}_${uniqueTag}_${versionLabel}_${dbKind}`;
+    const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
+    let archiveFilename = `${backupBaseName}.zip`;
+    if (this.backupPassword) {
+      archiveFilename = `${backupBaseName}-encrypt.zip`;
     }
-    const dbTmpFilename = `${this.filePrefix}_${dayjs().format("YYYYMMDD_HHmmss")}_sqlite`;
-    const dbZipFilename = `${dbTmpFilename}.zip`;
-    const tempDir = path.resolve(os.tmpdir(), "certd_backup");
-    if (!fs.existsSync(tempDir)) {
-      await fs.promises.mkdir(tempDir, { recursive: true });
-    }
-    const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
-    const dbZipPath = path.resolve(tempDir, dbZipFilename);
 
-    try {
-      //复制到临时目录
-      await fs.promises.copyFile(dbPath, dbTmpPath);
-      // //本地压缩
-      // const zip = new JSZip();
-      // const stream = fs.createReadStream(dbTmpPath);
-      // // 使用流的方式添加文件内容
-      // zip.file(dbTmpFilename, stream, {binary: true, compression: 'DEFLATE'});
-
-      // const uploadDir = path.resolve('data', 'upload');
-      // if (this.withUpload && fs.existsSync(uploadDir)) {
-      //   zip.folder(uploadDir);
-      // }
-
-      // const content = await zip.generateAsync({type: 'nodebuffer'});
-
-      // await fs.promises.writeFile(dbZipPath, content);
-      // 创建可写流
-      const outputStream = fs.createWriteStream(dbZipPath);
-      const zip = new JSZip();
-
-      // 添加数据库文件
-      const dbStream = fs.createReadStream(dbTmpPath);
-      zip.file(dbTmpFilename, dbStream, { binary: true, compression: "DEFLATE" });
-
-      // 处理上传目录
-      const uploadDir = path.resolve("data", "upload");
-      if (this.withUpload && fs.existsSync(uploadDir)) {
-        zip.folder("upload"); // 注意：这里应该是相对路径
-      }
-
-      // 使用流式生成
-      const zipStream = zip.generateNodeStream({
-        type: "nodebuffer",
-        streamFiles: true,
-        compression: "DEFLATE",
+    await withTempDir("certd_backup_", async tempDir => {
+      const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
+      const archivePath = path.resolve(tempDir, archiveFilename);
+      await createDatabaseDump({
+        config: dbConfig,
+        outputPath: dbTmpPath,
+        tempDir,
+        logger: this.logger,
+        signal: this.ctx?.signal,
+        allowMysqlEngineCheckFailure: this.allowMysqlEngineCheckFailure,
+        pgDumpPath: this.pgDumpPath || undefined,
       });
 
-      // 管道传输
-      await pipeline(zipStream, outputStream);
-      this.logger.info(`数据库文件压缩完成:${dbZipPath}`);
+      const archive = await createBackupArchive({
+        dumpPath: dbTmpPath,
+        dumpFilename: dbTmpFilename,
+        dbType: dbConfig.type,
+        outputZipPath: archivePath,
+        uploadDir: path.resolve("data", "upload"),
+        withUpload: this.withUpload,
+        zipPassword: this.backupPassword || undefined,
+        logger: this.logger,
+      });
+      if (this.backupPassword) {
+        this.logger.info("数据库备份ZIP已启用AES-256密码保护");
+      }
+      this.logger.info(`数据库备份归档完成:${archivePath}，sha256:${archive.zipSha256}`);
+
+      let backupLocalPath = archivePath;
+      let backupFilename = archiveFilename;
+      if (this.backupKey) {
+        backupFilename = `${backupBaseName}-encrypt.zip.enc`;
+        const encryptedPath = path.resolve(tempDir, backupFilename);
+        const encryption = await encryptBackupArchive({
+          inputPath: archivePath,
+          outputPath: encryptedPath,
+          publicKey: this.backupKey,
+          logger: this.logger,
+          signal: this.ctx?.signal,
+        });
+        await fs.promises.rm(archivePath, { force: true });
+        backupLocalPath = encryptedPath;
+        this.logger.info(`数据库备份文件已使用RSA公钥加密:${encryptedPath}，sha256:${encryption.sha256}`);
+      }
 
       this.logger.info("开始备份，当前备份方式：", this.backupMode);
       const backupDir = this.backupDir || defaultBackupDir;
-      const backupFilePath = `${backupDir}/${dbZipFilename}`;
+      const backupFilePath = `${backupDir}/${backupFilename}`;
 
       if (this.backupMode === "local") {
-        await this.localBackup(dbZipPath, backupDir, backupFilePath);
+        await this.localBackup(backupLocalPath, backupDir, backupFilePath);
       } else if (this.backupMode === "ssh") {
-        await this.sshBackup(dbZipPath, backupDir, backupFilePath);
+        await this.sshBackup(backupLocalPath, backupDir, backupFilePath);
       } else if (this.backupMode === "oss") {
-        await this.ossBackup(dbZipPath, backupDir, backupFilePath);
+        await this.ossBackup(backupLocalPath, backupDir, backupFilePath);
       } else {
         throw new Error(`不支持的备份方式:${this.backupMode}`);
       }
-    } finally {
-      //删除临时目录
-      await fs.promises.rm(tempDir, { recursive: true, force: true });
-    }
+    });
 
     this.logger.info("数据库备份完成");
   }
 
+  private async getDbBackupConfig(): Promise<DbBackupConfig> {
+    const serviceGetter = this.ctx?.serviceGetter;
+    if (!serviceGetter) {
+      throw new Error("无法获取当前数据库配置，数据库备份配置服务不可用");
+    }
+    const config = await serviceGetter.get<DbBackupConfig>("dbBackupConfig");
+    if (!config?.type || !config?.database) {
+      throw new Error("无法获取当前数据库配置");
+    }
+    return config;
+  }
+
   private async localBackup(dbPath: string, backupDir: string, backupPath: string) {
-    if (!backupPath.startsWith("/")) {
+    if (!path.isAbsolute(backupPath)) {
       backupPath = path.join("./data/", backupPath);
     }
     const dir = path.dirname(backupPath);
@@ -256,7 +353,30 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       await fs.promises.mkdir(dir, { recursive: true });
     }
     backupPath = path.resolve(backupPath);
-    await fs.promises.copyFile(dbPath, backupPath);
+    const tempPath = `${backupPath}.part-${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      await fs.promises.copyFile(dbPath, tempPath);
+      const sourceHash = await hashFile(dbPath);
+      const targetHash = await hashFile(tempPath);
+      if (sourceHash.size !== targetHash.size || sourceHash.sha256 !== targetHash.sha256) {
+        throw new Error("本地备份文件写入后完整性校验失败");
+      }
+      try {
+        await fs.promises.link(tempPath, backupPath);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EEXIST") {
+          throw new Error(`本地备份文件已存在：${backupPath}`);
+        }
+        if (code === "EPERM" || code === "ENOSYS" || code === "EXDEV" || code === "EACCES") {
+          await fs.promises.copyFile(tempPath, backupPath, fs.constants.COPYFILE_EXCL);
+        } else {
+          throw e;
+        }
+      }
+    } finally {
+      await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+    }
     this.logger.info("备份文件路径：", backupPath);
 
     if (this.retainDays > 0) {
@@ -266,8 +386,15 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       const now = Date.now();
       let count = 0;
       files.forEach(file => {
+        const isBackupFile = file.endsWith(".dump") || file.endsWith(".zip") || file.endsWith(".zip.enc");
+        if (!file.startsWith(`${this.filePrefix}_`) || !isBackupFile) {
+          return;
+        }
         const filePath = path.join(dir, file);
         const stat = fs.statSync(filePath);
+        if (!stat.isFile()) {
+          return;
+        }
         if (now - stat.mtimeMs > this.retainDays * 24 * 60 * 60 * 1000) {
           fs.unlinkSync(filePath as fs.PathLike);
           count++;
@@ -299,7 +426,9 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         // script = `forfiles /p ${backupDir} /s /d -${this.retainDays} /c "cmd /c del @path"`;
       } else {
         const quoteShell = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-        script = [`cd -- ${quoteShell(backupDir)}`, "echo 备份目录", "pwd", `find . -type f -mtime +${Number(this.retainDays)} -name ${quoteShell(`${this.filePrefix}_*.zip`)} -exec rm -f {} \\;`];
+        const zipPattern = quoteShell(`${this.filePrefix}_*.zip`);
+        const encPattern = quoteShell(`${this.filePrefix}_*.zip.enc`);
+        script = [`cd -- ${quoteShell(backupDir)}`, "echo 备份目录", "pwd", `find . -type f -mtime +${Number(this.retainDays)} \\( -name ${zipPattern} -o -name ${encPattern} \\) -exec rm -f {} \\;`];
       }
 
       await sshClient.exec({
