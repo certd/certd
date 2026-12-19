@@ -2,13 +2,29 @@
 
 Certd 支持 SQLite、MySQL（含 MariaDB）和 PostgreSQL。专业版管理员创建「数据库备份」流水线任务后，任务会自动读取当前 Certd 使用的数据库配置，按数据库类型生成对应备份，无需手动选择数据库类型：
 
-| 当前数据库 | 使用的备份方式 | 压缩包内文件 |
+| 当前数据库 | 使用的备份方式 | 压缩包内数据库文件 |
 | --- | --- | --- |
-| SQLite | 复制数据库文件 | `db_backup_时间_sqlite` |
+| SQLite | SQLite Online Backup API（一致性副本，`.sqlite` 文件） | `db_backup_时间_sqlite.sqlite` |
 | MySQL / MariaDB | `mysqldump` 或 `mariadb-dump` | `db_backup_时间_mysql.sql` / `db_backup_时间_mariadb.sql` |
 | PostgreSQL | `pg_dump` | `db_backup_时间_postgres.sql` |
 
-MySQL/MariaDB 备份默认使用单事务一致性导出，PostgreSQL 导出为纯文本 SQL。备份命令失败、数据库不可连接或备份文件未生成时任务会直接失败，不会把失败当成成功。运行环境需要安装对应的数据库客户端工具，官方 Docker 镜像已内置 `mariadb-client` 和 `postgresql-client`；源码或其他方式部署时，请通过系统包管理器安装 `mysqldump`/`mariadb-dump` 或 `pg_dump`。
+无论哪种数据库，最终都会自动压缩为通用 ZIP 格式，压缩包内包含数据库导出文件、`manifest.json` 以及开启「附加上传文件」后的 `upload/` 目录。SQLite 备份不是普通文件拷贝，也不是 `.bak`，而是通过 SQLite Online Backup API（优先 `better-sqlite3`，不可用时使用 `sqlite3 .backup`）生成的一致性 `.sqlite` 数据库文件，兼容 WAL 模式。MySQL/MariaDB 使用单事务一致性导出；如果检测到非 InnoDB 表会在日志中给出警告，请尽量确保业务表使用 InnoDB。PostgreSQL 导出为纯文本 SQL。
+
+备份凭据通过权限为 `0600` 的临时配置文件传递给客户端，并在任务结束后清理；不会写入命令行参数或日志，也不会继承宿主机的 `PG*`/`MYSQL_*` 连接环境变量。PostgreSQL/MySQL 的 SSL 私钥文件要求仅当前运行用户可读（例如 `0600`），过宽权限会被拒绝。
+
+备份命令失败、数据库不可连接、子进程超时或备份文件未生成时任务会直接失败，不会把失败当成成功。运行环境需要安装对应的数据库客户端工具，官方 Docker 镜像已内置 `mariadb-client` 和 `postgresql-client`；源码或其他方式部署时，请通过系统包管理器安装 `mysqldump`/`mariadb-dump` 或 `pg_dump`。开启「附加上传文件」时，`data/upload` 下的普通文件会递归写入 ZIP 的 `upload/` 目录（符号链接会被跳过）。
+
+每个 ZIP 备份都包含 `manifest.json`，记录备份格式版本、数据库类型、创建时间，以及数据库导出文件和上传文件的 SHA-256、大小；恢复前可解压并使用 `manifest.json` 校验文件完整性。日志中也会输出备份 ZIP 的 SHA-256。
+
+### 备份加密密码
+
+在任务中填写「备份加密密码」后，会先完成数据库导出、ZIP 打包和 manifest 生成，再用 OpenSSL 兼容格式对整份 ZIP 加密，最终只保存和上传 `db_backup_时间_数据库.zip.enc`，明文 ZIP 会立即删除。加密参数为 AES-256-CBC + PBKDF2（SHA-256，200000 次迭代），可通过标准 `openssl` 命令解密：
+
+```shell
+openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -in db_backup_时间_数据库.zip.enc -out db_backup_时间_数据库.zip
+```
+
+命令会交互式提示输入密码。解密后按前述方式校验 `manifest.json` 并恢复数据库。密码不会写入备份包，请单独妥善保管；忘记密码将无法恢复备份。未填写密码时保持普通 `.zip` 输出。
 
 ## 自动备份
 
@@ -30,8 +46,9 @@ MySQL/MariaDB 备份默认使用单事务一致性导出，PostgreSQL 导出为�
 1. 停止 Certd，并保留当前数据目录的备份。
 2. 按备份类型恢复：
 
-- **SQLite**：解压 ZIP，把备份中的 SQLite 文件恢复到服务所用的数据库路径，默认文件名为 `db.sqlite`。如压缩包包含上传目录，也一并恢复。授权加密密钥应来自同一实例的数据备份。
-- **MySQL / MariaDB**：在目标数据库执行 `mysql -u <用户> -p <数据库名> < db_backup_时间_mysql.sql`（MariaDB 可使用 `mariadb` 客户端），再按需恢复上传文件和数据目录。
-- **PostgreSQL**：在目标数据库执行 `psql -U <用户> -d <数据库名> -f db_backup_时间_postgres.sql`，再按需恢复上传文件和数据目录。
+- 解压 ZIP 后先查看 `manifest.json`，按其中的 `size` 和 `sha256` 校验数据库导出文件及 `upload/` 文件。
+- **SQLite**：把备份中的 SQLite 文件恢复到服务所用的数据库路径，默认文件名为 `db.sqlite`。如压缩包包含 `upload/` 目录，也一并恢复。授权加密密钥应来自同一实例的数据备份。
+- **MySQL / MariaDB**：在目标数据库执行 `mysql -u <用户> -p <数据库名> < db_backup_时间_mysql.sql`（MariaDB 可使用 `mariadb` 客户端），再按需恢复 `upload/` 目录和数据目录。
+- **PostgreSQL**：在目标数据库执行 `psql -U <用户> -d <数据库名> -f db_backup_时间_postgres.sql`，再按需恢复 `upload/` 目录和数据目录。
 
 3. 恢复后先在隔离环境启动恢复后的实例，检查登录、证书和授权，再启用定时任务。若授权读取失败，核对加密密钥文件是否与该数据库配套。

@@ -63,5 +63,7 @@ describe("TaskServiceGetter local CA signer boundary", () => {
     const restricted: any = restrictServiceGetter(createGetter(appCtx).forPlugin("DBBackupPlugin"));
     const restrictedConfig = await restricted.get("dbBackupConfig");
     assert.equal(restrictedConfig.database, "certd");
+
+    await assert.rejects(() => backupPlugin.get("dbAdapter"), /not in whitelist/);
   });
 });

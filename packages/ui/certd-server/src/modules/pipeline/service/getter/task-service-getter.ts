@@ -19,11 +19,12 @@ import { LocalCaService } from "../../../local-ca/service/local-ca-service.js";
 import { DbAdapter } from "../../../db/index.js";
 
 const serviceNames = ["ocrService", "certInfoService", "customAcmeProviderService"];
-// 服务端按插件类型硬编码本地CA能力白名单，不信任插件自声明
-const TRUSTED_LOCAL_CA_PLUGINS: Record<string, string[]> = {
-  CertApplyLocalCa: ["localCaGetter", "localCaSignerGetter"],
+// 服务端能力注册表，不信任插件自声明；插件类型由服务端流水线步骤定义产生
+const PLUGIN_CAPABILITIES: Record<string, string[]> = {
+  CertApplyLocalCa: ["local-ca.read", "local-ca.sign"],
   // 本地CA账号注册只读取 internalToken 通过 only-local 门禁，不授予签发或私钥能力
-  acmeAccount: ["localCaGetter"],
+  acmeAccount: ["local-ca.read"],
+  DBBackupPlugin: ["database.backup.read-config"],
 };
 export class TaskServiceGetter implements IServiceGetter {
   private userId: number;
@@ -39,12 +40,8 @@ export class TaskServiceGetter implements IServiceGetter {
   forPlugin(pluginType: string): IServiceGetter {
     return new TaskServiceGetter(this.userId, this.projectId, this.appCtx, pluginType);
   }
-  private hasLocalCaCapability(name: string): boolean {
-    // 仅服务端白名单内插件类型可获取本地CA能力；第三方插件无法通过自声明提升
-    return TRUSTED_LOCAL_CA_PLUGINS[this.pluginType || ""]?.includes(name) === true;
-  }
-  private hasDbBackupCapability(): boolean {
-    return this.pluginType === "DBBackupPlugin";
+  private hasCapability(capability: string): boolean {
+    return PLUGIN_CAPABILITIES[this.pluginType || ""]?.includes(capability) === true;
   }
   async get<T>(serviceName: string): Promise<T> {
     if (serviceName === "subDomainsGetter") {
@@ -61,18 +58,18 @@ export class TaskServiceGetter implements IServiceGetter {
     } else if (serviceName === "certInfoGetter") {
       return (await this.getCertInfoGetter()) as T;
     } else if (serviceName === "localCaGetter") {
-      if (!this.hasLocalCaCapability("localCaGetter")) {
+      if (!this.hasCapability("local-ca.read")) {
         throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取本地CA读取能力`);
       }
       return (await this.getLocalCaGetter()) as T;
     } else if (serviceName === "dbBackupConfig") {
-      if (!this.hasDbBackupCapability()) {
+      if (!this.hasCapability("database.backup.read-config")) {
         throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取数据库备份配置`);
       }
       const dbAdapter: DbAdapter = await this.appCtx.getAsync("dbAdapter");
       return dbAdapter.getBackupConfig() as T;
     } else if (serviceName === "localCaSignerGetter") {
-      if (!this.hasLocalCaCapability("localCaSignerGetter")) {
+      if (!this.hasCapability("local-ca.sign")) {
         throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取本地CA签发能力`);
       }
       return (await this.getLocalCaSignerGetter()) as T;
@@ -101,7 +98,7 @@ export class TaskServiceGetter implements IServiceGetter {
   }
 
   async getLocalCaGetter(): Promise<LocalCaGetter> {
-    if (!this.hasLocalCaCapability("localCaGetter")) {
+    if (!this.hasCapability("local-ca.read")) {
       throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取本地CA读取能力`);
     }
     const localCaService: LocalCaService = await this.appCtx.getAsync("localCaService");
@@ -109,7 +106,7 @@ export class TaskServiceGetter implements IServiceGetter {
   }
 
   async getLocalCaSignerGetter(): Promise<LocalCaSignerGetter> {
-    if (!this.hasLocalCaCapability("localCaSignerGetter")) {
+    if (!this.hasCapability("local-ca.sign")) {
       throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取本地CA签发能力`);
     }
     const localCaService: LocalCaService = await this.appCtx.getAsync("localCaService");

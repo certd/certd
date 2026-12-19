@@ -3,7 +3,7 @@ import { PostgresqlAdapter } from "./postgresql.js";
 import { Config, Init, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { SqlAdapter } from "./d.js";
 import { MysqlAdapter } from "./mysql.js";
-import { DbBackupConfig, normalizeDbBackupConfig } from "./backup.js";
+import { DbBackupConfig, normalizeDbBackupConfig } from "./backup/index.js";
 
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
