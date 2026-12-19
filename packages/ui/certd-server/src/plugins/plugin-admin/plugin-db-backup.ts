@@ -176,7 +176,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       rows: 4,
       placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径",
     },
-    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 .zip.enc；备份端只保存公钥，恢复时使用对应私钥解密。请用口令保护私钥并离线保存：openssl genpkey -algorithm RSA -aes-256-cbc -pkeyopt rsa_keygen_bits:4096 -out private.pem，再导出公钥 openssl pkey -in private.pem -pubout -out public.pem；私钥不得放入Certd服务器或备份目录；与ZIP密码只能填写一个",
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；备份端只保存公钥，恢复时使用对应私钥解密。请用口令保护私钥并离线保存：openssl genpkey -algorithm RSA -aes-256-cbc -pkeyopt rsa_keygen_bits:4096 -out private.pem，再导出公钥 openssl pkey -in private.pem -pubout -out public.pem；私钥不得放入Certd服务器或备份目录；与ZIP密码只能填写一个",
     required: false,
   })
   backupKey = "";
@@ -231,9 +231,9 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const dateLabel = dayjs().format("YYYYMMDD");
     const backupBaseName = `${this.filePrefix}_${dateLabel}_${versionLabel}_${dbKind}`;
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
-    let archiveFilename = `${backupBaseName}.dump`;
-    if (this.backupPassword || this.backupKey) {
-      archiveFilename = `${backupBaseName}.zip`;
+    let archiveFilename = `${backupBaseName}.zip`;
+    if (this.backupPassword) {
+      archiveFilename = `${backupBaseName}-encrypt.zip`;
     }
 
     await withTempDir("certd_backup_", async tempDir => {
@@ -266,7 +266,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       let backupLocalPath = archivePath;
       let backupFilename = archiveFilename;
       if (this.backupKey) {
-        backupFilename = `${archiveFilename}.enc`;
+        backupFilename = `${backupBaseName}-encrypt.zip.enc`;
         const encryptedPath = path.resolve(tempDir, backupFilename);
         const encryption = await encryptBackupArchive({
           inputPath: archivePath,

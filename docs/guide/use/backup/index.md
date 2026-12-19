@@ -12,9 +12,9 @@ Certd 支持 SQLite、MySQL（含 MariaDB）和 PostgreSQL。专业版管理员�
 
 | 加密方式 | 最终文件名示例 | 说明 |
 | --- | --- | --- |
-| 未加密 | `Certd_db_backup_YYYYMMDD_v{version}_SQLite.dump` | 未加密备份包（ZIP容器），内含数据库导出文件、`manifest.json` 和 `upload/` |
-| ZIP密码 | `Certd_db_backup_YYYYMMDD_v{version}_SQLite.zip` | WinZip AES-256 加密ZIP，直接输入密码解压 |
-| RSA公钥 | `Certd_db_backup_YYYYMMDD_v{version}_SQLite.zip.enc` | RSA公钥封装 + AES-256-GCM 认证加密文件，使用私钥解密 |
+| 未加密 | `Certd_db_backup_YYYYMMDD_v{version}_SQLite.zip` | 普通 ZIP 备份包，内含数据库导出文件、`manifest.json` 和 `upload/` |
+| ZIP密码 | `Certd_db_backup_YYYYMMDD_v{version}_SQLite-encrypt.zip` | WinZip AES-256 加密ZIP，直接输入密码解压 |
+| RSA公钥 | `Certd_db_backup_YYYYMMDD_v{version}_SQLite-encrypt.zip.enc` | RSA公钥封装 + AES-256-GCM 认证加密文件，使用私钥解密 |
 
 SQLite 备份不是普通文件拷贝，也不是 `.bak`，而是通过 SQLite Online Backup API（优先 `better-sqlite3`，不可用时使用 `sqlite3 .backup`）生成的一致性 `.sqlite` 数据库文件，兼容 WAL 模式。MySQL/MariaDB 使用单事务一致性导出；如果检测到非 InnoDB 表会在日志中给出警告，请尽量确保业务表使用 InnoDB。PostgreSQL 导出为纯文本 SQL。
 
@@ -43,12 +43,12 @@ openssl pkey -in private.pem -pubout -out public.pem
 RSA 公钥加密的备份使用独立脚本和私钥解密（需要 Node.js）：
 
 ```shell
-node scripts/decrypt-db-backup.mjs --input Certd_db_backup_YYYYMMDD_v{version}_SQLite.zip.enc --output Certd_db_backup_YYYYMMDD_v{version}_SQLite.dump --private-key-file private.pem --private-key-passphrase-file passphrase.txt
+node scripts/decrypt-db-backup.mjs --input Certd_db_backup_YYYYMMDD_v{version}_SQLite-encrypt.zip.enc --output Certd_db_backup_YYYYMMDD_v{version}_SQLite.zip --private-key-file private.pem --private-key-passphrase-file passphrase.txt
 ```
 
 脚本也支持 `--private-key` 直接传入PEM。输出文件默认不得覆盖已有文件，如确认覆盖需显式添加 `--overwrite`；解密先写入输出目录下的 0700 临时目录，GCM 认证通过后再原子发布到目标路径，认证失败不会保留明文，也不会覆盖原始加密备份；输入和输出不能指向同一文件。解密后按前述方式校验 `manifest.json` 并恢复数据库。
 
-密码或私钥都不会写入备份包，请单独妥善保管；忘记后无法恢复备份。同时填写 ZIP 密码和 RSA 公钥时任务会直接报错。未填写任何加密配置时输出未加密的 `.dump` 备份包。
+密码或私钥都不会写入备份包，请单独妥善保管；忘记后无法恢复备份。同时填写 ZIP 密码和 RSA 公钥时任务会直接报错。未填写任何加密配置时输出未加密的 `.zip` 备份包（内含 `manifest.json`）。
 
 ## 自动备份
 
@@ -70,7 +70,7 @@ node scripts/decrypt-db-backup.mjs --input Certd_db_backup_YYYYMMDD_v{version}_S
 1. 停止 Certd，并保留当前数据目录的备份。
 2. 按备份类型恢复：
 
-- 未加密 `.dump`、ZIP密码 `.zip` 解密后、RSA `.zip.enc` 私钥解密后，得到的都是同一个备份包格式：解压后先查看 `manifest.json`，按其中的 `size` 和 `sha256` 校验数据库导出文件及 `upload/` 文件。
+- 未加密 `.zip`、ZIP密码 `-encrypt.zip` 解密后、RSA `-encrypt.zip.enc` 私钥解密后，得到的都是同一个备份包格式：解压后先查看 `manifest.json`，按其中的 `size` 和 `sha256` 校验数据库导出文件及 `upload/` 文件。
 - **SQLite**：把备份中的 SQLite 文件恢复到服务所用的数据库路径，默认文件名为 `db.sqlite`。如压缩包包含 `upload/` 目录，也一并恢复。授权加密密钥应来自同一实例的数据备份。
 - **MySQL / MariaDB**：在目标数据库执行 `mysql -u <用户> -p <数据库名> < Certd_db_backup_YYYYMMDD_v{version}_MySQL.sql`（MariaDB 可使用 `mariadb` 客户端），再按需恢复 `upload/` 目录和数据目录。
 - **PostgreSQL**：在目标数据库执行 `psql -U <用户> -d <数据库名> -f Certd_db_backup_YYYYMMDD_v{version}_PostgreSQL.sql`，再按需恢复 `upload/` 目录和数据目录。
