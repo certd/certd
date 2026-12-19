@@ -1194,12 +1194,12 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
   }
 
   /**
-   * 解析EAB泄漏订单证书的实际签发CA：
+   * 解析订单证书的实际签发CA：
    * 1. 优先使用签发时持久化的 issuedCaId；
    * 2. 历史订单无 issuedCaId 时，用叶子证书公钥验签匹配轮换链上的CA证书；
-   * 3. 仍无法确定时回退订单命名空间CA（order.caId），禁止回退到ACME当前最新CA。
+   * 3. 无法确定时返回null，由调用方按场景决定保守策略。
    */
-  private async resolveLeakOrderIssuedCaId(order: any): Promise<number> {
+  private async resolveOrderIssuedCaId(order: any): Promise<number | null> {
     const explicitId = Number(order.issuedCaId);
     if (Number.isInteger(explicitId) && explicitId > 0) {
       const ca = await this.findOne({ where: { id: explicitId } });
@@ -1208,20 +1208,29 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       }
     }
     const leafCertPem = extractLeafCertPem(order.certPem);
-    if (leafCertPem) {
-      let chain: number[] = [];
-      try {
-        chain = await this.accessService.collectRotationChain(order.caId);
-      } catch (e: any) {
-        logger.warn(`[local-ca] collect rotation chain failed during EAB leak revoke ca=${order.caId}: ${e?.message || e}`);
+    if (!leafCertPem) {
+      return null;
+    }
+    let chain: number[] = [];
+    try {
+      chain = await this.accessService.collectRotationChain(order.caId);
+    } catch (e: any) {
+      logger.warn(`[local-ca] collect rotation chain failed for order ca=${order.caId}: ${e?.message || e}`);
+    }
+    const candidateIds = [...new Set([...chain, order.caId])];
+    for (const caId of candidateIds) {
+      const ca = await this.findOne({ where: { id: caId } });
+      if (ca?.certPem && verifyCertIssuedBy(leafCertPem, ca.certPem)) {
+        return ca.id;
       }
-      const candidateIds = [...new Set([...chain, order.caId])];
-      for (const caId of candidateIds) {
-        const ca = await this.findOne({ where: { id: caId } });
-        if (ca?.certPem && verifyCertIssuedBy(leafCertPem, ca.certPem)) {
-          return ca.id;
-        }
-      }
+    }
+    return null;
+  }
+
+  private async resolveLeakOrderIssuedCaId(order: any): Promise<number> {
+    const issuedCaId = await this.resolveOrderIssuedCaId(order);
+    if (issuedCaId != null) {
+      return issuedCaId;
     }
     logger.warn(`[local-ca] cannot resolve issued CA for historical order ca=${order.caId} serial=${order.serialNumber}; fallback to order CA`);
     return order.caId;
@@ -2008,7 +2017,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     }
     const issued = await this.certInfoService.find({
       where: { localCaId: ca.id },
-      select: { id: true, status: true, expiresTime: true },
+      select: { id: true, status: true, expiresTime: true, serialNumber: true },
     });
     const now = Date.now();
     const blocking = issued.filter(item => item.status !== CertStatus.revoked && (!item.expiresTime || item.expiresTime > now));
@@ -2016,16 +2025,29 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (blocking.length > 0) {
       throw new ValidateException("该本地CA仍有未吊销且未过期的证书，不能归档，请先吊销这些证书");
     }
-    // 未绑定用户仓库的ACME系统级证书不在cd_cert_info中，也需要按订单记录阻止归档
+    // 未绑定用户仓库的ACME系统级证书不在cd_cert_info中，也需要按订单记录阻止归档；
+    // 轮换后订单命名空间仍是旧CA，必须按证书实际签发CA归属判断，避免把新CA签发的证书误算到旧CA
     {
       const issuedSerials = new Set(issued.map(item => String(item.serialNumber || "").toUpperCase()));
       const validOrders = await this.acmeOrderRepository.find({
-        where: { caId: ca.id, status: "valid" },
-        select: { serialNumber: true, expiresTime: true, certPem: true },
+        where: [
+          { caId: ca.id, status: "valid" },
+          { issuedCaId: ca.id, status: "valid" },
+        ],
+        select: { caId: true, issuedCaId: true, serialNumber: true, expiresTime: true, certPem: true },
       });
       for (const order of validOrders || []) {
         const serial = String(order.serialNumber || "").toUpperCase();
         if (!serial || issuedSerials.has(serial)) {
+          continue;
+        }
+        const issuedCaId = await this.resolveOrderIssuedCaId(order);
+        if (issuedCaId == null) {
+          // 保守策略：无法确定历史订单证书签发者时不能排除风险，阻止归档并报告异常
+          throw new ValidateException(`该本地CA存在无法确定签发者的ACME证书(${serial})，为安全起见不能归档，请人工核查`);
+        }
+        if (issuedCaId !== ca.id) {
+          // 实际由其他CA（如轮换后的新CA）签发，不属于本CA归档检查范围
           continue;
         }
         // 用叶子证书NotAfter判断证书是否仍有效（订单expiresTime是订单TTL，不能代表证书有效期）

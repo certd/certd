@@ -2381,6 +2381,115 @@ describe("LocalCaService", () => {
   });
 });
 
+describe("LocalCaService 归档签发者归属回归", () => {
+  async function createIssuingCaForArchive(service: LocalCaService, name: string) {
+    const root = await service.generateCa({
+      userId: 1,
+      name: `${name} Root`,
+      subject: { CN: `${name} Root` },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      maxValidityDays: 365,
+      userId: 1,
+      name,
+      subject: { CN: name },
+      keyType: "rsa2048",
+      validityYears: 1,
+    });
+    await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
+    return { rootId: root.id, id: intermediate.id };
+  }
+
+  it("A签发的系统级ACME证书未吊销且未过期时拒绝归档", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Unrevoked A");
+    const { csrPem } = await createCsr({ domains: ["unrevoked.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-unrevoked", caId: id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    store.get(id).disabled = true;
+    store.get(id).revoked = true;
+    await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /未吊销且未过期/);
+  });
+
+  it("A签发的系统级ACME证书已在A的CRL吊销时允许归档", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Revoked A");
+    const { csrPem } = await createCsr({ domains: ["revoked.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    await service.certRevocationService.record({ caId: id, userId: 1, serialNumber, expiresTime: signed.notAfter, reason: "unspecified" });
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-revoked", caId: id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    store.get(id).disabled = true;
+    store.get(id).revoked = true;
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true);
+  });
+
+  it("A轮换为B，B签发未吊销系统级证书不阻止归档A", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Rotated A With B Cert");
+    const rotated = await service.rotateIntermediateCa({ id, userId: 1 });
+    const { csrPem } = await createCsr({ domains: ["new-ca.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id: rotated.id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-b", caId: id, issuedCaId: rotated.id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true, "B签发证书不应归入A的归档检查");
+  });
+
+  it("A轮换为B，B签发且已在B吊销的系统级证书不阻止归档A", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Rotated A Revoked B Cert");
+    const rotated = await service.rotateIntermediateCa({ id, userId: 1 });
+    const { csrPem } = await createCsr({ domains: ["new-ca-revoked.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id: rotated.id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    await service.certRevocationService.record({ caId: rotated.id, userId: 1, serialNumber, expiresTime: signed.notAfter, reason: "unspecified" });
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-b-revoked", caId: id, issuedCaId: rotated.id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true);
+  });
+
+  it("历史订单无issuedCaId时按证书签发者解析，B签发的新证书不阻止归档A", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Historical B Cert");
+    const rotated = await service.rotateIntermediateCa({ id, userId: 1 });
+    const { csrPem } = await createCsr({ domains: ["historical-b.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id: rotated.id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-history-b", caId: id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true);
+  });
+
+  it("历史订单无法解析证书签发者时保守拒绝归档", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Unknown Issuer");
+    const { csrPem } = await createCsr({ domains: ["unknown.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-unknown", caId: id, status: "valid", serialNumber: signed.serialNumber.toUpperCase(), expiresTime: Date.now() + 86400000, certPem: "not-a-pem" },
+    ];
+    store.get(id).disabled = true;
+    store.get(id).revoked = true;
+    await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /无法确定签发者/);
+  });
+});
+
 describe("LocalCaService EAB泄漏吊销CA归属回归", () => {
   async function runLeakScenario(opts: { rotate: boolean; signedBy: "old" | "new"; issuedCaId?: "old" | "new" | null; certPem?: "full" | "none" }) {
     const { service, revocations } = createService();
@@ -2527,19 +2636,21 @@ describe("LocalCaService 轮换生命周期与权限级联回归", () => {
   it("已轮换CA归档不豁免未过期ACME证书检查", async () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "Rotated Archive CA" });
+    const { csrPem } = await createCsr({ domains: ["rot-archive.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
     await service.rotateIntermediateCa({ id, userId: 1 });
-    const leaf = await makeLeafFullchain();
-    (service as any).acmeOrderRepository.find = async () => [{ id: "order-rot-1", caId: id, status: "valid", serialNumber: "AABBCC", expiresTime: Date.now() + 86400000, certPem: leaf.fullchainPem }];
+    (service as any).acmeOrderRepository.find = async () => [{ id: "order-rot-1", caId: id, status: "valid", serialNumber: signed.serialNumber.toUpperCase(), expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem }];
     await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /未吊销且未过期/);
   });
 
   it("订单已过期但证书仍有效时仍阻止归档（用证书NotAfter而非订单TTL）", async () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "Expired Order Valid Cert CA" });
+    const { csrPem } = await createCsr({ domains: ["exp-order.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
     await service.rotateIntermediateCa({ id, userId: 1 });
-    const leaf = await makeLeafFullchain();
     // 订单TTL已过期，但证书NotAfter仍在未来
-    (service as any).acmeOrderRepository.find = async () => [{ id: "order-exp-1", caId: id, status: "valid", serialNumber: "DDEEFF", expiresTime: Date.now() - 86400000, certPem: leaf.fullchainPem }];
+    (service as any).acmeOrderRepository.find = async () => [{ id: "order-exp-1", caId: id, status: "valid", serialNumber: signed.serialNumber.toUpperCase(), expiresTime: Date.now() - 86400000, certPem: signed.fullchainPem }];
     await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /未吊销且未过期/);
   });
 
@@ -2547,7 +2658,7 @@ describe("LocalCaService 轮换生命周期与权限级联回归", () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "Missing CertPem CA" });
     await service.rotateIntermediateCa({ id, userId: 1 });
-    (service as any).acmeOrderRepository.find = async () => [{ id: "order-nopem", caId: id, status: "valid", serialNumber: "112233", expiresTime: Date.now() - 86400000, certPem: null }];
+    (service as any).acmeOrderRepository.find = async () => [{ id: "order-nopem", caId: id, issuedCaId: id, status: "valid", serialNumber: "112233", expiresTime: Date.now() - 86400000, certPem: null }];
     await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /无法解析有效期/);
   });
 
