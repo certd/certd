@@ -109,7 +109,7 @@ export async function dumpPostgres(opts: DbBackupDumpOptions) {
         throw new Error("未找到 pg_dump 命令，请先安装 PostgreSQL 客户端后重试");
       }
       const message = String((e as Error)?.message || "");
-      if (/server version:.*pg_dump version:|server version .*newer than pg_dump/i.test(message)) {
+      if (/server version:[\s\S]*pg_dump version:|server version .*newer than pg_dump/i.test(message)) {
         throw new Error("PostgreSQL服务器版本高于当前pg_dump客户端版本，请安装匹配版本的PostgreSQL客户端（例如postgresql-client-18）");
       }
       throw e;

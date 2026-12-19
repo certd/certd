@@ -7,6 +7,9 @@ function validateSegment(segment: string, name: string) {
   if (/[\x00-\x1f\x7f]/.test(segment)) {
     throw new Error(`不安全的ZIP条目路径：包含控制字符（${name}）`);
   }
+  if (segment.includes(":")) {
+    throw new Error(`不安全的ZIP条目路径：包含冒号（${name}）`);
+  }
   if (/[. ]$/.test(segment)) {
     throw new Error(`不安全的ZIP条目路径：末尾不能为点或空格（${name}）`);
   }

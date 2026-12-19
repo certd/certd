@@ -52,7 +52,7 @@
 </template>
 
 <script setup lang="ts">
-import { ComponentPropsType, doRequest } from "/@/components/plugins/lib";
+import { doRequest } from "/@/components/plugins/lib";
 import { getInputFromForm } from "./utils";
 import { inject, ref } from "vue";
 import { notification } from "ant-design-vue";
@@ -62,9 +62,8 @@ defineOptions({
   name: "RsaKeyGenerator",
 });
 
-type RsaKeyGeneratorProps = ComponentPropsType & {
+type RsaKeyGeneratorProps = {
   value?: string;
-  action?: string;
   placeholder?: string;
   disabled?: boolean;
 };

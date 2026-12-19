@@ -70,10 +70,10 @@ async function snapshotFileWithHash(sourcePath: string, destPath: string): Promi
   try {
     preStat = await fs.promises.lstat(sourcePath);
   } catch (e) {
-    throw new Error(`上传文件不存在或无法访问：${sourcePath}`);
+    throw new Error(`源文件不存在或无法访问：${sourcePath}`);
   }
   if (!preStat.isFile()) {
-    throw new Error(`禁止备份非普通文件：${sourcePath}`);
+    throw new Error(`源路径不是普通文件：${sourcePath}`);
   }
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let handle: fs.promises.FileHandle;
@@ -83,12 +83,12 @@ async function snapshotFileWithHash(sourcePath: string, destPath: string): Promi
     if ((e as any)?.code === "ELOOP") {
       throw new Error(`禁止备份符号链接文件：${sourcePath}`);
     }
-    throw new Error(`上传文件无法安全打开：${sourcePath}`);
+    throw new Error(`源文件无法安全打开：${sourcePath}`);
   }
   try {
     const before = await handle.stat();
     if (!before.isFile()) {
-      throw new Error(`禁止备份非普通文件：${sourcePath}`);
+      throw new Error(`源路径不是普通文件：${sourcePath}`);
     }
     if (before.dev !== preStat.dev || before.ino !== preStat.ino) {
       throw new Error(`文件在备份快照过程中发生变化，请重试：${sourcePath}`);
@@ -194,7 +194,7 @@ async function createArchiveInSnapshotDir(opts: {
   } else {
     const outputStream = fs.createWriteStream(outputZipPath);
     const zip = new JSZip();
-    zip.file(dumpFilename, fs.createReadStream(dumpPath), { binary: true, compression: "DEFLATE" });
+    zip.file(dumpFilename, fs.createReadStream(dumpSnapshotPath), { binary: true, compression: "DEFLATE" });
     if (uploadDirExists) {
       zip.folder("upload");
       for (const entry of uploadSnapshotFiles) {

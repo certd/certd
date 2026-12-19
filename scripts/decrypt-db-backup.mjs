@@ -69,6 +69,10 @@ function loadPrivateKey(value, passphrase) {
   if (key.asymmetricKeyType !== "rsa") {
     throw new Error("仅支持RSA私钥");
   }
+  const modulusLength = Number(key.asymmetricKeyDetails?.modulusLength || 0);
+  if (modulusLength < 2048) {
+    throw new Error("RSA私钥长度不足：至少需要2048位");
+  }
   return key;
 }
 

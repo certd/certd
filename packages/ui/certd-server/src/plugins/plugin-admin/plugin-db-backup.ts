@@ -136,6 +136,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
 
   @TaskInput({
     title: "备份文件前缀",
+    value: defaultFilePrefix,
     component: {
       name: "a-input",
       vModel: "value",
@@ -174,7 +175,6 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     component: {
       name: "rsa-key-generator",
       vModel: "value",
-      action: "GenerateKeyPair",
       placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径，也可点击生成密钥对",
     },
     helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；可点击生成在浏览器本地生成无口令或口令保护密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配。服务器只保存公钥，不保存或记录私钥。与ZIP密码只能填写一个",
@@ -231,10 +231,6 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     if (!privateKey) {
       throw new Error("请输入需要校验的RSA私钥");
     }
-    this.registerSecret(privateKey);
-    if (passphrase) {
-      this.registerSecret(passphrase);
-    }
     const matched = verifyBackupRsaKeyPair(publicKey, privateKey, passphrase);
     this.logger.info(`RSA公私钥匹配校验${matched ? "通过" : "未通过"}`);
     return { matched };
@@ -261,10 +257,11 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const dbKind = getDbBackupFileKind(dbConfig.type);
     const certdVersion = getCertdVersion();
     const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
-    const dateLabel = dayjs().format("YYYYMMDD");
-    const timeLabel = dayjs().format("HHmmss_SSS");
+    const now = dayjs();
+    const dateLabel = now.format("YYYYMMDD");
+    const timeLabel = now.format("HHmmss_SSS");
     const rawStepId = String(this.ctx?.step?.id || "").replaceAll(/[^A-Za-z0-9]/g, "");
-    const uniqueTag = rawStepId ? rawStepId.slice(-8) : crypto.randomBytes(4).toString("hex");
+    const uniqueTag = rawStepId.length >= 8 ? rawStepId.slice(-8) : crypto.randomBytes(4).toString("hex");
     const backupBaseName = `${this.filePrefix}_${dateLabel}_${timeLabel}_${uniqueTag}_${versionLabel}_${dbKind}`;
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
     let archiveFilename = `${backupBaseName}.zip`;
