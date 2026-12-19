@@ -44,6 +44,10 @@ export function buildMysqlDumpArgs(opts: {
   ];
   args.push(...getMysqlConnectionArgs(config));
   appendMysqlSslArgs(args, flavor, ssl);
+  if (flavor === "mysql") {
+    // 不输出SET @@GLOBAL.GTID_PURGED/SET SQL_LOG_BIN=0：避免恢复到普通备份账号或不同GTID状态服务器时失败
+    args.push("--set-gtid-purged=OFF");
+  }
   // Certd 业务表不依赖存储过程/事件；默认不导出 routines/events，避免备份账号需要额外权限
   args.push(config.database);
   return args;

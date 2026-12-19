@@ -312,9 +312,10 @@ describe("database backup real database integration", () => {
     });
   });
 
+  const mysqlDbType: DbBackupConfig["type"] = process.env.CERTD_BACKUP_TEST_MYSQL_TYPE === "mariadb" ? "mariadb" : "mysql";
   const mysqlConfig: DbBackupConfig | null = process.env.CERTD_BACKUP_TEST_MYSQL_HOST
     ? {
-        type: "mysql",
+        type: mysqlDbType,
         host: process.env.CERTD_BACKUP_TEST_MYSQL_HOST,
         port: Number(process.env.CERTD_BACKUP_TEST_MYSQL_PORT || 3306),
         username: process.env.CERTD_BACKUP_TEST_MYSQL_USER,
@@ -370,7 +371,7 @@ describe("database backup real database integration", () => {
           const { dumpBuffer } = await verifyArchiveAndExtract({
             dumpPath: finalDumpPath,
             dumpFilename,
-            dbType: "mysql",
+            dbType: mysqlDbType,
             zipPath: path.join(tempDir, "backup.zip"),
           });
           const sqlText = dumpBuffer.toString("utf8");
@@ -383,7 +384,7 @@ describe("database backup real database integration", () => {
             tempDir,
             dumpPath: finalDumpPath,
             dumpFilename,
-            dbType: "mysql",
+            dbType: mysqlDbType,
             password: "p@ss word:中文!",
           });
           assert.deepEqual(passwordDump, dumpBuffer);
@@ -395,7 +396,7 @@ describe("database backup real database integration", () => {
             tempDir,
             dumpPath: finalDumpPath,
             dumpFilename,
-            dbType: "mysql",
+            dbType: mysqlDbType,
             publicKey: keyPair.publicKey,
             privateKey: keyPair.privateKey,
           });

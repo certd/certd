@@ -13,6 +13,7 @@ import {
   buildPgDumpArgs,
   buildPgDumpEnv,
   createBackupArchive,
+  rewritePgDumpForRestore,
   createDatabaseDump,
   decryptBackupArchive,
   encryptBackupArchive,
@@ -237,6 +238,7 @@ describe("database backup config and commands", () => {
     assert.ok(args.includes("--skip-add-locks"));
     assert.ok(args.includes("--no-tablespaces"));
     assert.ok(args.includes("--result-file=/tmp/backup.sql"));
+    assert.ok(args.includes("--set-gtid-purged=OFF"));
     assert.ok(args.includes("--protocol=TCP"));
     assert.ok(args.includes("--host=db.local"));
     assert.ok(args.includes("--port=3306"));
@@ -304,6 +306,7 @@ describe("database backup config and commands", () => {
       ssl: { enabled: true, rejectUnauthorized: false, verifyIdentity: false },
     });
     assert.ok(mariadbNoVerify.includes("--skip-ssl-verify-server-cert"));
+    assert.equal(mariadbNoVerify.includes("--set-gtid-purged=OFF"), false);
   });
 
   it("MySQL表引擎检查复用与备份相同的TLS参数", () => {
@@ -414,6 +417,30 @@ describe("database backup config and commands", () => {
     assert.equal(verifyEnv.PGSSLROOTCERT, "/certs/ca.pem");
     assert.equal(verifyEnv.PGSSLCERT, "/certs/cert.pem");
     assert.equal(verifyEnv.PGSSLKEY, "/certs/key.pem");
+  });
+
+  it("pg_dump 17/18 导出的旧版PG备份会移除不兼容的transaction_timeout设置", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-pg-sanitize-test-"));
+    try {
+      const pg14Path = path.join(tempDir, "pg14.sql");
+      await fs.promises.writeFile(
+        pg14Path,
+        "-- PostgreSQL database dump\n-- Dumped from database version 14.25\n-- Dumped by pg_dump version 18.7\n\nSET statement_timeout = 0;\nSET transaction_timeout = 0;\nSET client_encoding = 'UTF8';\n\nCOPY t (id) FROM stdin;\n1\n\\.\n"
+      );
+      assert.equal(await rewritePgDumpForRestore(pg14Path, tempDir), true);
+      const rewritten = await fs.promises.readFile(pg14Path, "utf8");
+      assert.equal(rewritten.includes("SET transaction_timeout = 0;"), false);
+      assert.ok(rewritten.includes("SET statement_timeout = 0;"));
+      assert.ok(rewritten.includes("COPY t (id) FROM stdin;"));
+
+      const pg18Path = path.join(tempDir, "pg18.sql");
+      const pg18Content = "-- PostgreSQL database dump\n-- Dumped from database version 18.3\n\nSET transaction_timeout = 0;\n";
+      await fs.promises.writeFile(pg18Path, pg18Content);
+      assert.equal(await rewritePgDumpForRestore(pg18Path, tempDir), false);
+      assert.equal(await fs.promises.readFile(pg18Path, "utf8"), pg18Content);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("SSL PEM 内容写入 0600 文件，外部私钥文件校验真实路径和权限", async () => {
@@ -800,9 +827,10 @@ describe("database backup config and commands", () => {
             },
             outputPath: path.join(tempDir, "pg.sql"),
             tempDir,
+            pgDumpPath: path.join(tempDir, "missing-pg_dump"),
             logger,
           }),
-        /未找到 pg_dump 命令/
+        /配置的pg_dump路径不存在或不可执行/
       );
       const caFile = path.join(tempDir, "ssl-ca.pem");
       assert.equal(await fs.promises.readFile(caFile, "utf8"), "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----");

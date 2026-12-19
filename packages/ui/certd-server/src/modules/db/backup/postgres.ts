@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import type { DbBackupConfig, DbBackupDumpOptions } from "./config.js";
@@ -86,6 +88,73 @@ export function buildPgDumpEnv(opts: {
   return buildIsolatedEnv(overrides, opts.baseEnv);
 }
 
+async function readPgDumpServerMajor(outputPath: string) {
+  const handle = await fs.promises.open(outputPath, "r");
+  try {
+    const buffer = Buffer.alloc(4096);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const head = buffer.subarray(0, bytesRead).toString("utf8");
+    const match = head.match(/^-- Dumped from database version (\d+)/m);
+    return match ? Number(match[1]) : 0;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * pg_dump 17/18 会无条件输出 SET transaction_timeout = 0，但 PostgreSQL 14-16 不识别该参数，
+ * 导致导出的SQL无法恢复到旧版本服务器。按dump头部的服务器版本在需要时以流式方式移除该行。
+ */
+export async function rewritePgDumpForRestore(outputPath: string, tempDir: string) {
+  const serverMajor = await readPgDumpServerMajor(outputPath);
+  if (!(serverMajor > 0 && serverMajor < 17)) {
+    return false;
+  }
+  const tmpPath = path.join(tempDir, `.pg_dump_sanitize_${process.pid}_${crypto.randomBytes(4).toString("hex")}.sql`);
+  const source = fs.createReadStream(outputPath, { encoding: "utf8" });
+  const target = fs.createWriteStream(tmpPath, { mode: 0o600 });
+  let pending = "";
+  let removed = false;
+  const shouldSkipLine = (line: string) => {
+    if (removed) {
+      return false;
+    }
+    if (line === "SET transaction_timeout = 0;\n" || line === "SET transaction_timeout = 0;\r\n") {
+      removed = true;
+      return true;
+    }
+    return false;
+  };
+  try {
+    for await (const chunk of source) {
+      pending += chunk;
+      let lineEnd = pending.indexOf("\n");
+      while (lineEnd >= 0) {
+        const line = pending.slice(0, lineEnd + 1);
+        pending = pending.slice(lineEnd + 1);
+        if (!shouldSkipLine(line)) {
+          if (!target.write(line)) {
+            await once(target, "drain");
+          }
+        }
+        lineEnd = pending.indexOf("\n");
+      }
+    }
+    if (pending && !shouldSkipLine(pending)) {
+      target.write(pending);
+    }
+    target.end();
+    await once(target, "finish");
+    await fs.promises.rename(tmpPath, outputPath);
+    return removed;
+  } catch (e) {
+    source.destroy();
+    target.destroy();
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => undefined);
+    throw e;
+  }
+}
+
 export async function dumpPostgres(opts: DbBackupDumpOptions) {
   const { config, outputPath, tempDir, logger } = opts;
   const ssl = await resolveSslConfig(config.ssl, tempDir);
@@ -104,6 +173,9 @@ export async function dumpPostgres(opts: DbBackupDumpOptions) {
         signal: opts.signal,
         secrets: config.password ? [config.password] : [],
       });
+      if (await rewritePgDumpForRestore(outputPath, tempDir)) {
+        logger.info(`[db-backup] 已移除pg_dump输出中旧版本PostgreSQL不支持的SET transaction_timeout，确保备份可恢复`);
+      }
     } catch (e) {
       if (isCommandNotFound(e)) {
         throw new Error("未找到 pg_dump 命令，请先安装 PostgreSQL 客户端后重试");
