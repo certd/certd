@@ -11,6 +11,7 @@ import { withTempDir } from "./temp.js";
 import { verifyBackupZip } from "./zip-verify.js";
 import { createWinZipAes256Zip, type WinZipAesEntry } from "./zip-aes.js";
 import { normalizeZipEntryName } from "./zip-path.js";
+import type { DatabaseBackupSummary } from "./summary.js";
 
 export type BackupManifestFile = {
   name: string;
@@ -21,7 +22,9 @@ export type BackupManifestFile = {
 export type BackupManifest = {
   format_version: 1;
   database_type: DbBackupType;
+  certd_version?: string;
   created_at: string;
+  database_summary?: DatabaseBackupSummary | null;
   files: BackupManifestFile[];
 };
 
@@ -133,10 +136,12 @@ async function createArchiveInSnapshotDir(opts: {
   uploadDir?: string;
   withUpload: boolean;
   zipPassword?: string;
+  databaseSummary?: DatabaseBackupSummary | null;
+  certdVersion?: string;
   logger: ILogger;
   snapshotDir: string;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
-  const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, zipPassword, logger, snapshotDir } = opts;
+  const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, zipPassword, databaseSummary, certdVersion, logger, snapshotDir } = opts;
   const dumpSnapshotPath = path.join(snapshotDir, "dump_snapshot");
   const dumpHash = await snapshotFileWithHash(dumpPath, dumpSnapshotPath);
   if (dumpHash.size === 0) {
@@ -174,7 +179,9 @@ async function createArchiveInSnapshotDir(opts: {
   const manifest: BackupManifest = {
     format_version: 1,
     database_type: dbType,
+    ...(certdVersion ? { certd_version: certdVersion } : {}),
     created_at: new Date().toISOString(),
+    database_summary: databaseSummary ?? null,
     files: manifestFiles,
   };
 
@@ -235,6 +242,8 @@ export async function createBackupArchive(opts: {
   uploadDir?: string;
   withUpload: boolean;
   zipPassword?: string;
+  databaseSummary?: DatabaseBackupSummary | null;
+  certdVersion?: string;
   logger: ILogger;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
   try {

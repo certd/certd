@@ -17,6 +17,7 @@ export * from "./zip-verify.js";
 export * from "./zip-path.js";
 export * from "./mysql.js";
 export * from "./postgres.js";
+export * from "./summary.js";
 
 export async function createDatabaseDump(opts: DbBackupDumpOptions): Promise<void> {
   const { config } = opts;

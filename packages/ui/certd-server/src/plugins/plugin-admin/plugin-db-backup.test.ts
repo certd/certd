@@ -31,10 +31,29 @@ describe("DBBackupPlugin", () => {
   async function loadPlugin(opts: {
     dbConfig?: any;
     dumpError?: Error;
+    summary?: any;
   } = {}) {
     const sshCalls: any[] = [];
     const dumpCalls: any[] = [];
+    const summaryCalls: any[] = [];
     const logMessages: string[] = [];
+    const defaultSummary = {
+      database_version: "8.4.13",
+      admin_mode: "enterprise",
+      user_count: 3,
+      user_enabled_count: 2,
+      project_count: 2,
+      project_enabled_count: 1,
+      pipeline_count: 3,
+      pipeline_enabled_count: 2,
+      last_pipeline_success_time: "2026-12-19T02:00:00.000Z",
+      cert_count: 4,
+      cert_active_count: 2,
+      cert_inactive_count: 1,
+      cert_revoked_count: 1,
+      cert_expiring_30d_count: 1,
+      ...(opts.summary || {}),
+    };
     const logger = {
       info(...args: any[]) {
         logMessages.push(args.map(item => String(item)).join(" "));
@@ -64,6 +83,10 @@ describe("DBBackupPlugin", () => {
           }
           await fs.promises.writeFile(dumpOpts.outputPath, `dump-${dumpOpts.config.type}`);
         },
+        collectDatabaseSummary: async (summaryOpts: any) => {
+          summaryCalls.push(summaryOpts);
+          return defaultSummary;
+        },
       },
     });
     const plugin = new loaded.DBBackupPlugin();
@@ -82,7 +105,7 @@ describe("DBBackupPlugin", () => {
       },
     } as any;
     plugin.logger = logger as any;
-    return { plugin, sshCalls, dumpCalls, logger, logMessages };
+    return { plugin, sshCalls, dumpCalls, summaryCalls, defaultSummary, logger, logMessages };
   }
 
   function configureLocalBackup(plugin: any) {
@@ -127,7 +150,7 @@ describe("DBBackupPlugin", () => {
   });
 
   it("自动按当前数据库类型生成未加密zip备份并保存本地备份", async () => {
-    const { plugin, dumpCalls } = await loadPlugin({
+    const { plugin, dumpCalls, summaryCalls, defaultSummary } = await loadPlugin({
       dbConfig: {
         type: "mysql",
         host: "127.0.0.1",
@@ -143,6 +166,9 @@ describe("DBBackupPlugin", () => {
     assert.equal(dumpCalls.length, 1);
     assert.equal(dumpCalls[0].config.type, "mysql");
     assert.match(dumpCalls[0].outputPath, /Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL\.sql$/);
+    assert.equal(summaryCalls.length, 1);
+    assert.equal(summaryCalls[0].config.type, "mysql");
+    assert.equal(summaryCalls[0].dumpPath, dumpCalls[0].outputPath);
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
     assert.match(files[0], /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL\.zip$/);
@@ -151,6 +177,9 @@ describe("DBBackupPlugin", () => {
     assert.equal(entries.length, 2);
     assert.ok(entries.includes("manifest.json"));
     assert.ok(entries.some(name => /^Certd_db_backup_\d{8}_\d{6}_\d{3}_[A-Za-z0-9]{8}_v\d+\.\d+\.\d+_MySQL\.sql$/.test(name)));
+    const manifest = JSON.parse(await zip.files["manifest.json"].async("string"));
+    assert.deepEqual(manifest.database_summary, defaultSummary);
+    assert.equal(manifest.certd_version, JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version);
   });
 
   it("支持 PostgreSQL 与 SQLite 统一 ZIP 备份文件", async () => {
@@ -230,12 +259,52 @@ describe("DBBackupPlugin", () => {
     assert.ok(entries.includes("manifest.json"));
   });
 
-  it("同时填写ZIP密码和RSA公钥时拒绝执行", async () => {
-    const { plugin } = await loadPlugin();
+  it("同时填写ZIP密码和RSA公钥时优先使用RSA公钥加密", async () => {
+    const { plugin, defaultSummary } = await loadPlugin({
+      dbConfig: { type: "sqlite", database: path.join(workDir, "db.sqlite") },
+    });
+    const keyPair = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
     configureLocalBackup(plugin);
     plugin.backupPassword = "password";
-    plugin.backupKey = "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----";
-    await assert.rejects(() => plugin.execute(), /只能填写一个/);
+    plugin.backupKey = keyPair.publicKey;
+    await plugin.execute();
+
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /-encrypt\.zip\.enc$/);
+    const decPath = path.join(workDir, "priority-key-decrypted.zip");
+    await decryptBackupArchive({ inputPath: path.join(plugin.backupDir, files[0]), outputPath: decPath, privateKey: keyPair.privateKey });
+    const manifest = await verifyBackupZip(decPath);
+    assert.deepEqual(manifest.database_summary, defaultSummary);
+  });
+
+  it("同时填写ZIP密码和RSA公钥但公钥无效时降级为ZIP密码加密", async () => {
+    const { plugin, logMessages } = await loadPlugin();
+    configureLocalBackup(plugin);
+    plugin.backupPassword = "fallback-password";
+    plugin.backupKey = "not-a-valid-public-key";
+    await plugin.execute();
+
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /-encrypt\.zip$/);
+    const zipPath = path.join(plugin.backupDir, files[0]);
+    const manifest = await verifyBackupZip(zipPath, { password: "fallback-password" });
+    assert.equal(manifest.database_type, "sqlite");
+    await assert.rejects(() => verifyBackupZip(zipPath), /请提供ZIP密码/);
+    assert.ok(logMessages.some(item => item.includes("降级使用ZIP密码加密")));
+  });
+
+  it("只填写无效RSA公钥时备份失败", async () => {
+    const { plugin } = await loadPlugin();
+    configureLocalBackup(plugin);
+    plugin.backupKey = "not-a-valid-public-key";
+    await assert.rejects(() => plugin.execute());
+    assert.equal(fs.existsSync(plugin.backupDir), false);
   });
 
   it("支持生成无口令/口令保护的RSA密钥并校验公私钥匹配，服务器不保存或记录私钥", async () => {

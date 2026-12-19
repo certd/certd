@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import { Crc32 } from "./crc32.js";
 import { deriveWinZipAes256Keys, WinZipAesCtrTransform } from "./winzip-aes.js";
 import { normalizeZipEntryName } from "./zip-path.js";
+import type { DatabaseBackupSummary } from "./summary.js";
 
 type CentralEntry = {
   name: string;
@@ -273,7 +274,9 @@ export async function verifyBackupZip(
 ): Promise<{
   format_version: 1;
   database_type: string;
+  certd_version?: string;
   created_at: string;
+  database_summary?: DatabaseBackupSummary | null;
   files: Array<{ name: string; size: number; sha256: string }>;
 }> {
   const { entries, fileSize } = await readCentralEntries(zipPath);

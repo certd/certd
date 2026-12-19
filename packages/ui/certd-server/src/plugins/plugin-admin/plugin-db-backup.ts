@@ -5,7 +5,18 @@ import dayjs from "dayjs";
 import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
-import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, getDbBackupFileKind, hashFile, verifyBackupRsaKeyPair, withTempDir } from "../../modules/db/backup/index.js";
+import {
+  collectDatabaseSummary,
+  createBackupArchive,
+  createDatabaseDump,
+  DbBackupConfig,
+  encryptBackupArchive,
+  formatDatabaseBackupSummary,
+  getDbBackupFileKind,
+  hashFile,
+  verifyBackupRsaKeyPair,
+  withTempDir,
+} from "../../modules/db/backup/index.js";
 import { createRequire } from "node:module";
 import crypto from "node:crypto";
 const defaultBackupDir = "certd_backup";
@@ -177,7 +188,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       vModel: "value",
       placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径，也可点击生成密钥对",
     },
-    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；可点击生成在浏览器本地生成无口令或口令保护密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配。服务器只保存公钥，不保存或记录私钥。与ZIP密码只能填写一个",
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；可点击生成在浏览器本地生成无口令或口令保护密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配。服务器只保存公钥，不保存或记录私钥。与ZIP密码同时填写时优先使用RSA公钥加密，RSA加密失败且已填写ZIP密码时自动降级为ZIP密码加密",
     required: false,
   })
   backupKey = "";
@@ -242,9 +253,6 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     }
     this.checkAdmin();
 
-    if (this.backupPassword && this.backupKey) {
-      throw new Error("ZIP密码和RSA公钥加密只能填写一个，请选择其中一种加密方式");
-    }
     if (!/^[A-Za-z0-9._-]+$/.test(this.filePrefix || defaultFilePrefix)) {
       throw new Error("备份文件前缀格式无效");
     }
@@ -264,14 +272,14 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const uniqueTag = rawStepId.length >= 8 ? rawStepId.slice(-8) : crypto.randomBytes(4).toString("hex");
     const backupBaseName = `${this.filePrefix}_${dateLabel}_${timeLabel}_${uniqueTag}_${versionLabel}_${dbKind}`;
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
-    let archiveFilename = `${backupBaseName}.zip`;
-    if (this.backupPassword) {
-      archiveFilename = `${backupBaseName}-encrypt.zip`;
-    }
+    const plainArchiveFilename = `${backupBaseName}.zip`;
+    const passwordArchiveFilename = `${backupBaseName}-encrypt.zip`;
+    const keyArchiveFilename = `${backupBaseName}-encrypt.zip.enc`;
+    const backupPassword = String(this.backupPassword || "");
+    const backupKey = String(this.backupKey || "").trim();
 
     await withTempDir("certd_backup_", async tempDir => {
       const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
-      const archivePath = path.resolve(tempDir, archiveFilename);
       await createDatabaseDump({
         config: dbConfig,
         outputPath: dbTmpPath,
@@ -282,36 +290,82 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         pgDumpPath: this.pgDumpPath || undefined,
       });
 
-      const archive = await createBackupArchive({
+      const databaseSummary = await collectDatabaseSummary({
+        config: dbConfig,
         dumpPath: dbTmpPath,
-        dumpFilename: dbTmpFilename,
-        dbType: dbConfig.type,
-        outputZipPath: archivePath,
-        uploadDir: path.resolve("data", "upload"),
-        withUpload: this.withUpload,
-        zipPassword: this.backupPassword || undefined,
+        tempDir,
         logger: this.logger,
+        signal: this.ctx?.signal,
+        pgDumpPath: this.pgDumpPath || undefined,
       });
-      if (this.backupPassword) {
-        this.logger.info("数据库备份ZIP已启用AES-256密码保护");
-      }
-      this.logger.info(`数据库备份归档完成:${archivePath}，sha256:${archive.zipSha256}`);
+      this.logger.info(`数据库备份摘要：${formatDatabaseBackupSummary(databaseSummary)}`);
 
-      let backupLocalPath = archivePath;
-      let backupFilename = archiveFilename;
-      if (this.backupKey) {
-        backupFilename = `${backupBaseName}-encrypt.zip.enc`;
-        const encryptedPath = path.resolve(tempDir, backupFilename);
-        const encryption = await encryptBackupArchive({
-          inputPath: archivePath,
-          outputPath: encryptedPath,
-          publicKey: this.backupKey,
+      const buildArchive = async (archivePath: string, zipPassword?: string) => {
+        const archive = await createBackupArchive({
+          dumpPath: dbTmpPath,
+          dumpFilename: dbTmpFilename,
+          dbType: dbConfig.type,
+          outputZipPath: archivePath,
+          uploadDir: path.resolve("data", "upload"),
+          withUpload: this.withUpload,
+          zipPassword: zipPassword || undefined,
+          databaseSummary,
+          certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
           logger: this.logger,
-          signal: this.ctx?.signal,
         });
-        await fs.promises.rm(archivePath, { force: true });
-        backupLocalPath = encryptedPath;
-        this.logger.info(`数据库备份文件已使用RSA公钥加密:${encryptedPath}，sha256:${encryption.sha256}`);
+        if (zipPassword) {
+          this.logger.info("数据库备份ZIP已启用AES-256密码保护");
+        }
+        this.logger.info(`数据库备份归档完成:${archivePath}，sha256:${archive.zipSha256}`);
+        return archive;
+      };
+
+      let backupLocalPath: string;
+      let backupFilename: string;
+      if (backupKey) {
+        const plainArchivePath = path.resolve(tempDir, plainArchiveFilename);
+        await buildArchive(plainArchivePath);
+        const encryptedPath = path.resolve(tempDir, keyArchiveFilename);
+        try {
+          const encryption = await encryptBackupArchive({
+            inputPath: plainArchivePath,
+            outputPath: encryptedPath,
+            publicKey: backupKey,
+            logger: this.logger,
+            signal: this.ctx?.signal,
+          });
+          await fs.promises.rm(plainArchivePath, { force: true });
+          backupLocalPath = encryptedPath;
+          backupFilename = keyArchiveFilename;
+          this.logger.info(`数据库备份文件已使用RSA公钥加密:${encryptedPath}，sha256:${encryption.sha256}`);
+          if (backupPassword) {
+            this.logger.info("已同时配置ZIP密码和RSA公钥，优先使用RSA公钥加密");
+          }
+        } catch (e: any) {
+          await fs.promises.rm(plainArchivePath, { force: true }).catch(() => undefined);
+          await fs.promises.rm(encryptedPath, { force: true }).catch(() => undefined);
+          if (this.ctx?.signal?.aborted) {
+            throw e;
+          }
+          if (!backupPassword) {
+            throw e;
+          }
+          this.logger.warn(`数据库备份RSA公钥加密失败，已降级使用ZIP密码加密：${e?.message || e}`);
+          const passwordArchivePath = path.resolve(tempDir, passwordArchiveFilename);
+          await buildArchive(passwordArchivePath, backupPassword);
+          backupLocalPath = passwordArchivePath;
+          backupFilename = passwordArchiveFilename;
+        }
+      } else if (backupPassword) {
+        const passwordArchivePath = path.resolve(tempDir, passwordArchiveFilename);
+        await buildArchive(passwordArchivePath, backupPassword);
+        backupLocalPath = passwordArchivePath;
+        backupFilename = passwordArchiveFilename;
+      } else {
+        const plainArchivePath = path.resolve(tempDir, plainArchiveFilename);
+        await buildArchive(plainArchivePath);
+        backupLocalPath = plainArchivePath;
+        backupFilename = plainArchiveFilename;
       }
 
       this.logger.info("开始备份，当前备份方式：", this.backupMode);

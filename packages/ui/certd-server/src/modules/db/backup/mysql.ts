@@ -89,7 +89,12 @@ export function appendMysqlSslArgs(args: string[], flavor: MysqlClientFlavor, ss
   }
 }
 
-async function detectMysqlClientFlavor(cmd: string, credentialsFile: string, env: NodeJS.ProcessEnv, opts: DbBackupDumpOptions): Promise<MysqlClientFlavor> {
+export async function detectMysqlClientFlavor(
+  cmd: string,
+  credentialsFile: string,
+  env: NodeJS.ProcessEnv,
+  opts: { config: DbBackupConfig; logger: DbBackupDumpOptions["logger"]; signal?: AbortSignal }
+): Promise<MysqlClientFlavor> {
   const result = await runProcess({
     cmd,
     args: [`--defaults-file=${credentialsFile}`, "--version"],
