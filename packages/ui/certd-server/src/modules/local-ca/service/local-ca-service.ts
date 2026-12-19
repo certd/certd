@@ -158,7 +158,7 @@ export type LocalCaSignCsrReq = LocalCaScope & {
   notAfter?: number;
 };
 
-export type LocalCaSafe = Omit<LocalCaEntity, "privateKeyEncrypted" | "privateKeyHash">;
+export type LocalCaSafe = Omit<LocalCaEntity, "privateKeyEncrypted" | "privateKeyHash" | "gmPrivateKeyEncrypted" | "gmPrivateKeyHash">;
 
 /**
  * 本地CA对外统一入口（facade）：保留CA生命周期、签发与查询编排，
@@ -1143,6 +1143,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (!ca.allowDirectSign) {
       throw new ValidateException("该CA未开启本地直签，请改用本地ACME签发，或联系管理员开启本地直签");
     }
+    await this.crlService.assertCaNotRevokedByParent(ca);
     const domains = (req.domains || []).map(item => String(item).trim().toLowerCase()).filter(Boolean);
     if (domains.length === 0) {
       throw new ValidateException("双证书签发域名不能为空");
@@ -1166,6 +1167,10 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       domains,
       validityDays,
     });
+    await this.assertCaStillUsable(ca.id);
+    if (!ca.baseUrlLocked) {
+      await this.markBaseUrlLocked(ca.id);
+    }
     logger.info(`[local-ca] dual leaf issued ca=${ca.id} pair=${result.pairId} sig=${result.signature.serialNumber} enc=${result.encryption.serialNumber}`);
     return result;
   }
@@ -1894,7 +1899,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (!root || root.caType !== "root") {
       throw new ValidateException("中间CA的上级根CA不存在");
     }
-    if (!verifyCertIssuedBy(ca.certPem, root.certPem)) {
+    const rootIssuerCertPem = ca.keyType === "sm2" && root.gmCertPem ? root.gmCertPem : root.certPem;
+    if (!verifyCertIssuedBy(ca.certPem, rootIssuerCertPem)) {
       throw new ValidateException("中间CA证书不是由该根CA签发，拒绝吊销");
     }
     const serialNumber = getCertSerialNumber(ca.certPem);

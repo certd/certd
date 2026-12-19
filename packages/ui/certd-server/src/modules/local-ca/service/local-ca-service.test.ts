@@ -419,6 +419,8 @@ describe("LocalCaService", () => {
       validityDays: 30,
     });
     assert.equal(new X509Certificate(leaf.certPem).verify(new X509Certificate(sm2IntermediateEntity.certPem).publicKey), true);
+    await service.revokeIntermediate({ id: sm2Intermediate.id, userId: 1, reason: "keyCompromise" });
+    assert.equal(store.get(sm2Intermediate.id).revoked, true);
   });
 
   it("根CA未生成国密密钥时拒绝SM2中间CA，创建后可补生成", async () => {

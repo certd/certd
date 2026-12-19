@@ -50,8 +50,13 @@ export class GmDualCertificateService {
     }
     const commonName = domains[0];
     const validityDays = req.validityDays || 365;
+    const caCert = new crypto.X509Certificate(req.caCertPem);
+    const caLimit = new Date(caCert.validTo).getTime() - 7 * 24 * 3600 * 1000;
     const notBefore = Date.now() - 5 * 60 * 1000;
-    const notAfter = Date.now() + validityDays * 24 * 3600 * 1000;
+    const notAfter = Math.min(Date.now() + validityDays * 24 * 3600 * 1000, caLimit);
+    if (notAfter <= notBefore) {
+      throw new Error("CA证书剩余有效期不足，无法签发双证书");
+    }
 
     const signaturePrivateKeyPem = await generateSm2PrivateKey();
     const signatureCsr = await createSm2Csr({ domains, commonName, privateKeyPem: signaturePrivateKeyPem });
