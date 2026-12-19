@@ -14,8 +14,8 @@ const defaultFilePrefix = "db_backup";
   name: "DBBackupPlugin",
   title: "数据库备份",
   icon: "lucide:database-backup",
-  desc: "【仅管理员可用】自动识别当前数据库（SQLite/MySQL/PostgreSQL）并备份",
-  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Automatically detect and back up the current database (SQLite/MySQL/PostgreSQL)." } },
+  desc: "【仅管理员可用】自动识别当前数据库（SQLite/MySQL/PostgreSQL）并备份，支持ZIP密码/OpenSSL密钥加密",
+  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Automatically detect and back up the current database (SQLite/MySQL/PostgreSQL), with ZIP password or OpenSSL key encryption." } },
   group: pluginGroups.admin.key,
   showRunStrategy: true,
   default: {
@@ -143,13 +143,26 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   withUpload = true;
 
   @TaskInput({
-    title: "备份加密密码",
+    title: "ZIP密码（普通密码）",
     component: {
       name: "input-password",
       vModel: "value",
-      placeholder: "留空则不加密",
+      placeholder: "留空则不启用",
     },
-    helper: "设置后使用 OpenSSL AES-256-CBC + PBKDF2 加密备份 ZIP，输出 .zip.enc 文件；请妥善保管密码，忘记密码无法恢复",
+    helper: "普通密码保护：生成标准ZIP密码加密包，支持常见解压工具输入密码打开；请使用英文/数字/符号密码保证跨平台兼容，安全性低于密钥模式",
+    required: false,
+  })
+  zipPassword = "";
+
+  // 保留 backupPassword 字段名兼容旧版配置：旧版该字段使用 OpenSSL 加密，现作为高等级密钥模式
+  @TaskInput({
+    title: "OpenSSL加密密钥（高等级）",
+    component: {
+      name: "input-password",
+      vModel: "value",
+      placeholder: "留空则不启用",
+    },
+    helper: "高等级密钥加密：使用 OpenSSL AES-256-CBC + PBKDF2 加密整份ZIP，输出 .zip.enc；需使用OpenSSL命令解密，忘记密钥无法恢复",
     required: false,
   })
   backupPassword = "";
@@ -169,11 +182,17 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   async onInstance() {}
 
   async execute(): Promise<void> {
+    if (this.zipPassword) {
+      this.registerSecret(this.zipPassword);
+    }
     if (this.backupPassword) {
       this.registerSecret(this.backupPassword);
     }
     this.checkAdmin();
 
+    if (this.zipPassword && this.backupPassword) {
+      throw new Error("ZIP密码和OpenSSL加密密钥只能填写一个，请选择其中一种加密方式");
+    }
     if (!/^[A-Za-z0-9._-]+$/.test(this.filePrefix || defaultFilePrefix)) {
       throw new Error("备份文件前缀格式无效");
     }
@@ -208,8 +227,12 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         outputZipPath: dbZipPath,
         uploadDir: path.resolve("data", "upload"),
         withUpload: this.withUpload,
+        zipPassword: this.zipPassword || undefined,
         logger: this.logger,
       });
+      if (this.zipPassword) {
+        this.logger.info("数据库备份ZIP已启用密码保护");
+      }
       this.logger.info(`数据库文件压缩完成:${dbZipPath}，sha256:${archive.zipSha256}`);
 
       let backupLocalPath = dbZipPath;

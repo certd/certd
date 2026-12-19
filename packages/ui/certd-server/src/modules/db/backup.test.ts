@@ -33,6 +33,15 @@ function hasSqlite3Cli() {
   }
 }
 
+function hasCommand(cmd: string, args: string[] = ["--version"]) {
+  try {
+    execFileSync(cmd, args, { stdio: "ignore" });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 describe("database backup config and commands", () => {
   it("自动识别 sqlite、mysql、mariadb、postgres 配置", () => {
     const sqlite = normalizeDbBackupConfig({
@@ -659,6 +668,45 @@ describe("database backup config and commands", () => {
       assert.deepEqual(manifestJson, archive.manifest);
       const zipStat = await fs.promises.stat(zipPath);
       assert.equal(zipStat.mode & 0o777, 0o600);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ZIP密码模式生成标准加密ZIP，可用常见解压工具验证和读取", async () => {
+    if (!hasCommand("unzip", ["-v"])) {
+      return;
+    }
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-zip-pwd-test-"));
+    try {
+      const dumpPath = path.join(tempDir, "db_backup_test_mysql.sql");
+      await fs.promises.writeFile(dumpPath, "dump-data-中文");
+      const uploadDir = path.join(tempDir, "upload-root");
+      await fs.promises.mkdir(uploadDir, { recursive: true });
+      await fs.promises.writeFile(path.join(uploadDir, "a.txt"), "upload-a");
+      const zipPath = path.join(tempDir, "backup.zip");
+      const archive = await createBackupArchive({
+        dumpPath,
+        dumpFilename: "db_backup_test_mysql.sql",
+        dbType: "mysql",
+        outputZipPath: zipPath,
+        uploadDir,
+        withUpload: true,
+        zipPassword: "zip-pass:中文!",
+        logger,
+      });
+      assert.equal(archive.manifest.files.length, 2);
+      const list = execFileSync("unzip", ["-P", "zip-pass:中文!", "-t", zipPath]).toString();
+      assert.match(list, /No errors detected/);
+      const manifestText = execFileSync("unzip", ["-P", "zip-pass:中文!", "-p", zipPath, "manifest.json"]).toString("utf8");
+      assert.deepEqual(JSON.parse(manifestText), archive.manifest);
+      const dumpText = execFileSync("unzip", ["-P", "zip-pass:中文!", "-p", zipPath, "db_backup_test_mysql.sql"]).toString("utf8");
+      assert.equal(dumpText, "dump-data-中文");
+      const uploadText = execFileSync("unzip", ["-P", "zip-pass:中文!", "-p", zipPath, "upload/a.txt"]).toString("utf8");
+      assert.equal(uploadText, "upload-a");
+      assert.throws(() => execFileSync("unzip", ["-P", "wrong-password", "-t", zipPath], { stdio: "ignore" }));
+      const stat = await fs.promises.stat(zipPath);
+      assert.equal(stat.mode & 0o777, 0o600);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

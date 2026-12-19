@@ -11,6 +11,8 @@ export * from "./credentials.js";
 export * from "./ssl.js";
 export * from "./archive.js";
 export * from "./encryption.js";
+export * from "./crc32.js";
+export * from "./zip-crypto.js";
 export * from "./mysql.js";
 export * from "./postgres.js";
 

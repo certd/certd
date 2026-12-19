@@ -174,7 +174,7 @@ describe("DBBackupPlugin", () => {
     assert.ok(sqliteEntries.some(name => /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_sqlite\.sqlite$/.test(name)));
   });
 
-  it("设置加密密码后只保存加密的 zip.enc 文件并可用密码解密", async () => {
+  it("设置OpenSSL密钥后只保存加密的 zip.enc 文件并可解密", async () => {
     let hasOpenSsl = true;
     try {
       execFileSync("openssl", ["version"], { stdio: "ignore" });
@@ -220,6 +220,42 @@ describe("DBBackupPlugin", () => {
     assert.equal(entries.length, 2);
     assert.ok(entries.includes("manifest.json"));
     assert.ok(entries.some(name => /_postgres\.sql$/.test(name)));
+  });
+
+  it("设置ZIP密码后生成标准密码保护ZIP，可用unzip验证", async () => {
+    let hasUnzip = true;
+    try {
+      execFileSync("unzip", ["-v"], { stdio: "ignore" });
+    } catch (e) {
+      hasUnzip = false;
+    }
+    if (!hasUnzip) {
+      return;
+    }
+    const { plugin } = await loadPlugin({
+      dbConfig: { type: "mysql", database: "certd" },
+    });
+    const zipPassword = "zip-pass-123";
+    configureLocalBackup(plugin);
+    plugin.zipPassword = zipPassword;
+    await plugin.execute();
+
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^db_backup_\d{8}_\d{6}_\d{3}_[0-9a-f]{4}_mysql\.zip$/);
+    const zipPath = path.join(plugin.backupDir, files[0]);
+    const list = execFileSync("unzip", ["-P", zipPassword, "-t", zipPath]).toString();
+    assert.match(list, /No errors detected/);
+    const manifestText = execFileSync("unzip", ["-P", zipPassword, "-p", zipPath, "manifest.json"]).toString("utf8");
+    assert.match(manifestText, /"database_type": "mysql"/);
+  });
+
+  it("同时填写ZIP密码和OpenSSL密钥时拒绝执行", async () => {
+    const { plugin } = await loadPlugin();
+    configureLocalBackup(plugin);
+    plugin.zipPassword = "zip-pass";
+    plugin.backupPassword = "openssl-key";
+    await assert.rejects(() => plugin.execute(), /只能填写一个/);
   });
 
   it("备份命令失败时向上抛出错误并清理临时目录", async () => {
