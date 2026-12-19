@@ -275,6 +275,7 @@ export async function verifyBackupZip(
   format_version: 1;
   database_type: string;
   certd_version?: string;
+  certd_commit?: string | null;
   created_at: string;
   database_summary?: DatabaseBackupSummary | null;
   files: Array<{ name: string; size: number; sha256: string }>;

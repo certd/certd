@@ -22,7 +22,7 @@ SQLite 备份不是普通文件拷贝，也不是 `.bak`，而是通过 SQLite O
 
 备份命令失败、数据库不可连接、子进程超时或备份文件未生成时任务会直接失败，不会把失败当成成功。运行环境需要安装对应的数据库客户端工具，官方 Docker 镜像已内置 `mariadb-client` 和 `postgresql-client`；源码或其他方式部署时，请通过系统包管理器安装 `mysqldump`/`mariadb-dump` 或 `pg_dump`。MySQL 9.x 使用原生 `mysqldump` 时，备份账号需具备 `RELOAD` 或 `FLUSH_TABLES` 权限以完成一致性快照。开启「附加上传文件」时，`data/upload` 下的普通文件会递归写入 ZIP 的 `upload/` 目录（符号链接会被跳过）。
 
-每个备份包都包含 `manifest.json`，记录备份格式版本、数据库类型、Certd 版本、创建时间、数据库系统摘要，以及数据库导出文件和上传文件的 SHA-256、大小；恢复前可解压并使用 `manifest.json` 校验文件完整性。数据库摘要 `database_summary` 从实际备份数据查询，包含数据库版本、系统运行模式（`admin_mode`：`enterprise` 企业项目管理 / `saas` SaaS模式）、用户数与启用数、项目数与启用数、流水线总数与启用数、最后一次流水线成功运行时间（ISO 时间，无记录为 `null`）、证书总数及 active/inactive/revoked 数量和 30 天内到期数量；摘要查询失败时记录警告日志并将对应字段留为 `null`，不影响备份主流程。日志中也会输出备份 ZIP 的 SHA-256。
+每个备份包都包含 `manifest.json`，记录备份格式版本、数据库类型、Certd 版本与程序提交号（`certd_commit`）、创建时间、数据库系统摘要，以及数据库导出文件和上传文件的 SHA-256、大小；恢复前可解压并使用 `manifest.json` 校验文件完整性。数据库摘要 `database_summary` 从实际备份数据查询，包含数据库版本、系统运行模式（`admin_mode`：`enterprise` 企业项目管理 / `saas` SaaS模式）、用户数与启用数、项目数与启用数、流水线总数与启用数、最后一次流水线成功运行时间（ISO 时间，无记录为 `null`）、证书总数及 active/inactive/revoked 数量和 30 天内到期数量；摘要查询失败时记录警告日志并将对应字段留为 `null`，不影响备份主流程。`certd_commit` 优先读取运行/构建环境变量 `CERTD_GIT_COMMIT`（官方镜像通过构建参数 `GIT_COMMIT` 注入），源码部署时自动读取 `.git` 中的当前 HEAD；无法获取时为 `null`。日志中也会输出备份 ZIP 的 SHA-256。
 
 ### 备份加密（两个等级，二选一）
 

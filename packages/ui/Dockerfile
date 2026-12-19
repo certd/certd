@@ -31,6 +31,8 @@ EXPOSE 7001
 EXPOSE 7002
 
 ARG base_type=alpine
+ARG GIT_COMMIT=
+ENV CERTD_GIT_COMMIT=${GIT_COMMIT}
 
 # 根据基础镜像发行版选择包管理器
 # trixie-slim -> apt-get, alpine -> apk
