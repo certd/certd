@@ -9,12 +9,29 @@ type BetterSqliteDatabase = {
 
 type BetterSqliteConstructor = new (filename: string, options?: Record<string, unknown>) => BetterSqliteDatabase;
 
+function isSqliteNativeUnavailable(error: unknown) {
+  const err = error as { code?: string; message?: string };
+  const message = String(err?.message || error || "");
+  if (err?.code === "ERR_DLOPEN_FAILED" || err?.code === "MODULE_NOT_FOUND") {
+    return true;
+  }
+  return (
+    message.includes("Could not locate the bindings file") ||
+    message.includes("was compiled against a different Node.js version") ||
+    message.includes("Cannot find module 'better-sqlite3'") ||
+    message.includes("Cannot find package 'better-sqlite3'")
+  );
+}
+
 async function tryDumpWithBetterSqlite3(opts: DbBackupDumpOptions): Promise<boolean> {
   let DatabaseCtor: BetterSqliteConstructor | undefined;
   try {
     const module = (await import("better-sqlite3")) as unknown as { default?: BetterSqliteConstructor };
     DatabaseCtor = module.default;
   } catch (e) {
+    if (!isSqliteNativeUnavailable(e)) {
+      throw e;
+    }
     opts.logger.warn("better-sqlite3不可用，尝试使用sqlite3命令行执行一致性备份");
     return false;
   }
@@ -29,6 +46,9 @@ async function tryDumpWithBetterSqlite3(opts: DbBackupDumpOptions): Promise<bool
       timeout: 5000,
     });
   } catch (e) {
+    if (!isSqliteNativeUnavailable(e)) {
+      throw e;
+    }
     opts.logger.warn("better-sqlite3初始化失败，尝试使用sqlite3命令行执行一致性备份");
     return false;
   }
@@ -38,7 +58,7 @@ async function tryDumpWithBetterSqlite3(opts: DbBackupDumpOptions): Promise<bool
     try {
       db.close();
     } catch (e) {
-      // 关闭失败不影响已生成的备份文件
+      opts.logger.warn(`关闭SQLite备份连接失败：${(e as Error).message}`);
     }
   }
   await fs.promises.chmod(opts.outputPath, 0o600);

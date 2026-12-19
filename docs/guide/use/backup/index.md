@@ -18,18 +18,24 @@ Certd 支持 SQLite、MySQL（含 MariaDB）和 PostgreSQL。专业版管理员�
 
 ### 备份加密（两个等级，二选一）
 
-备份任务提供两个加密等级，只能填写其中一个：
+备份任务提供两个认证加密等级，只能填写其中一个：
 
-1. **ZIP密码（普通密码）**：使用标准 ZIP 传统密码加密，输出仍为 `.zip`，可直接使用常见解压工具输入密码打开，适合一般保护场景。兼容命令：`unzip -P '密码' db_backup_时间_数据库.zip`。ZIP 传统密码安全性弱于密钥模式，建议使用英文、数字和符号密码以保证跨平台编码兼容。
-2. **OpenSSL加密密钥（高等级）**：先完成 ZIP 打包，再使用 OpenSSL 兼容格式加密整份 ZIP，最终只保存和上传 `db_backup_时间_数据库.zip.enc`，明文 ZIP 会立即删除。加密参数为 AES-256-CBC + PBKDF2（SHA-256，200000 次迭代），通过标准 `openssl` 命令解密：
+1. **备份加密密码**：使用 scrypt 派生独立数据密钥，再通过 AES-256-GCM 进行认证加密，输出 `.zip.enc`。适合使用口令保护备份；忘记密码无法恢复。
+2. **备份加密密钥（高等级）**：直接使用32字节密钥（64位十六进制或Base64字符串，可用 `openssl rand -hex 32` 生成）进行 AES-256-GCM 认证加密，输出 `.zip.enc`。适合将高熵密钥单独保管的场景。
+
+上述两种方式都是对称认证加密（AES-256-GCM），不是 RSA 公钥加密；密文被修改、截断或密码/密钥错误时都会认证失败并拒绝解密。明文 ZIP 在加密完成后会立即删除。密码或密钥不会写入备份包，请单独妥善保管；同时填写加密密码和加密密钥时任务会直接报错。未填写时输出普通 `.zip`。
+
+解密可使用仓库中的独立脚本（需要 Node.js）：
 
 ```shell
-openssl enc -d -aes-256-cbc -md sha256 -pbkdf2 -iter 200000 -in db_backup_时间_数据库.zip.enc -out db_backup_时间_数据库.zip
+# 使用密码文件，避免在命令行参数中暴露密码
+node scripts/decrypt-db-backup.mjs --input db_backup_时间_数据库.zip.enc --output db_backup_时间_数据库.zip --password-file password.txt
+
+# 或使用密钥文件/密钥
+node scripts/decrypt-db-backup.mjs --input db_backup_时间_数据库.zip.enc --output db_backup_时间_数据库.zip --key-file key.txt
 ```
 
-该命令会交互式提示输入密钥。解密后按前述方式校验 `manifest.json` 并恢复数据库。
-
-密码或密钥都不会写入备份包，请单独妥善保管；忘记后无法恢复备份。未填写任何密码/密钥时保持普通 `.zip` 输出。ZIP 密码和 OpenSSL 密钥同时填写时任务会直接报错。
+脚本也支持 `--password` 和 `--key` 参数。解密失败时不会保留不完整的输出文件；解密成功后按前述方式校验 `manifest.json` 并恢复数据库。后续如需“备份服务器只持有公钥、私钥离线保存”的公钥加密能力，应作为独立功能引入成熟封装（例如 age），不要与当前对称加密字段混用。
 
 ## 自动备份
 

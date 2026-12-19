@@ -49,7 +49,7 @@ export function buildMysqlDumpArgs(opts: {
   return args;
 }
 
-function appendMysqlSslArgs(args: string[], flavor: MysqlClientFlavor, ssl: NormalizedSslConfig) {
+export function appendMysqlSslArgs(args: string[], flavor: MysqlClientFlavor, ssl: NormalizedSslConfig) {
   if (!ssl.enabled) {
     if (flavor === "mariadb") {
       args.push("--skip-ssl");
@@ -103,14 +103,59 @@ async function detectMysqlClientFlavor(cmd: string, credentialsFile: string, env
   return "mysql";
 }
 
-async function warnNonInnoDbTables(opts: DbBackupDumpOptions, credentialsFile: string, env: NodeJS.ProcessEnv) {
+export function buildMysqlEngineCheckArgs(opts: {
+  config: DbBackupConfig;
+  credentialsFile: string;
+  flavor: MysqlClientFlavor;
+  ssl: NormalizedSslConfig;
+  query: string;
+}): string[] {
+  const args = [
+    `--defaults-file=${opts.credentialsFile}`,
+    "--batch",
+    "--skip-column-names",
+    "--default-character-set=utf8mb4",
+    "-e",
+    opts.query,
+  ];
+  args.push(...getMysqlConnectionArgs(opts.config));
+  appendMysqlSslArgs(args, opts.flavor, opts.ssl);
+  args.push(`--database=${opts.config.database}`);
+  return args;
+}
+
+function getMysqlEngineCheckErrorType(error: unknown): "tls" | "auth" | "permission" | "other" {
+  const message = String((error as Error)?.message || error || "");
+  if (/(ssl|tls|certificate|cert\b|handshake|cipher|verify)/i.test(message)) {
+    return "tls";
+  }
+  if (/(ERROR 1045|Access denied for user)/i.test(message)) {
+    return "auth";
+  }
+  if (/(ERROR 1142|ERROR 1044|command denied|PROCESS privilege|permission denied)/i.test(message)) {
+    return "permission";
+  }
+  return "other";
+}
+
+async function warnNonInnoDbTables(
+  opts: DbBackupDumpOptions,
+  credentialsFile: string,
+  env: NodeJS.ProcessEnv,
+  flavor: MysqlClientFlavor,
+  ssl: NormalizedSslConfig
+) {
   const query =
     "SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND ENGINE IS NOT NULL AND ENGINE <> 'InnoDB'";
   const candidates = ["mysql", "mariadb"];
   for (const cmd of candidates) {
-    const args = [`--defaults-file=${credentialsFile}`, "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "-e", query];
-    args.push(...getMysqlConnectionArgs(opts.config));
-    args.push(`--database=${opts.config.database}`);
+    const args = buildMysqlEngineCheckArgs({
+      config: opts.config,
+      credentialsFile,
+      flavor,
+      ssl,
+      query,
+    });
     try {
       const result = await runProcess({
         cmd,
@@ -134,10 +179,23 @@ async function warnNonInnoDbTables(opts: DbBackupDumpOptions, credentialsFile: s
       if (isCommandNotFound(e)) {
         continue;
       }
-      opts.logger.warn("检查MySQL表引擎失败，继续执行备份");
+      const errorType = getMysqlEngineCheckErrorType(e);
+      const detail = (e as Error).message;
+      if (errorType === "tls") {
+        throw new Error(`检查MySQL表引擎时TLS/SSL连接失败，已终止备份：${detail}`);
+      }
+      if (errorType === "auth") {
+        throw new Error(`检查MySQL表引擎时认证失败，已终止备份：${detail}`);
+      }
+      if (errorType === "permission") {
+        opts.logger.warn(`检查MySQL表引擎权限不足，跳过非InnoDB检查：${detail}`);
+        return;
+      }
+      opts.logger.warn(`检查MySQL表引擎失败，继续执行备份：${detail}`);
       return;
     }
   }
+  opts.logger.warn("未找到 mysql/mariadb 客户端，跳过非InnoDB表检查");
 }
 
 export async function dumpMysql(opts: DbBackupDumpOptions) {
@@ -158,7 +216,7 @@ export async function dumpMysql(opts: DbBackupDumpOptions) {
       }
       const ssl = await resolveSslConfig(config.ssl, tempDir);
       const args = buildMysqlDumpArgs({ config, outputPath, flavor, ssl, credentialsFile });
-      await warnNonInnoDbTables(opts, credentialsFile, env);
+      await warnNonInnoDbTables(opts, credentialsFile, env, flavor, ssl);
       await runProcess({
         cmd,
         args,

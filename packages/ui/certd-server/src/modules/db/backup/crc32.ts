@@ -11,7 +11,7 @@ for (let n = 0; n < 256; n++) {
   CRC_TABLE[n] = c >>> 0;
 }
 
-export function crc32Update(crc: number, byte: number) {
+function crc32Update(crc: number, byte: number) {
   return ((crc >>> 8) ^ CRC_TABLE[(crc ^ byte) & 0xff]) >>> 0;
 }
 
@@ -29,10 +29,4 @@ export class Crc32 {
   digest() {
     return (this.value ^ 0xffffffff) >>> 0;
   }
-}
-
-export function crc32Buffer(buffer: Buffer) {
-  const crc = new Crc32();
-  crc.update(buffer);
-  return crc.digest();
 }

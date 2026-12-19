@@ -68,10 +68,12 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
     throw new Error("数据库备份已取消");
   }
   return await new Promise((resolve, reject) => {
+    const useProcessGroup = process.platform !== "win32";
     const child = spawn(cmd, args, {
       env,
       shell: false,
       windowsHide: true,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -106,6 +108,37 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
         killTimer = undefined;
       }
     };
+    const killProcessTree = (force: boolean) => {
+      const pid = child.pid;
+      if (!pid) {
+        return;
+      }
+      if (process.platform === "win32") {
+        const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          shell: false,
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        killer.on("error", () => {
+          try {
+            child.kill();
+          } catch (e) {
+            // 进程可能已经退出
+          }
+        });
+        return;
+      }
+      const signal = force ? "SIGKILL" : "SIGTERM";
+      try {
+        process.kill(-pid, signal);
+      } catch (e) {
+        try {
+          child.kill(signal);
+        } catch (innerError) {
+          // 进程可能已经退出
+        }
+      }
+    };
     const onAbort = () => {
       abortProcess(new Error("数据库备份已取消"));
     };
@@ -114,18 +147,10 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
         return;
       }
       abortError = error;
-      try {
-        child.kill("SIGTERM");
-      } catch (e) {
-        // 进程可能已经退出
-      }
+      killProcessTree(false);
       killTimer = setTimeout(() => {
         if (!settled) {
-          try {
-            child.kill("SIGKILL");
-          } catch (e) {
-            // 进程可能已经退出
-          }
+          killProcessTree(true);
         }
       }, 3000);
     };

@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import JSZip from "jszip";
 import type { DbBackupConfig } from "./backup/index.js";
-import { createBackupArchive, createDatabaseDump, encryptBackupArchive, withTempDir } from "./backup/index.js";
+import { createBackupArchive, createDatabaseDump, decryptBackupArchive, encryptBackupArchive, withTempDir } from "./backup/index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
 
@@ -103,45 +103,17 @@ async function verifyArchiveAndExtract(opts: { dumpPath: string; dumpFilename: s
   return { manifest, dumpBuffer };
 }
 
-async function verifyZipPasswordArchive(opts: {
-  dumpPath: string;
-  dumpFilename: string;
-  dbType: DbBackupConfig["type"];
-  zipPath: string;
-  password: string;
-}) {
-  const archive = await createBackupArchive({
-    dumpPath: opts.dumpPath,
-    dumpFilename: opts.dumpFilename,
-    dbType: opts.dbType,
-    outputZipPath: opts.zipPath,
-    withUpload: false,
-    zipPassword: opts.password,
-    logger,
-  });
-  const list = execFileSync("unzip", ["-P", opts.password, "-t", opts.zipPath]).toString();
-  assert.match(list, /No errors detected/);
-  const manifest = JSON.parse(execFileSync("unzip", ["-P", opts.password, "-p", opts.zipPath, "manifest.json"]).toString("utf8"));
-  assert.deepEqual(manifest, archive.manifest);
-  const dumpManifest = manifest.files.find((file: any) => file.name === opts.dumpFilename);
-  assert.ok(dumpManifest);
-  const dumpBuffer = execFileSync("unzip", ["-P", opts.password, "-p", opts.zipPath, opts.dumpFilename]);
-  assert.equal(dumpBuffer.length, dumpManifest.size);
-  assert.equal(sha256(dumpBuffer), dumpManifest.sha256);
-  assert.throws(() => execFileSync("unzip", ["-P", "definitely-wrong-zip-password", "-t", opts.zipPath], { stdio: "ignore" }));
-  return dumpBuffer;
-}
-
-async function verifyOpenSslKeyArchive(opts: {
+async function verifyAuthenticatedArchive(opts: {
   tempDir: string;
   dumpPath: string;
   dumpFilename: string;
   dbType: DbBackupConfig["type"];
-  key: string;
+  password?: string;
+  key?: string;
 }) {
-  const plainZipPath = path.join(opts.tempDir, "plain.zip");
-  const encryptedPath = path.join(opts.tempDir, "backup.zip.enc");
-  const decryptedZipPath = path.join(opts.tempDir, "decrypted.zip");
+  const plainZipPath = path.join(opts.tempDir, `plain-${crypto.randomBytes(4).toString("hex")}.zip`);
+  const encryptedPath = path.join(opts.tempDir, `backup-${crypto.randomBytes(4).toString("hex")}.zip.enc`);
+  const decryptedZipPath = path.join(opts.tempDir, `decrypted-${crypto.randomBytes(4).toString("hex")}.zip`);
   await createBackupArchive({
     dumpPath: opts.dumpPath,
     dumpFilename: opts.dumpFilename,
@@ -153,36 +125,25 @@ async function verifyOpenSslKeyArchive(opts: {
   const encrypted = await encryptBackupArchive({
     inputPath: plainZipPath,
     outputPath: encryptedPath,
-    password: opts.key,
+    password: opts.password,
+    key: opts.key,
     logger,
   });
-  assert.ok(encrypted.size > 0);
-  assert.equal((await fs.promises.readFile(encryptedPath)).subarray(0, 8).toString(), "Salted__");
-  const keyFile = path.join(opts.tempDir, "openssl-key.txt");
-  await fs.promises.writeFile(keyFile, opts.key, { mode: 0o600 });
-  execFileSync("openssl", [
-    "enc",
-    "-d",
-    "-aes-256-cbc",
-    "-md",
-    "sha256",
-    "-pbkdf2",
-    "-iter",
-    "200000",
-    "-in",
-    encryptedPath,
-    "-out",
-    decryptedZipPath,
-    "-pass",
-    `file:${keyFile}`,
-  ]);
+  assert.equal(encrypted.algorithm, "aes-256-gcm");
+  assert.equal((await fs.promises.readFile(encryptedPath)).subarray(0, 8).toString(), "CDBKENC1");
+  await decryptBackupArchive({
+    inputPath: encryptedPath,
+    outputPath: decryptedZipPath,
+    password: opts.password,
+    key: opts.key,
+  });
   const { dumpBuffer } = await readAndVerifyZip(decryptedZipPath, opts.dumpFilename, opts.dbType);
   return dumpBuffer;
 }
 
 describe("database backup real database integration", () => {
   const sqliteIt = hasCommand("sqlite3", ["-version"]) ? it : it.skip;
-  sqliteIt("SQLite WAL 未checkpoint数据可生成一致性备份并恢复", async () => {
+  sqliteIt("SQLite WAL 并发持续写入期间生成一致性备份并可完整恢复", async () => {
     await withTempDir("db-backup-wal-it-", async tempDir => {
       const dbPath = path.join(tempDir, "db.sqlite");
       const sqliteProcess = spawn("sqlite3", [dbPath], { stdio: ["pipe", "pipe", "pipe"], shell: false });
@@ -190,6 +151,8 @@ describe("database backup real database integration", () => {
       sqliteProcess.stderr.on("data", chunk => {
         sqliteStderr += chunk.toString();
       });
+      let writing = false;
+      let writerPromise: Promise<void> = Promise.resolve();
       try {
         await new Promise<void>((resolve, reject) => {
           let stdout = "";
@@ -206,12 +169,42 @@ describe("database backup real database integration", () => {
             }
           });
           sqliteProcess.stdin.write(
-            "PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\nCREATE TABLE wal_sample(id INTEGER PRIMARY KEY, v TEXT);\nINSERT INTO wal_sample VALUES (1, 'wal-data');\nSELECT 'WAL_READY';\n"
+            "PRAGMA journal_mode=WAL;\n" +
+              "PRAGMA wal_autocheckpoint=0;\n" +
+              "CREATE TABLE wal_sample(id INTEGER PRIMARY KEY AUTOINCREMENT, txn INTEGER, side INTEGER, val TEXT);\n" +
+              "CREATE INDEX idx_wal_txn ON wal_sample(txn);\n" +
+              "CREATE TABLE wal_plain(id INTEGER PRIMARY KEY, v TEXT);\n" +
+              "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x<3000) INSERT INTO wal_plain(id,v) SELECT x,'data-'||x FROM cnt;\n" +
+              "INSERT INTO wal_sample(txn,side,val) VALUES (0,1,'wal-data'),(0,2,'wal-data');\n" +
+              "SELECT 'WAL_READY';\n"
           );
         });
         const walPath = `${dbPath}-wal`;
         assert.equal(fs.existsSync(walPath), true);
         assert.ok((await fs.promises.stat(walPath)).size > 0);
+
+        const writerState = { committed: 0 };
+        writing = true;
+        writerPromise = (async () => {
+          let txn = 1;
+          while (writing) {
+            const sql =
+              "PRAGMA busy_timeout=5000; BEGIN IMMEDIATE; " +
+              `INSERT INTO wal_sample(txn,side,val) VALUES (${txn},1,'concurrent'); ` +
+              `INSERT INTO wal_sample(txn,side,val) VALUES (${txn},2,'concurrent'); COMMIT;`;
+            try {
+              await runCommand("sqlite3", [dbPath, sql]);
+              writerState.committed++;
+            } catch (e) {
+              // 备份期间偶发锁等待失败可以忽略，并发写入会持续尝试
+            }
+            txn++;
+          }
+        })();
+        for (let i = 0; i < 50 && writerState.committed < 1; i++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.ok(writerState.committed >= 1);
 
         const dumpPath = path.join(tempDir, "backup.sqlite");
         await createDatabaseDump({
@@ -220,9 +213,26 @@ describe("database backup real database integration", () => {
           tempDir,
           logger,
         });
-        const restoredValue = await runCommand("sqlite3", [dumpPath, "SELECT v FROM wal_sample WHERE id=1"]);
-        assert.equal(restoredValue.stdout.trim(), "wal-data");
+        assert.ok(writerState.committed >= 1);
+        writing = false;
+        await writerPromise;
+
+        const integrity = await runCommand("sqlite3", [dumpPath, "PRAGMA integrity_check"]);
+        assert.equal(integrity.stdout.trim(), "ok");
+        const index = await runCommand("sqlite3", [dumpPath, "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_wal_txn'"]);
+        assert.equal(index.stdout.trim(), "idx_wal_txn");
+        const brokenTransactions = await runCommand(
+          "sqlite3",
+          [dumpPath, "SELECT COUNT(*) FROM (SELECT txn FROM wal_sample GROUP BY txn HAVING COUNT(*) != 2)"]
+        );
+        assert.equal(brokenTransactions.stdout.trim(), "0");
+        const initialValue = await runCommand("sqlite3", [dumpPath, "SELECT val FROM wal_sample WHERE txn=0 AND side=1"]);
+        assert.equal(initialValue.stdout.trim(), "wal-data");
+        const plainCount = await runCommand("sqlite3", [dumpPath, "SELECT COUNT(*) FROM wal_plain"]);
+        assert.equal(plainCount.stdout.trim(), "3000");
       } finally {
+        writing = false;
+        await writerPromise.catch(() => undefined);
         sqliteProcess.kill();
       }
     });
@@ -240,7 +250,7 @@ describe("database backup real database integration", () => {
     : null;
   const describeMysql = mysqlConfig ? describe : describe.skip;
   describeMysql("MySQL 真实导出、加密、校验和恢复", () => {
-    it("导出后可校验 manifest，支持ZIP密码和OpenSSL密钥加密并恢复数据", async () => {
+    it("导出后可校验 manifest，支持AES-256-GCM密码/密钥认证加密并恢复数据", async () => {
       await withTempDir("db-backup-mysql-it-", async tempDir => {
         const config = mysqlConfig as DbBackupConfig;
         const table = `certd_backup_it_${process.pid}`;
@@ -295,48 +305,46 @@ describe("database backup real database integration", () => {
           assert.match(sqlText, /特殊字符/);
           await restoreAndVerify(dumpBuffer);
 
-          if (hasCommand("unzip", ["-v"])) {
-            const zipPasswordDump = await verifyZipPasswordArchive({
-              dumpPath: finalDumpPath,
-              dumpFilename,
-              dbType: "mysql",
-              zipPath: path.join(tempDir, "backup-zip-password.zip"),
-              password: "zip-pass:中文!",
-            });
-            assert.deepEqual(zipPasswordDump, dumpBuffer);
-            await restoreAndVerify(zipPasswordDump);
-          }
+          const passwordDump = await verifyAuthenticatedArchive({
+            tempDir,
+            dumpPath: finalDumpPath,
+            dumpFilename,
+            dbType: "mysql",
+            password: "p@ss word:中文!",
+          });
+          assert.deepEqual(passwordDump, dumpBuffer);
+          await restoreAndVerify(passwordDump);
 
-          if (hasCommand("openssl", ["version"])) {
-            const opensslDump = await verifyOpenSslKeyArchive({
-              tempDir,
-              dumpPath: finalDumpPath,
-              dumpFilename,
-              dbType: "mysql",
-              key: "openssl-key:中文!",
-            });
-            assert.deepEqual(opensslDump, dumpBuffer);
-            await restoreAndVerify(opensslDump);
-          }
+          const keyDump = await verifyAuthenticatedArchive({
+            tempDir,
+            dumpPath: finalDumpPath,
+            dumpFilename,
+            dbType: "mysql",
+            key: crypto.randomBytes(32).toString("hex"),
+          });
+          assert.deepEqual(keyDump, dumpBuffer);
+          await restoreAndVerify(keyDump);
         } finally {
           await runCommand("mysql", [...mysqlArgs, "-e", cleanupSql], { env: mysqlEnv }).catch(() => undefined);
         }
       });
     });
 
-    it("MySQL 密码错误时备份失败", async () => {
+    it("MySQL 密码错误时备份失败且不残留部分SQL文件", async () => {
       const config = { ...(mysqlConfig as DbBackupConfig), password: "definitely-wrong-password" };
       await withTempDir("db-backup-mysql-fail-it-", async tempDir => {
+        const outputPath = path.join(tempDir, "mysql.sql");
         await assert.rejects(
           () =>
             createDatabaseDump({
               config,
-              outputPath: path.join(tempDir, "mysql.sql"),
+              outputPath,
               tempDir,
               logger,
             }),
           /执行失败/
         );
+        assert.equal(fs.existsSync(outputPath), false);
       });
     });
 
@@ -363,7 +371,7 @@ describe("database backup real database integration", () => {
             },
           } as any;
           await createDatabaseDump({
-            config,
+            config: { ...config, ssl: { rejectUnauthorized: false } },
             outputPath: path.join(tempDir, "mysql.sql"),
             tempDir,
             logger: captureLogger,
@@ -372,6 +380,25 @@ describe("database backup real database integration", () => {
         } finally {
           await runCommand("mysql", [...mysqlArgs, "-e", `DROP TABLE IF EXISTS \`${table}\``]).catch(() => undefined);
         }
+      });
+    });
+    it("MySQL TLS CA校验失败时终止备份并清理部分文件", async () => {
+      const config = mysqlConfig as DbBackupConfig;
+      await withTempDir("db-backup-mysql-tls-fail-it-", async tempDir => {
+        const invalidCa = path.join(tempDir, "invalid-ca.pem");
+        await fs.promises.writeFile(invalidCa, "-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----\n", { mode: 0o644 });
+        const outputPath = path.join(tempDir, "mysql.sql");
+        await assert.rejects(
+          () =>
+            createDatabaseDump({
+              config: { ...config, ssl: { ca: invalidCa, rejectUnauthorized: true } },
+              outputPath,
+              tempDir,
+              logger,
+            }),
+          /TLS\/SSL连接失败/
+        );
+        assert.equal(fs.existsSync(outputPath), false);
       });
     });
   });
@@ -388,7 +415,7 @@ describe("database backup real database integration", () => {
     : null;
   const describePg = pgConfig ? describe : describe.skip;
   describePg("PostgreSQL 真实导出、加密、校验和恢复", () => {
-    it("导出后可校验 manifest，支持ZIP密码和OpenSSL密钥加密并恢复数据", async () => {
+    it("导出后可校验 manifest，支持AES-256-GCM密码/密钥认证加密并恢复数据", async () => {
       await withTempDir("db-backup-pg-it-", async tempDir => {
         const config = pgConfig as DbBackupConfig;
         const table = `certd_backup_it_${process.pid}`;
@@ -441,48 +468,75 @@ describe("database backup real database integration", () => {
           assert.match(sqlText, /特殊字符/);
           await restoreAndVerify(dumpBuffer, 1);
 
-          if (hasCommand("unzip", ["-v"])) {
-            const zipPasswordDump = await verifyZipPasswordArchive({
-              dumpPath: finalDumpPath,
-              dumpFilename,
-              dbType: "postgres",
-              zipPath: path.join(tempDir, "backup-zip-password.zip"),
-              password: "zip-pass:中文!",
-            });
-            assert.deepEqual(zipPasswordDump, dumpBuffer);
-            await restoreAndVerify(zipPasswordDump, 2);
-          }
+          const passwordDump = await verifyAuthenticatedArchive({
+            tempDir,
+            dumpPath: finalDumpPath,
+            dumpFilename,
+            dbType: "postgres",
+            password: "p@ss word:中文!",
+          });
+          assert.deepEqual(passwordDump, dumpBuffer);
+          await restoreAndVerify(passwordDump, 2);
 
-          if (hasCommand("openssl", ["version"])) {
-            const opensslDump = await verifyOpenSslKeyArchive({
-              tempDir,
-              dumpPath: finalDumpPath,
-              dumpFilename,
-              dbType: "postgres",
-              key: "openssl-key:中文!",
-            });
-            assert.deepEqual(opensslDump, dumpBuffer);
-            await restoreAndVerify(opensslDump, 3);
-          }
+          const keyDump = await verifyAuthenticatedArchive({
+            tempDir,
+            dumpPath: finalDumpPath,
+            dumpFilename,
+            dbType: "postgres",
+            key: crypto.randomBytes(32).toString("hex"),
+          });
+          assert.deepEqual(keyDump, dumpBuffer);
+          await restoreAndVerify(keyDump, 3);
         } finally {
           await runCommand("psql", [...psqlArgs, "-c", cleanupSql], { env: psqlEnv }).catch(() => undefined);
         }
       });
     });
 
-    it("PostgreSQL 密码错误时备份失败", async () => {
+    it("PostgreSQL 密码错误时备份失败且不残留部分SQL文件", async () => {
       const config = { ...(pgConfig as DbBackupConfig), password: "definitely-wrong-password" };
       await withTempDir("db-backup-pg-fail-it-", async tempDir => {
+        const outputPath = path.join(tempDir, "pg.sql");
         await assert.rejects(
           () =>
             createDatabaseDump({
               config,
-              outputPath: path.join(tempDir, "pg.sql"),
+              outputPath,
               tempDir,
               logger,
             }),
           /执行失败/
         );
+        assert.equal(fs.existsSync(outputPath), false);
+      });
+    });
+
+    it("PostgreSQL TLS加密连接可备份，错误CA时失败且不残留文件", async () => {
+      const config = pgConfig as DbBackupConfig;
+      await withTempDir("db-backup-pg-tls-it-", async tempDir => {
+        const okOutput = path.join(tempDir, "pg-tls-ok.sql");
+        await createDatabaseDump({
+          config: { ...config, ssl: { rejectUnauthorized: false } },
+          outputPath: okOutput,
+          tempDir,
+          logger,
+        });
+        assert.ok((await fs.promises.stat(okOutput)).size > 0);
+
+        const invalidCa = path.join(tempDir, "invalid-ca.pem");
+        await fs.promises.writeFile(invalidCa, "-----BEGIN CERTIFICATE-----\nINVALID\n-----END CERTIFICATE-----\n", { mode: 0o644 });
+        const badOutput = path.join(tempDir, "pg-tls-bad.sql");
+        await assert.rejects(
+          () =>
+            createDatabaseDump({
+              config: { ...config, ssl: { ca: invalidCa, rejectUnauthorized: true } },
+              outputPath: badOutput,
+              tempDir,
+              logger,
+            }),
+          /执行失败/
+        );
+        assert.equal(fs.existsSync(badOutput), false);
       });
     });
   });

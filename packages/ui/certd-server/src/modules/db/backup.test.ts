@@ -4,18 +4,22 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import JSZip from "jszip";
 import {
   buildIsolatedEnv,
   buildMysqlDumpArgs,
+  buildMysqlEngineCheckArgs,
   buildPgDumpArgs,
   buildPgDumpEnv,
   createBackupArchive,
   createDatabaseDump,
+  decryptBackupArchive,
   encryptBackupArchive,
   normalizeDbBackupConfig,
   runProcess,
   resolveSslConfig,
+  verifyBackupZip,
   withTempDir,
   writeMysqlCredentialsFile,
   writePgCredentialsFile,
@@ -23,19 +27,11 @@ import {
 import { DbAdapter } from "./index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
+const HEADER_OFFSET_FOR_TEST = 45;
 
 function hasSqlite3Cli() {
   try {
     execFileSync("sqlite3", ["-version"], { stdio: "ignore" });
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-function hasCommand(cmd: string, args: string[] = ["--version"]) {
-  try {
-    execFileSync(cmd, args, { stdio: "ignore" });
     return true;
   } catch (e) {
     return false;
@@ -310,6 +306,50 @@ describe("database backup config and commands", () => {
     assert.ok(mariadbNoVerify.includes("--skip-ssl-verify-server-cert"));
   });
 
+  it("MySQL表引擎检查复用与备份相同的TLS参数", () => {
+    const config = {
+      type: "mysql" as const,
+      host: "db.local",
+      port: 3306,
+      username: "backup",
+      database: "certd",
+    };
+    const ssl = {
+      enabled: true,
+      rejectUnauthorized: true,
+      verifyIdentity: true,
+      ca: "/certs/ca.pem",
+      cert: "/certs/client.pem",
+      key: "/certs/client.key",
+    };
+    const queryArgs = buildMysqlEngineCheckArgs({
+      config,
+      credentialsFile: "/tmp/client.cnf",
+      flavor: "mysql",
+      ssl,
+      query: "SELECT 1",
+    });
+    assert.equal(queryArgs[0], "--defaults-file=/tmp/client.cnf");
+    assert.ok(queryArgs.includes("--protocol=TCP"));
+    assert.ok(queryArgs.includes("--host=db.local"));
+    assert.ok(queryArgs.includes("--user=backup"));
+    assert.ok(queryArgs.includes("--ssl-mode=VERIFY_IDENTITY"));
+    assert.ok(queryArgs.includes("--ssl-ca=/certs/ca.pem"));
+    assert.ok(queryArgs.includes("--ssl-cert=/certs/client.pem"));
+    assert.ok(queryArgs.includes("--ssl-key=/certs/client.key"));
+    assert.ok(queryArgs.includes("--database=certd"));
+
+    const mariadbArgs = buildMysqlEngineCheckArgs({
+      config: { ...config, type: "mariadb" },
+      credentialsFile: "/tmp/client.cnf",
+      flavor: "mariadb",
+      ssl: { enabled: true, rejectUnauthorized: false, verifyIdentity: false },
+      query: "SELECT 1",
+    });
+    assert.ok(mariadbArgs.includes("--ssl"));
+    assert.ok(mariadbArgs.includes("--skip-ssl-verify-server-cert"));
+  });
+
   it("pg_dump 参数和隔离后的环境变量正确生成，不继承宿主机连接配置", () => {
     const config = {
       type: "postgres" as const,
@@ -473,6 +513,46 @@ describe("database backup config and commands", () => {
     );
   });
 
+  it("子进程超时会终止整个进程树（POSIX）", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-tree-test-"));
+    try {
+      const pidFile = path.join(tempDir, "grandchild.pid");
+      const script =
+        "const {spawn}=require('child_process'); const fs=require('fs'); " +
+        "const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); " +
+        "fs.writeFileSync(process.argv[1], String(c.pid)); setInterval(()=>{},1000);";
+      await assert.rejects(
+        () =>
+          runProcess({
+            cmd: process.execPath,
+            args: ["-e", script, pidFile],
+            env: buildIsolatedEnv(),
+            logger,
+            timeoutMs: 200,
+          }),
+        /执行超时/
+      );
+      const grandchildPid = Number(await fs.promises.readFile(pidFile, "utf8"));
+      assert.ok(grandchildPid > 0);
+      let alive = true;
+      for (let i = 0; i < 30; i++) {
+        try {
+          process.kill(grandchildPid, 0);
+          await new Promise(resolve => setTimeout(resolve, 50));
+        } catch (e) {
+          alive = false;
+          break;
+        }
+      }
+      assert.equal(alive, false, "grandchild process should be terminated with process group");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("sqlite 备份文件不存在时失败", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-sqlite-test-"));
     try {
@@ -511,76 +591,81 @@ describe("database backup config and commands", () => {
     }
   });
 
-  it("OpenSSL 加密备份文件后可用密码解密，错误密码无法解开", async () => {
-    let hasOpenSsl = true;
-    try {
-      execFileSync("openssl", ["version"], { stdio: "ignore" });
-    } catch (e) {
-      hasOpenSsl = false;
-    }
-    if (!hasOpenSsl) {
-      return;
-    }
+  it("AES-256-GCM 认证加密支持密码和密钥，能检测错误凭据与密文篡改", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-enc-test-"));
     try {
       const inputPath = path.join(tempDir, "backup.zip");
       const outputPath = path.join(tempDir, "backup.zip.enc");
       const decryptedPath = path.join(tempDir, "decrypted.zip");
-      await fs.promises.writeFile(inputPath, "zip-content-密码");
+      const plaintext = "zip-content-密码";
+      await fs.promises.writeFile(inputPath, plaintext);
       const password = "p@ss word:中文!'\"";
       const result = await encryptBackupArchive({
         inputPath,
         outputPath,
         password,
         logger,
-        timeoutMs: 10000,
       });
+      assert.equal(result.algorithm, "aes-256-gcm");
       assert.ok(result.size > 0);
       assert.match(result.sha256, /^[0-9a-f]{64}$/);
       const encryptedContent = await fs.promises.readFile(outputPath);
-      assert.equal(encryptedContent.subarray(0, 8).toString(), "Salted__");
+      assert.equal(encryptedContent.subarray(0, 8).toString(), "CDBKENC1");
       assert.equal(encryptedContent.toString("utf8").includes("zip-content"), false);
 
-      const passwordFile = path.join(tempDir, "password.txt");
-      await fs.promises.writeFile(passwordFile, password, { mode: 0o600 });
-      execFileSync("openssl", [
-        "enc",
-        "-d",
-        "-aes-256-cbc",
-        "-md",
-        "sha256",
-        "-pbkdf2",
-        "-iter",
-        "200000",
-        "-in",
-        outputPath,
-        "-out",
-        decryptedPath,
-        "-pass",
-        `file:${passwordFile}`,
-      ]);
-      assert.equal(await fs.promises.readFile(decryptedPath, "utf8"), "zip-content-密码");
+      await decryptBackupArchive({ inputPath: outputPath, outputPath: decryptedPath, password });
+      assert.equal(await fs.promises.readFile(decryptedPath, "utf8"), plaintext);
+      const decryptedStat = await fs.promises.stat(decryptedPath);
+      assert.equal(decryptedStat.mode & 0o777, 0o600);
 
-      const wrongPasswordFile = path.join(tempDir, "wrong-password.txt");
-      await fs.promises.writeFile(wrongPasswordFile, "wrong-password", { mode: 0o600 });
-      assert.throws(() =>
-        execFileSync("openssl", [
-          "enc",
-          "-d",
-          "-aes-256-cbc",
-          "-md",
-          "sha256",
-          "-pbkdf2",
-          "-iter",
-          "200000",
-          "-in",
-          outputPath,
-          "-out",
-          decryptedPath,
-          "-pass",
-          `file:${wrongPasswordFile}`,
-        ], { stdio: "ignore" })
+      const wrongOut = path.join(tempDir, "wrong-out.zip");
+      await assert.rejects(
+        () => decryptBackupArchive({ inputPath: outputPath, outputPath: wrongOut, password: "wrong-password" }),
+        /备份文件解密失败/
       );
+      assert.equal(fs.existsSync(wrongOut), false);
+
+      const tamperedPath = path.join(tempDir, "tampered.enc");
+      const tampered = Buffer.from(encryptedContent);
+      tampered[Math.min(HEADER_OFFSET_FOR_TEST, tampered.length - 1)] ^= 0xff;
+      await fs.promises.writeFile(tamperedPath, tampered);
+      await assert.rejects(
+        () => decryptBackupArchive({ inputPath: tamperedPath, outputPath: wrongOut, password }),
+        /备份文件解密失败/
+      );
+      assert.equal(fs.existsSync(wrongOut), false);
+
+      const truncatedPath = path.join(tempDir, "truncated.enc");
+      await fs.promises.writeFile(truncatedPath, encryptedContent.subarray(0, encryptedContent.length - 1));
+      await assert.rejects(
+        () => decryptBackupArchive({ inputPath: truncatedPath, outputPath: wrongOut, password }),
+        /备份文件解密失败|长度无效/
+      );
+
+      const key = crypto.randomBytes(32).toString("hex");
+      const keyEncryptedPath = path.join(tempDir, "key.zip.enc");
+      await encryptBackupArchive({ inputPath, outputPath: keyEncryptedPath, key, logger });
+      const keyDecryptedPath = path.join(tempDir, "key-decrypted.zip");
+      await decryptBackupArchive({ inputPath: keyEncryptedPath, outputPath: keyDecryptedPath, key });
+      assert.equal(await fs.promises.readFile(keyDecryptedPath, "utf8"), plaintext);
+      await assert.rejects(
+        () =>
+          decryptBackupArchive({
+            inputPath: keyEncryptedPath,
+            outputPath: wrongOut,
+            key: crypto.randomBytes(32).toString("hex"),
+          }),
+        /备份文件解密失败/
+      );
+      await assert.rejects(
+        () => encryptBackupArchive({ inputPath, outputPath: keyEncryptedPath, key: "not-a-valid-key", logger }),
+        /加密密钥格式无效/
+      );
+
+      const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../../../scripts/decrypt-db-backup.mjs");
+      const scriptOut = path.join(tempDir, "script-decrypted.zip");
+      execFileSync(process.execPath, [scriptPath, "--input", outputPath, "--output", scriptOut, "--password", password]);
+      assert.equal(await fs.promises.readFile(scriptOut, "utf8"), plaintext);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -673,11 +758,8 @@ describe("database backup config and commands", () => {
     }
   });
 
-  it("ZIP密码模式生成标准加密ZIP，可用常见解压工具验证和读取", async () => {
-    if (!hasCommand("unzip", ["-v"])) {
-      return;
-    }
-    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-zip-pwd-test-"));
+  it("归档完成后执行完整ZIP条目校验，损坏或manifest不一致会被拒绝", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-verify-zip-test-"));
     try {
       const dumpPath = path.join(tempDir, "db_backup_test_mysql.sql");
       await fs.promises.writeFile(dumpPath, "dump-data-中文");
@@ -692,21 +774,32 @@ describe("database backup config and commands", () => {
         outputZipPath: zipPath,
         uploadDir,
         withUpload: true,
-        zipPassword: "zip-pass:中文!",
         logger,
       });
-      assert.equal(archive.manifest.files.length, 2);
-      const list = execFileSync("unzip", ["-P", "zip-pass:中文!", "-t", zipPath]).toString();
-      assert.match(list, /No errors detected/);
-      const manifestText = execFileSync("unzip", ["-P", "zip-pass:中文!", "-p", zipPath, "manifest.json"]).toString("utf8");
-      assert.deepEqual(JSON.parse(manifestText), archive.manifest);
-      const dumpText = execFileSync("unzip", ["-P", "zip-pass:中文!", "-p", zipPath, "db_backup_test_mysql.sql"]).toString("utf8");
-      assert.equal(dumpText, "dump-data-中文");
-      const uploadText = execFileSync("unzip", ["-P", "zip-pass:中文!", "-p", zipPath, "upload/a.txt"]).toString("utf8");
-      assert.equal(uploadText, "upload-a");
-      assert.throws(() => execFileSync("unzip", ["-P", "wrong-password", "-t", zipPath], { stdio: "ignore" }));
-      const stat = await fs.promises.stat(zipPath);
-      assert.equal(stat.mode & 0o777, 0o600);
+      const verified = await verifyBackupZip(zipPath);
+      assert.deepEqual(verified, archive.manifest);
+
+      const corruptPath = path.join(tempDir, "corrupt.zip");
+      const zipBuffer = await fs.promises.readFile(zipPath);
+      const corrupt = Buffer.from(zipBuffer);
+      corrupt[Math.floor(corrupt.length / 2)] ^= 0xff;
+      await fs.promises.writeFile(corruptPath, corrupt);
+      await assert.rejects(() => verifyBackupZip(corruptPath));
+
+      const badManifestPath = path.join(tempDir, "bad-manifest.zip");
+      const badZip = new JSZip();
+      badZip.file("db_backup_test_mysql.sql", "tampered");
+      badZip.file(
+        "manifest.json",
+        JSON.stringify({
+          format_version: 1,
+          database_type: "mysql",
+          created_at: new Date().toISOString(),
+          files: [{ name: "db_backup_test_mysql.sql", size: 9, sha256: "0".repeat(64) }],
+        })
+      );
+      await fs.promises.writeFile(badManifestPath, await badZip.generateAsync({ type: "nodebuffer" }));
+      await assert.rejects(() => verifyBackupZip(badManifestPath), /manifest校验不一致/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
