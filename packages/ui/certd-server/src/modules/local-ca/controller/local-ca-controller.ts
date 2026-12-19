@@ -107,8 +107,18 @@ export class LocalCaController extends CrudController<LocalCaService> {
       dnsServer: body.dnsServer,
       notBefore: body.notBefore,
       notAfter: body.notAfter,
+      generateGmKey: body.generateGmKey === true,
     });
     this.auditLog({ content: `生成根CA「${body.name}」(ID:${res.id})` });
+    return this.ok(res);
+  }
+
+  @Post("/generateGmKey", { description: Constants.per.authOnly, summary: "为根CA生成国密密钥" })
+  async generateGmKey(@Body(ALL) body: any) {
+    this.assertSystemAdmin();
+    this.assertStepUp(body.verifyToken, "生成根CA国密密钥");
+    const res = await this.service.generateGmKey({ id: Number(body.id), userId: this.getUserId(), projectId: body.projectId });
+    this.auditLog({ content: `为根CA生成国密密钥(ID:${body.id})` });
     return this.ok(res);
   }
 

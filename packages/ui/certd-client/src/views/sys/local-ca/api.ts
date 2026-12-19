@@ -24,6 +24,14 @@ export const localCaApi = {
     });
   },
 
+  async GenerateGmKey(data: any) {
+    return await req({
+      url: apiPrefix + "/generateGmKey",
+      method: "post",
+      data: { ...data, verifyToken: getSecretAccessToken() },
+    });
+  },
+
   async Import(data: any) {
     return await req({
       url: apiPrefix + "/import",

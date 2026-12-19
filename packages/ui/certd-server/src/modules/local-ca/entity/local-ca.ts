@@ -60,6 +60,27 @@ export class LocalCaEntity {
   @Column({ name: "fingerprint_sha256", comment: "CA证书SHA256指纹", length: 64 })
   fingerprintSha256: string;
 
+  @Column({ name: "gm_cert_pem", comment: "附加SM2根证书PEM", type: "text", nullable: true })
+  gmCertPem: string;
+
+  @Column({ name: "gm_private_key_encrypted", comment: "附加SM2根私钥密文", type: "text", nullable: true })
+  gmPrivateKeyEncrypted: string;
+
+  @Column({ name: "gm_key_encrypt_version", comment: "附加SM2私钥加密版本", length: 20, nullable: true })
+  gmKeyEncryptVersion: string;
+
+  @Column({ name: "gm_private_key_hash", comment: "附加SM2私钥明文SHA256", length: 64, nullable: true })
+  gmPrivateKeyHash: string;
+
+  @Column({ name: "gm_fingerprint_sha256", comment: "附加SM2根证书SHA256指纹", length: 64, nullable: true })
+  gmFingerprintSha256: string;
+
+  @Column({ name: "gm_not_before", comment: "附加SM2根证书生效时间(ms)", type: "bigint", nullable: true })
+  gmNotBefore: number;
+
+  @Column({ name: "gm_not_after", comment: "附加SM2根证书过期时间(ms)", type: "bigint", nullable: true })
+  gmNotAfter: number;
+
   @Column({ name: "not_before", comment: "生效时间(ms)", type: "bigint" })
   notBefore: number;
 

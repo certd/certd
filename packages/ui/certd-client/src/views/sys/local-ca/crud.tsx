@@ -10,10 +10,8 @@ import { getSecretAccessToken } from "/@/views/certd/access/api";
 export default function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
   const { t } = useI18n();
   const { hasActionPermission } = useCrudPermission(context);
-  const { openGenerate, openIntermediate, openImport, openView, openExport, openRevokeIntermediate, openRotateIntermediate, openEnableCa, openDisableCa, openArchiveCa, openArchivedRoots, openStepUp } = useLocalCaDialogs(
-    crudExpose,
-    context.caViewRef
-  );
+  const { openGenerate, openGmKey, openIntermediate, openImport, openView, openExport, openRevokeIntermediate, openRotateIntermediate, openEnableCa, openDisableCa, openArchiveCa, openArchivedRoots, openStepUp } =
+    useLocalCaDialogs(crudExpose, context.caViewRef);
   if (context.caExportHandler) {
     context.caExportHandler.value = openExport;
   }
@@ -276,8 +274,19 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
             icon: "ph:pencil-simple",
             show: compute(({ row }) => hasActionPermission("write") && !row.rotatedToId),
           },
-          intermediate: {
+          gmKey: {
             order: 2,
+            type: "link",
+            text: null,
+            tooltip: { title: t("certd.localCa.generateGmKeyAction") },
+            icon: "ph:shield-check",
+            show: compute(({ row }) => hasActionPermission("write") && row.caType === "root" && !row.rotatedToId && row.keyType !== "sm2" && !row.gmCertPem),
+            click: async ({ row }) => {
+              await openGmKey(row);
+            },
+          },
+          intermediate: {
+            order: 3,
             type: "link",
             text: null,
             tooltip: { title: t("certd.localCa.intermediate") },

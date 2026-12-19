@@ -369,6 +369,95 @@ describe("LocalCaService", () => {
     return { rootId: root.id, id: intermediate.id };
   }
 
+  it("根CA可附加SM2根密钥并签发SM2中间CA和叶子证书", async () => {
+    const { service, store } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "Dual Root",
+      subject: { CN: "Dual Root" },
+      keyType: "rsa2048",
+      validityYears: 2,
+      generateGmKey: true,
+    });
+    const rootEntity = store.get(root.id);
+    assert.ok(rootEntity.gmCertPem);
+    assert.ok(rootEntity.gmPrivateKeyEncrypted);
+
+    const sm2Intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "SM2 Intermediate Under Dual Root",
+      subject: { CN: "SM2 Intermediate Under Dual Root" },
+      keyType: "sm2",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    const sm2IntermediateEntity = store.get(sm2Intermediate.id);
+    const gmRootCert = new X509Certificate(rootEntity.gmCertPem);
+    const sm2IntermediateCert = new X509Certificate(sm2IntermediateEntity.certPem);
+    assert.equal(sm2IntermediateCert.verify(gmRootCert.publicKey), true);
+
+    const rsaIntermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "RSA Intermediate Under Dual Root",
+      subject: { CN: "RSA Intermediate Under Dual Root" },
+      keyType: "rsa2048",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    const rsaIntermediateEntity = store.get(rsaIntermediate.id);
+    const primaryRootCert = new X509Certificate(rootEntity.certPem);
+    assert.equal(new X509Certificate(rsaIntermediateEntity.certPem).verify(primaryRootCert.publicKey), true);
+
+    await service.updateMeta({ id: sm2Intermediate.id, userId: 1, allowDirectSign: true });
+    const leaf = await service.issueLeaf({
+      id: sm2Intermediate.id,
+      userId: 1,
+      domains: ["leaf.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+    });
+    assert.equal(new X509Certificate(leaf.certPem).verify(new X509Certificate(sm2IntermediateEntity.certPem).publicKey), true);
+  });
+
+  it("根CA未生成国密密钥时拒绝SM2中间CA，创建后可补生成", async () => {
+    const { service, store } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "RSA Only Root",
+      subject: { CN: "RSA Only Root" },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    await assert.rejects(
+      () =>
+        service.generateIntermediateCa({
+          rootId: root.id,
+          userId: 1,
+          name: "Bad SM2 Intermediate",
+          subject: { CN: "Bad SM2 Intermediate" },
+          keyType: "sm2",
+          maxValidityDays: 365,
+          validityYears: 1,
+        }),
+      /根CA未生成国密密钥/
+    );
+    await service.generateGmKey({ id: root.id, userId: 1 });
+    assert.ok(store.get(root.id).gmCertPem);
+    await assert.rejects(() => service.generateGmKey({ id: root.id, userId: 1 }), /已生成国密密钥/);
+    const sm2Intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "Added SM2 Intermediate",
+      subject: { CN: "Added SM2 Intermediate" },
+      keyType: "sm2",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    assert.ok(store.get(sm2Intermediate.id).certPem);
+  });
+
   it("SM2 CA 创建、签发叶子证书并记录吊销", async () => {
     const { service, revocations } = createService();
     const root = await service.generateCa({

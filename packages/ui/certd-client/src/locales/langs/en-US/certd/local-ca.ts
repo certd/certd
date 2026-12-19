@@ -29,6 +29,12 @@ export default {
   view: "View CA",
   download: "Download CA Certificate",
   downloadCrl: "Download CRL",
+  generateGmKeyYes: "Also generate SM2 root key",
+  generateGmKeyNo: "No",
+  generateGmKeyAction: "Generate GM key",
+  generateGmKeyTitle: "Generate Root CA GM Key",
+  generateGmKeyStepUp: "Generating an SM2 root certificate/key requires secondary verification.",
+  generateGmKeySuccess: "Root CA GM key generated",
   generateTitle: "Generate Root CA",
   importTitle: "Import CA",
   tabSettings: "CA Settings",
@@ -168,6 +174,8 @@ export default {
     both: "Server + Client",
   },
   fields: {
+    generateGmKey: "Also generate GM key",
+    generateGmKeyHelper: "Only valid when creating a standard root CA. It enables SM2 intermediate/leaf issuance without changing the original root certificate.",
     dnsServer: "DNS Servers",
     dnsServerHelper:
       "Optional. Leave empty to use the system DNS. Supports ip:port or host:port, comma-separated; used for DNS-01 validation of internal domains. When the root CA has DNS configured, the intermediate CA inherits it mandatorily (not editable); if the root later adds DNS, it overrides the intermediate setting while retaining the intermediate record.",
