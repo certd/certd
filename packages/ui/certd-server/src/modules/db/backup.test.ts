@@ -553,6 +553,43 @@ describe("database backup config and commands", () => {
     }
   });
 
+  it("父进程先退出时仍会清理忽略SIGTERM的残留子进程", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-tree-residual-test-"));
+    try {
+      const pidFile = path.join(tempDir, "grandchild.pid");
+      const script =
+        "const {spawn}=require('child_process'); const fs=require('fs'); " +
+        "const c=spawn(process.execPath,['-e',\"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)\"],{stdio:'ignore'}); " +
+        "fs.writeFileSync(process.argv[1], String(c.pid)); setTimeout(()=>process.exit(0),20);";
+      await runProcess({
+        cmd: process.execPath,
+        args: ["-e", script, pidFile],
+        env: buildIsolatedEnv(),
+        logger,
+        timeoutMs: 5000,
+        killGraceMs: 150,
+      });
+      const grandchildPid = Number(await fs.promises.readFile(pidFile, "utf8"));
+      assert.ok(grandchildPid > 0);
+      let alive = true;
+      for (let i = 0; i < 40; i++) {
+        try {
+          process.kill(grandchildPid, 0);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        } catch (e) {
+          alive = false;
+          break;
+        }
+      }
+      assert.equal(alive, false, "residual grandchild should be killed after parent exits");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("sqlite 备份文件不存在时失败", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-sqlite-test-"));
     try {
@@ -675,11 +712,63 @@ describe("database backup config and commands", () => {
         /RSA公钥/
       );
 
+      const existingOut = path.join(tempDir, "existing.zip");
+      await fs.promises.writeFile(existingOut, "keep-existing");
+      await assert.rejects(
+        () =>
+          decryptBackupArchive({
+            inputPath: outputPath,
+            outputPath: existingOut,
+            privateKey: keyPair.privateKey,
+          }),
+        /输出文件已存在/
+      );
+      assert.equal(await fs.promises.readFile(existingOut, "utf8"), "keep-existing");
+      await decryptBackupArchive({
+        inputPath: outputPath,
+        outputPath: existingOut,
+        privateKey: keyPair.privateKey,
+        overwrite: true,
+      });
+      assert.equal(await fs.promises.readFile(existingOut, "utf8"), plaintext);
+
+      const samePath = path.join(tempDir, "same.enc");
+      await fs.promises.copyFile(outputPath, samePath);
+      const sameOriginal = await fs.promises.readFile(samePath);
+      await assert.rejects(
+        () =>
+          decryptBackupArchive({
+            inputPath: samePath,
+            outputPath: samePath,
+            privateKey: keyPair.privateKey,
+            overwrite: true,
+          }),
+        /不能相同/
+      );
+      assert.equal((await fs.promises.readFile(samePath)).equals(sameOriginal), true);
+
       const privateKeyFile = path.join(tempDir, "private.pem");
       await fs.promises.writeFile(privateKeyFile, keyPair.privateKey, { mode: 0o600 });
       const scriptPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../../../scripts/decrypt-db-backup.mjs");
       const scriptOut = path.join(tempDir, "script-decrypted.zip");
       execFileSync(process.execPath, [scriptPath, "--input", outputPath, "--output", scriptOut, "--private-key-file", privateKeyFile]);
+      assert.equal(await fs.promises.readFile(scriptOut, "utf8"), plaintext);
+      assert.throws(() =>
+        execFileSync(process.execPath, [scriptPath, "--input", outputPath, "--output", scriptOut, "--private-key-file", privateKeyFile], {
+          stdio: "ignore",
+        })
+      );
+      assert.equal(await fs.promises.readFile(scriptOut, "utf8"), plaintext);
+      execFileSync(process.execPath, [
+        scriptPath,
+        "--input",
+        outputPath,
+        "--output",
+        scriptOut,
+        "--private-key-file",
+        privateKeyFile,
+        "--overwrite",
+      ]);
       assert.equal(await fs.promises.readFile(scriptOut, "utf8"), plaintext);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
@@ -873,6 +962,49 @@ describe("database backup config and commands", () => {
       } else {
         throw e;
       }
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("拒绝不安全的ZIP条目路径和Windows保留文件名，验证端同样拒绝路径穿越", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-path-test-"));
+    try {
+      const dumpPath = path.join(tempDir, "db_backup_test_mysql.sql");
+      await fs.promises.writeFile(dumpPath, "dump-data");
+      for (const badName of ["bad\\name.txt", "CON", "bad."]) {
+        const uploadDir = path.join(tempDir, `upload-${badName.replaceAll(/[^A-Za-z0-9]/g, "_")}`);
+        await fs.promises.mkdir(uploadDir, { recursive: true });
+        await fs.promises.writeFile(path.join(uploadDir, badName), "x");
+        await assert.rejects(
+          () =>
+            createBackupArchive({
+              dumpPath,
+              dumpFilename: "db_backup_test_mysql.sql",
+              dbType: "mysql",
+              outputZipPath: path.join(tempDir, "bad.zip"),
+              uploadDir,
+              withUpload: true,
+              logger,
+            }),
+          /不安全的ZIP条目路径/
+        );
+      }
+
+      const badZipPath = path.join(tempDir, "traversal.zip");
+      const badZip = new JSZip();
+      badZip.file("../evil.txt", "evil");
+      badZip.file(
+        "manifest.json",
+        JSON.stringify({
+          format_version: 1,
+          database_type: "mysql",
+          created_at: new Date().toISOString(),
+          files: [{ name: "../evil.txt", size: 4, sha256: crypto.createHash("sha256").update("evil").digest("hex") }],
+        })
+      );
+      await fs.promises.writeFile(badZipPath, await badZip.generateAsync({ type: "nodebuffer" }));
+      await assert.rejects(() => verifyBackupZip(badZipPath), /不安全的ZIP条目路径/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

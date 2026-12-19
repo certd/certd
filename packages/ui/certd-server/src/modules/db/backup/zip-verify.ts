@@ -5,6 +5,7 @@ import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { Crc32 } from "./crc32.js";
 import { deriveWinZipAes256Keys, WinZipAesCtrTransform } from "./winzip-aes.js";
+import { normalizeZipEntryName } from "./zip-path.js";
 
 type CentralEntry = {
   name: string;
@@ -276,6 +277,9 @@ export async function verifyBackupZip(
   files: Array<{ name: string; size: number; sha256: string }>;
 }> {
   const { entries, fileSize } = await readCentralEntries(zipPath);
+  for (const entry of entries) {
+    normalizeZipEntryName(entry.name, { allowDirectory: true });
+  }
   const fileEntries = entries.filter(entry => !entry.name.endsWith("/"));
   const manifestEntry = fileEntries.find(entry => entry.name === "manifest.json");
   if (!manifestEntry) {
@@ -301,6 +305,7 @@ export async function verifyBackupZip(
       if (!file || typeof file.name !== "string" || file.name === "manifest.json" || expectedFiles.has(file.name)) {
         throw new Error("备份ZIP中的manifest.json文件列表无效");
       }
+      normalizeZipEntryName(file.name);
       expectedFiles.set(file.name, file);
     }
     for (const entry of fileEntries) {
@@ -331,8 +336,9 @@ export async function extractBackupZipEntry(
   entryName: string,
   opts: { password?: string } = {}
 ): Promise<{ size: number; sha256: string; data: Buffer }> {
+  const normalizedName = normalizeZipEntryName(entryName);
   const { entries, fileSize } = await readCentralEntries(zipPath);
-  const entry = entries.find(item => item.name === entryName);
+  const entry = entries.find(item => item.name === normalizedName);
   if (!entry) {
     throw new Error(`备份ZIP中不存在条目：${entryName}`);
   }

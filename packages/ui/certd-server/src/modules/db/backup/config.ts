@@ -18,6 +18,7 @@ export type DbBackupDumpOptions = {
   logger: import("@certd/basic").ILogger;
   timeoutMs?: number;
   signal?: AbortSignal;
+  allowMysqlEngineCheckFailure?: boolean;
 };
 
 export function getDbBackupFileKind(type: DbBackupType) {

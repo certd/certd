@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import path from "node:path";
 import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -13,19 +14,23 @@ const MAX_WRAPPED_KEY_LENGTH = 16 * 1024;
 function usage() {
   console.error(
     "用法:\n" +
-      "  node scripts/decrypt-db-backup.mjs --input backup.zip.enc --output backup.zip --private-key-file private.key\n" +
-      "  node scripts/decrypt-db-backup.mjs --input backup.zip.enc --output backup.zip --private-key '<PEM私钥>'\n" +
-      "可选 --private-key-passphrase-file <文件> 或 --private-key-passphrase <口令>"
+      "  node scripts/decrypt-db-backup.mjs --input backup.enc --output backup.dump --private-key-file private.key [--overwrite]\n" +
+      "  node scripts/decrypt-db-backup.mjs --input backup.enc --output backup.dump --private-key '<PEM私钥>' [--overwrite]\n" +
+      "可选 --private-key-passphrase-file <文件> / --private-key-passphrase <口令>"
   );
   process.exit(1);
 }
 
 function parseArgs(argv) {
-  const args = {};
+  const args = { overwrite: false };
   for (let i = 0; i < argv.length; i++) {
     const key = argv[i];
     if (key === "--help" || key === "-h") {
       usage();
+    }
+    if (key === "--overwrite") {
+      args.overwrite = true;
+      continue;
     }
     if (!key.startsWith("--")) {
       usage();
@@ -67,6 +72,62 @@ function loadPrivateKey(value, passphrase) {
   return key;
 }
 
+async function canonicalPath(filePath) {
+  const absolutePath = path.resolve(filePath);
+  try {
+    return await fs.promises.realpath(absolutePath);
+  } catch (e) {
+    const parent = path.dirname(absolutePath);
+    try {
+      const realParent = await fs.promises.realpath(parent);
+      return path.join(realParent, path.basename(absolutePath));
+    } catch (innerError) {
+      return absolutePath;
+    }
+  }
+}
+
+async function assertSafeOutputPath(inputPath, outputPath, overwrite) {
+  const inputCanonical = await canonicalPath(inputPath);
+  const outputCanonical = await canonicalPath(outputPath);
+  if (inputCanonical === outputCanonical) {
+    throw new Error("输入路径和输出路径不能相同，避免破坏原始加密备份");
+  }
+  const inputStat = await fs.promises.stat(inputPath);
+  let outputStat;
+  try {
+    outputStat = await fs.promises.stat(outputPath);
+  } catch (e) {
+    if (e.code !== "ENOENT") {
+      throw new Error(`无法检查输出路径：${outputPath}`);
+    }
+  }
+  if (outputStat) {
+    if (outputStat.dev === inputStat.dev && outputStat.ino === inputStat.ino) {
+      throw new Error("输入路径和输出路径不能指向同一个文件");
+    }
+    if (!overwrite) {
+      throw new Error("输出文件已存在，请指定新路径或显式添加 --overwrite");
+    }
+  }
+}
+
+async function publishDecryptedFile(tempOutput, outputPath, overwrite) {
+  if (overwrite) {
+    await fs.promises.rename(tempOutput, outputPath);
+    return;
+  }
+  try {
+    await fs.promises.link(tempOutput, outputPath);
+  } catch (e) {
+    if (e.code === "EEXIST") {
+      throw new Error("输出文件已存在，请指定新路径或显式添加 --overwrite");
+    }
+    await fs.promises.copyFile(tempOutput, outputPath, fs.constants.COPYFILE_EXCL);
+  }
+  await fs.promises.rm(tempOutput, { force: true });
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   let privateKey = args["private-key"];
@@ -80,6 +141,7 @@ async function main() {
   if (args["private-key-passphrase-file"]) {
     passphrase = fs.readFileSync(args["private-key-passphrase-file"], "utf8").replace(/\r?\n$/, "");
   }
+  await assertSafeOutputPath(args.input, args.output, args.overwrite);
   const handle = await fs.promises.open(args.input, "r");
   let fileSize;
   let headerFixed;
@@ -127,15 +189,25 @@ async function main() {
   const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
   decipher.setAAD(header);
   decipher.setAuthTag(tag);
-  const input = ciphertextLength > 0 ? fs.createReadStream(args.input, { start: header.length, end: fileSize - TAG_LENGTH - 1 }) : Readable.from([]);
-  const output = fs.createWriteStream(args.output, { flags: "w", mode: 0o600 });
+
+  const outputDir = path.dirname(path.resolve(args.output));
+  await fs.promises.mkdir(outputDir, { recursive: true });
+  const tempDir = await fs.promises.mkdtemp(path.join(outputDir, ".certd-decrypt-"));
   try {
-    await pipeline(input, decipher, output);
-    await fs.promises.chmod(args.output, 0o600);
-  } catch (e) {
-    output.destroy();
-    await fs.promises.rm(args.output, { force: true }).catch(() => undefined);
-    throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+    await fs.promises.chmod(tempDir, 0o700);
+    const tempOutput = path.join(tempDir, "decrypted.tmp");
+    const input = ciphertextLength > 0 ? fs.createReadStream(args.input, { start: header.length, end: fileSize - TAG_LENGTH - 1 }) : Readable.from([]);
+    const output = fs.createWriteStream(tempOutput, { flags: "wx", mode: 0o600 });
+    try {
+      await pipeline(input, decipher, output);
+    } catch (e) {
+      output.destroy();
+      throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+    }
+    await fs.promises.chmod(tempOutput, 0o600);
+    await publishDecryptedFile(tempOutput, args.output, args.overwrite);
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true });
   }
   console.log(`解密完成：${args.output}`);
 }

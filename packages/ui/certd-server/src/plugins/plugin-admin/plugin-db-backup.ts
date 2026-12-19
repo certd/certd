@@ -6,9 +6,23 @@ import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
 import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, getDbBackupFileKind, hashFile, withTempDir } from "../../modules/db/backup/index.js";
-import { getVersion } from "../../utils/version.js";
+import { createRequire } from "node:module";
 const defaultBackupDir = "certd_backup";
 const defaultFilePrefix = "Certd_db_backup";
+const require = createRequire(import.meta.url);
+let cachedCertdVersion: string | undefined;
+
+function getCertdVersion() {
+  if (cachedCertdVersion !== undefined) {
+    return cachedCertdVersion;
+  }
+  try {
+    cachedCertdVersion = String(require("../../../package.json").version || "unknown");
+  } catch (e) {
+    cachedCertdVersion = "unknown";
+  }
+  return cachedCertdVersion;
+}
 
 @IsTaskPlugin({
   name: "DBBackupPlugin",
@@ -149,7 +163,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       vModel: "value",
       placeholder: "留空则不启用",
     },
-    helper: "标准 WinZip AES-256 加密ZIP，输出仍为 .zip，可在 Windows/普通系统使用支持AES-256 ZIP的解压工具（如7-Zip、WinRAR等）直接输入密码解压；忘记密码无法恢复",
+    helper: "标准 WinZip AES-256 加密ZIP，输出仍为 .zip，可在 Windows/普通系统使用支持AES-256 ZIP的解压工具（如7-Zip、WinRAR等）直接输入密码解压。注意：WinZip AES-256标准固定使用PBKDF2-SHA1 1000次派生，请使用高熵随机密码（建议16位以上），高敏感备份建议使用RSA公钥加密",
     required: false,
   })
   backupPassword = "";
@@ -162,10 +176,22 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       rows: 4,
       placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径",
     },
-    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 .zip.enc；备份端只保存公钥，恢复时使用对应私钥解密；可用 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 生成密钥对；与ZIP密码只能填写一个",
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 .zip.enc；备份端只保存公钥，恢复时使用对应私钥解密。请用口令保护私钥并离线保存：openssl genpkey -algorithm RSA -aes-256-cbc -pkeyopt rsa_keygen_bits:4096 -out private.pem，再导出公钥 openssl pkey -in private.pem -pubout -out public.pem；私钥不得放入Certd服务器或备份目录；与ZIP密码只能填写一个",
     required: false,
   })
   backupKey = "";
+
+  @TaskInput({
+    title: "允许跳过MySQL一致性检查",
+    value: false,
+    component: {
+      name: "a-switch",
+      vModel: "checked",
+    },
+    helper: "默认关闭：MySQL备份前必须确认全部业务表为InnoDB，权限不足/客户端缺失/检测到非InnoDB表都会终止备份。仅在管理员明确接受一致性风险时开启，不推荐",
+    required: false,
+  })
+  allowMysqlEngineCheckFailure = false;
 
   @TaskInput({
     title: "删除过期备份",
@@ -200,7 +226,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const dbConfig = await this.getDbBackupConfig();
     this.logger.info(`开始备份数据库，当前数据库类型：${dbConfig.type}`);
     const dbKind = getDbBackupFileKind(dbConfig.type);
-    const certdVersion = await getVersion();
+    const certdVersion = getCertdVersion();
     const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
     const dateLabel = dayjs().format("YYYYMMDD");
     const backupBaseName = `${this.filePrefix}_${dateLabel}_${versionLabel}_${dbKind}`;
@@ -219,6 +245,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         tempDir,
         logger: this.logger,
         signal: this.ctx?.signal,
+        allowMysqlEngineCheckFailure: this.allowMysqlEngineCheckFailure,
       });
 
       const archive = await createBackupArchive({
@@ -239,7 +266,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       let backupLocalPath = archivePath;
       let backupFilename = archiveFilename;
       if (this.backupKey) {
-        backupFilename = `${backupBaseName}.enc`;
+        backupFilename = `${archiveFilename}.enc`;
         const encryptedPath = path.resolve(tempDir, backupFilename);
         const encryption = await encryptBackupArchive({
           inputPath: archivePath,
@@ -308,7 +335,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       const now = Date.now();
       let count = 0;
       files.forEach(file => {
-        const isBackupFile = file.endsWith(".dump") || file.endsWith(".zip") || file.endsWith(".enc");
+        const isBackupFile = file.endsWith(".dump") || file.endsWith(".zip") || file.endsWith(".zip.enc");
         if (!file.startsWith(`${this.filePrefix}_`) || !isBackupFile) {
           return;
         }

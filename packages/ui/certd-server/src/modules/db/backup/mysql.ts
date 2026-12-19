@@ -172,7 +172,12 @@ async function warnNonInnoDbTables(
         .map(line => line.trim())
         .filter(line => line.length > 0);
       if (tables.length > 0) {
-        opts.logger.warn(`检测到非InnoDB表，单事务备份可能无法保证这些表的一致性：${tables.slice(0, 10).join(", ")}`);
+        const tableList = tables.slice(0, 10).join(", ");
+        const message = `检测到非InnoDB表，--single-transaction无法保证这些表的一致性：${tableList}`;
+        if (!opts.allowMysqlEngineCheckFailure) {
+          throw new Error(`${message}；如确认可接受一致性风险，请显式开启“允许跳过MySQL一致性检查”`);
+        }
+        opts.logger.warn(`${message}；已按配置显式允许跳过一致性检查继续备份`);
       }
       return;
     } catch (e) {
@@ -188,14 +193,23 @@ async function warnNonInnoDbTables(
         throw new Error(`检查MySQL表引擎时认证失败，已终止备份：${detail}`);
       }
       if (errorType === "permission") {
-        opts.logger.warn(`检查MySQL表引擎权限不足，跳过非InnoDB检查：${detail}`);
+        if (!opts.allowMysqlEngineCheckFailure) {
+          throw new Error(`检查MySQL表引擎权限不足，无法确认是否全部为InnoDB，已终止备份：${detail}；请补充权限或显式开启“允许跳过MySQL一致性检查”`);
+        }
+        opts.logger.warn(`检查MySQL表引擎权限不足，已按配置显式允许跳过一致性检查继续备份：${detail}`);
         return;
       }
-      opts.logger.warn(`检查MySQL表引擎失败，继续执行备份：${detail}`);
+      if (!opts.allowMysqlEngineCheckFailure) {
+        throw new Error(`检查MySQL表引擎失败，无法确认备份一致性，已终止备份：${detail}`);
+      }
+      opts.logger.warn(`检查MySQL表引擎失败，已按配置显式允许跳过一致性检查继续备份：${detail}`);
       return;
     }
   }
-  opts.logger.warn("未找到 mysql/mariadb 客户端，跳过非InnoDB表检查");
+  if (!opts.allowMysqlEngineCheckFailure) {
+    throw new Error("无法完成MySQL表引擎一致性检查：未找到 mysql/mariadb 客户端；请安装客户端或显式开启“允许跳过MySQL一致性检查”");
+  }
+  opts.logger.warn("未找到 mysql/mariadb 客户端，已按配置显式允许跳过一致性检查继续备份");
 }
 
 export async function dumpMysql(opts: DbBackupDumpOptions) {

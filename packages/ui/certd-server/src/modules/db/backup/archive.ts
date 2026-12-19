@@ -10,6 +10,7 @@ import { hashFile } from "./hash.js";
 import { withTempDir } from "./temp.js";
 import { verifyBackupZip } from "./zip-verify.js";
 import { createWinZipAes256Zip, type WinZipAesEntry } from "./zip-aes.js";
+import { normalizeZipEntryName } from "./zip-path.js";
 
 export type BackupManifestFile = {
   name: string;
@@ -65,24 +66,63 @@ function isFileChanged(before: fs.Stats, after: fs.Stats) {
 }
 
 async function snapshotFileWithHash(sourcePath: string, destPath: string): Promise<{ size: number; sha256: string }> {
-  const before = await fs.promises.stat(sourcePath);
-  const hash = crypto.createHash("sha256");
-  let size = 0;
-  const transform = new Transform({
-    transform(chunk, encoding, callback) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      size += buffer.length;
-      hash.update(buffer);
-      callback(null, buffer);
-    },
-  });
-  await pipeline(fs.createReadStream(sourcePath), transform, fs.createWriteStream(destPath, { mode: 0o600 }));
-  await fs.promises.chmod(destPath, 0o600);
-  const after = await fs.promises.stat(sourcePath);
-  if (isFileChanged(before, after)) {
-    throw new Error(`文件在备份快照过程中发生变化，请重试：${sourcePath}`);
+  let preStat: fs.Stats;
+  try {
+    preStat = await fs.promises.lstat(sourcePath);
+  } catch (e) {
+    throw new Error(`上传文件不存在或无法访问：${sourcePath}`);
   }
-  return { size, sha256: hash.digest("hex") };
+  if (!preStat.isFile()) {
+    throw new Error(`禁止备份非普通文件：${sourcePath}`);
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(sourcePath, openFlags);
+  } catch (e) {
+    if ((e as any)?.code === "ELOOP") {
+      throw new Error(`禁止备份符号链接文件：${sourcePath}`);
+    }
+    throw new Error(`上传文件无法安全打开：${sourcePath}`);
+  }
+  try {
+    const before = await handle.stat();
+    if (!before.isFile()) {
+      throw new Error(`禁止备份非普通文件：${sourcePath}`);
+    }
+    if (before.dev !== preStat.dev || before.ino !== preStat.ino) {
+      throw new Error(`文件在备份快照过程中发生变化，请重试：${sourcePath}`);
+    }
+    const hash = crypto.createHash("sha256");
+    let size = 0;
+    const transform = new Transform({
+      transform(chunk, encoding, callback) {
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        size += buffer.length;
+        hash.update(buffer);
+        callback(null, buffer);
+      },
+    });
+    const sourceStream = handle.createReadStream({ autoClose: false });
+    await pipeline(sourceStream, transform, fs.createWriteStream(destPath, { mode: 0o600 }));
+    await fs.promises.chmod(destPath, 0o600);
+    const after = await handle.stat();
+    if (isFileChanged(before, after)) {
+      throw new Error(`文件在备份快照过程中发生变化，请重试：${sourcePath}`);
+    }
+    let pathStat: fs.Stats;
+    try {
+      pathStat = await fs.promises.lstat(sourcePath);
+    } catch (e) {
+      throw new Error(`文件在备份快照过程中发生变化，请重试：${sourcePath}`);
+    }
+    if (!pathStat.isFile() || pathStat.dev !== before.dev || pathStat.ino !== before.ino) {
+      throw new Error(`文件在备份快照过程中发生变化，请重试：${sourcePath}`);
+    }
+    return { size, sha256: hash.digest("hex") };
+  } finally {
+    await handle.close();
+  }
 }
 
 async function createArchiveInSnapshotDir(opts: {
@@ -117,15 +157,16 @@ async function createArchiveInSnapshotDir(opts: {
     const entries = await collectUploadFiles(uploadDir as string, logger);
     let index = 0;
     for (const entry of entries) {
+      const manifestName = normalizeZipEntryName(entry.manifestName);
       const snapshotPath = path.join(snapshotDir, `upload_${index}`);
       const fileHash = await snapshotFileWithHash(entry.fullPath, snapshotPath);
       manifestFiles.push({
-        name: entry.manifestName,
+        name: manifestName,
         size: fileHash.size,
         sha256: fileHash.sha256,
       });
-      uploadSnapshotFiles.push({ snapshotPath, manifestName: entry.manifestName, size: fileHash.size });
-      aesEntries.push({ name: entry.manifestName, sourcePath: snapshotPath, size: fileHash.size });
+      uploadSnapshotFiles.push({ snapshotPath, manifestName, size: fileHash.size });
+      aesEntries.push({ name: manifestName, sourcePath: snapshotPath, size: fileHash.size });
       index++;
     }
   }

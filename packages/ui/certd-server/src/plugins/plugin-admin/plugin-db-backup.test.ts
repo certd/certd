@@ -193,7 +193,7 @@ describe("DBBackupPlugin", () => {
     await assert.rejects(() => verifyBackupZip(zipPath, { password: "wrong-password" }), /密码错误|认证失败/);
   });
 
-  it("设置RSA公钥后只保存 enc 文件并可用私钥解密", async () => {
+  it("设置RSA公钥后只保存 zip.enc 文件并可用私钥解密", async () => {
     const { plugin } = await loadPlugin({
       dbConfig: { type: "mysql", database: "certd" },
     });
@@ -208,7 +208,7 @@ describe("DBBackupPlugin", () => {
 
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
-    assert.match(files[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_MySQL\.enc$/);
+    assert.match(files[0], /^Certd_db_backup_\d{8}_v\d+\.\d+\.\d+_MySQL\.zip\.enc$/);
     const encPath = path.join(plugin.backupDir, files[0]);
     const decPath = path.join(workDir, "decrypted.zip");
     await decryptBackupArchive({ inputPath: encPath, outputPath: decPath, privateKey: keyPair.privateKey });
@@ -253,7 +253,7 @@ describe("DBBackupPlugin", () => {
     await fs.promises.mkdir(outDir, { recursive: true });
     const oldDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const oldBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_SQLite.zip");
-    const oldEncBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_MySQL.enc");
+    const oldEncBackup = path.join(outDir, "Certd_db_backup_20200101_v1.0.0_MySQL.zip.enc");
     const oldOther = path.join(outDir, "unrelated.txt");
     await fs.promises.writeFile(oldBackup, "old");
     await fs.promises.writeFile(oldEncBackup, "old-enc");
@@ -264,11 +264,11 @@ describe("DBBackupPlugin", () => {
 
     const source = path.join(workDir, "new.zip");
     await fs.promises.writeFile(source, "new");
-    await (plugin as any).localBackup(source, outDir, path.join(outDir, "Certd_db_backup_20261219_v1.48.0_PostgreSQL.dump"));
+    await (plugin as any).localBackup(source, outDir, path.join(outDir, `Certd_db_backup_20261219_v${JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version}_PostgreSQL.dump`));
 
     assert.equal(fs.existsSync(oldBackup), false);
     assert.equal(fs.existsSync(oldEncBackup), false);
     assert.equal(fs.existsSync(oldOther), true);
-    assert.equal(fs.existsSync(path.join(outDir, "Certd_db_backup_20261219_v1.48.0_PostgreSQL.dump")), true);
+    assert.equal(fs.existsSync(path.join(outDir, `Certd_db_backup_20261219_v${JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version}_PostgreSQL.dump`)), true);
   });
 });

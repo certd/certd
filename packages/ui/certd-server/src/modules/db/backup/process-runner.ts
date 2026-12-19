@@ -59,10 +59,12 @@ export type RunProcessOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
   secrets?: string[];
+  killGraceMs?: number;
 };
 
 export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult> {
   const { cmd, args, env, logger, captureStdout, timeoutMs, signal, secrets } = opts;
+  const killGraceMs = opts.killGraceMs === undefined ? 3000 : opts.killGraceMs;
   logger.info(`执行数据库备份命令：${cmd}`);
   if (signal?.aborted) {
     throw new Error("数据库备份已取消");
@@ -76,10 +78,13 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
       detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const processGroupId = useProcessGroup ? child.pid : undefined;
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let finalizing = false;
     let abortError: Error | undefined;
+    let abortTime = 0;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     const maxOutputLength = 16 * 1024;
@@ -139,6 +144,52 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
         }
       }
     };
+    const isProcessGroupAlive = () => {
+      if (!processGroupId) {
+        return false;
+      }
+      try {
+        process.kill(-processGroupId, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code === "EPERM";
+      }
+    };
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+    const cleanupProcessGroup = async () => {
+      if (process.platform === "win32" || !processGroupId) {
+        return;
+      }
+      if (!isProcessGroupAlive()) {
+        return;
+      }
+      try {
+        process.kill(-processGroupId, "SIGTERM");
+      } catch (e) {
+        // 进程组可能已经退出
+      }
+      const deadline = (abortTime || Date.now()) + killGraceMs;
+      while (isProcessGroupAlive()) {
+        if (Date.now() >= deadline) {
+          break;
+        }
+        await sleep(25);
+      }
+      if (isProcessGroupAlive()) {
+        try {
+          process.kill(-processGroupId, "SIGKILL");
+        } catch (e) {
+          // 进程组可能已经退出
+        }
+        const killDeadline = Date.now() + 2000;
+        while (isProcessGroupAlive() && Date.now() < killDeadline) {
+          await sleep(25);
+        }
+      }
+      if (isProcessGroupAlive()) {
+        logger.warn("数据库备份子进程组在终止后仍有残留进程");
+      }
+    };
     const onAbort = () => {
       abortProcess(new Error("数据库备份已取消"));
     };
@@ -147,12 +198,13 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
         return;
       }
       abortError = error;
+      abortTime = Date.now();
       killProcessTree(false);
       killTimer = setTimeout(() => {
         if (!settled) {
           killProcessTree(true);
         }
-      }, 3000);
+      }, killGraceMs);
     };
     const finish = (error?: Error, result?: ProcessResult) => {
       if (settled) {
@@ -168,6 +220,17 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
       } else {
         resolve(result as ProcessResult);
       }
+    };
+    const finalize = (callback: () => void) => {
+      if (finalizing || settled) {
+        return;
+      }
+      finalizing = true;
+      cleanupProcessGroup()
+        .catch(() => undefined)
+        .finally(() => {
+          callback();
+        });
     };
 
     if (signal) {
@@ -189,24 +252,28 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
       stderr = append(stderr, chunk);
     });
     child.on("error", error => {
-      if (abortError) {
-        finish(abortError);
-        return;
-      }
-      finish(error);
+      finalize(() => {
+        if (abortError) {
+          finish(abortError);
+          return;
+        }
+        finish(error);
+      });
     });
     child.on("close", code => {
-      if (abortError) {
-        finish(abortError);
-        return;
-      }
-      if (code === 0) {
-        finish(undefined, { stdout, stderr });
-        return;
-      }
-      const detail = sanitize(stderr.trim());
-      const message = detail ? `${cmd} 执行失败：${detail}` : `${cmd} 执行失败，退出码 ${code}`;
-      finish(new Error(message));
+      finalize(() => {
+        if (abortError) {
+          finish(abortError);
+          return;
+        }
+        if (code === 0) {
+          finish(undefined, { stdout, stderr });
+          return;
+        }
+        const detail = sanitize(stderr.trim());
+        const message = detail ? `${cmd} 执行失败：${detail}` : `${cmd} 执行失败，退出码 ${code}`;
+        finish(new Error(message));
+      });
     });
   });
 }

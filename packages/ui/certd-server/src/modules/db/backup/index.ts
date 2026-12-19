@@ -14,6 +14,7 @@ export * from "./encryption.js";
 export * from "./crc32.js";
 export * from "./hash.js";
 export * from "./zip-verify.js";
+export * from "./zip-path.js";
 export * from "./mysql.js";
 export * from "./postgres.js";
 

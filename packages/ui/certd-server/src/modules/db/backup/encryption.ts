@@ -166,8 +166,10 @@ export async function decryptBackupArchive(opts: {
   privateKey: string;
   privateKeyPassphrase?: string;
   signal?: AbortSignal;
+  overwrite?: boolean;
 }): Promise<{ algorithm: "rsa-oaep-sha256+aes-256-gcm" }> {
-  const { inputPath, outputPath, privateKey, privateKeyPassphrase, signal } = opts;
+  const { inputPath, outputPath, privateKey, privateKeyPassphrase, signal, overwrite } = opts;
+  await assertSafeOutputPath(inputPath, outputPath, overwrite === true);
   const handle = await fs.promises.open(inputPath, "r");
   let fileSize: number;
   let headerFixed: Buffer;
@@ -228,25 +230,92 @@ export async function decryptBackupArchive(opts: {
   const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
   decipher.setAAD(header);
   decipher.setAuthTag(tag);
-  const input =
-    ciphertextLength > 0
-      ? fs.createReadStream(inputPath, { start: header.length, end: fileSize - TAG_LENGTH - 1 })
-      : Readable.from([]);
-  const output = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
+
+  const outputDir = path.dirname(path.resolve(outputPath));
+  await fs.promises.mkdir(outputDir, { recursive: true });
+  const tempDir = await fs.promises.mkdtemp(path.join(outputDir, ".certd-decrypt-"));
   try {
-    if (signal) {
-      await pipeline(input, decipher, output, { signal });
-    } else {
-      await pipeline(input, decipher, output);
+    await fs.promises.chmod(tempDir, 0o700);
+    const tempOutput = path.join(tempDir, "decrypted.tmp");
+    const input =
+      ciphertextLength > 0
+        ? fs.createReadStream(inputPath, { start: header.length, end: fileSize - TAG_LENGTH - 1 })
+        : Readable.from([]);
+    const output = fs.createWriteStream(tempOutput, { flags: "wx", mode: 0o600 });
+    try {
+      if (signal) {
+        await pipeline(input, decipher, output, { signal });
+      } else {
+        await pipeline(input, decipher, output);
+      }
+    } catch (e) {
+      output.destroy();
+      if (signal?.aborted) {
+        throw new Error("数据库备份解密已取消");
+      }
+      throw new Error("备份文件解密失败：私钥错误或文件已损坏");
     }
-    await fs.promises.chmod(outputPath, 0o600);
-  } catch (e) {
-    output.destroy();
-    await fs.promises.rm(outputPath, { force: true }).catch(() => undefined);
-    if (signal?.aborted) {
-      throw new Error("数据库备份解密已取消");
-    }
-    throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+    await fs.promises.chmod(tempOutput, 0o600);
+    await publishDecryptedFile(tempOutput, outputPath, overwrite === true);
+  } finally {
+    await fs.promises.rm(tempDir, { recursive: true, force: true });
   }
   return { algorithm: "rsa-oaep-sha256+aes-256-gcm" };
+}
+
+async function canonicalPath(filePath: string): Promise<string> {
+  const absolutePath = path.resolve(filePath);
+  try {
+    return await fs.promises.realpath(absolutePath);
+  } catch (e) {
+    const parent = path.dirname(absolutePath);
+    try {
+      const realParent = await fs.promises.realpath(parent);
+      return path.join(realParent, path.basename(absolutePath));
+    } catch (innerError) {
+      return absolutePath;
+    }
+  }
+}
+
+async function assertSafeOutputPath(inputPath: string, outputPath: string, overwrite: boolean) {
+  const inputCanonical = await canonicalPath(inputPath);
+  const outputCanonical = await canonicalPath(outputPath);
+  if (inputCanonical === outputCanonical) {
+    throw new Error("输入路径和输出路径不能相同，避免破坏原始加密备份");
+  }
+  const inputStat = await fs.promises.stat(inputPath);
+  let outputStat: fs.Stats | undefined;
+  try {
+    outputStat = await fs.promises.stat(outputPath);
+  } catch (e) {
+    if ((e as any)?.code !== "ENOENT") {
+      throw new Error(`无法检查输出路径：${outputPath}`);
+    }
+  }
+  if (outputStat) {
+    if (outputStat.dev === inputStat.dev && outputStat.ino === inputStat.ino) {
+      throw new Error("输入路径和输出路径不能指向同一个文件");
+    }
+    if (!overwrite) {
+      throw new Error("输出文件已存在，请指定新路径或显式允许覆盖");
+    }
+  }
+}
+
+async function publishDecryptedFile(tempOutput: string, outputPath: string, overwrite: boolean) {
+  if (overwrite) {
+    await fs.promises.rename(tempOutput, outputPath);
+    return;
+  }
+  try {
+    await fs.promises.link(tempOutput, outputPath);
+  } catch (e) {
+    if ((e as any)?.code === "EEXIST") {
+      throw new Error("输出文件已存在，请指定新路径或显式允许覆盖");
+    }
+    // Windows 或特殊文件系统不支持硬链接时，使用排他复制避免覆盖
+    await fs.promises.copyFile(tempOutput, outputPath, fs.constants.COPYFILE_EXCL);
+  }
+  await fs.promises.rm(tempOutput, { force: true });
 }

@@ -375,7 +375,7 @@ describe("database backup real database integration", () => {
       });
     });
 
-    it("检测到MyISAM等非InnoDB表时给出明确警告", async () => {
+    it("检测到MyISAM等非InnoDB表时默认拒绝，显式允许后才继续", async () => {
       const config = mysqlConfig as DbBackupConfig;
       const table = `certd_backup_myisam_it_${process.pid}`;
       const mysqlArgs = [
@@ -397,13 +397,27 @@ describe("database backup real database integration", () => {
               warnings.push(args.map(item => String(item)).join(" "));
             },
           } as any;
+          const outputPath = path.join(tempDir, "mysql.sql");
+          await assert.rejects(
+            () =>
+              createDatabaseDump({
+                config: { ...config, ssl: { rejectUnauthorized: false } },
+                outputPath,
+                tempDir,
+                logger: captureLogger,
+              }),
+            /非InnoDB表/
+          );
+          assert.equal(fs.existsSync(outputPath), false);
           await createDatabaseDump({
             config: { ...config, ssl: { rejectUnauthorized: false } },
-            outputPath: path.join(tempDir, "mysql.sql"),
+            outputPath,
             tempDir,
             logger: captureLogger,
+            allowMysqlEngineCheckFailure: true,
           });
           assert.ok(warnings.some(message => message.includes("非InnoDB表") && message.includes(table)));
+          assert.ok((await fs.promises.stat(outputPath)).size > 0);
         } finally {
           await runCommand("mysql", [...mysqlArgs, "-e", `DROP TABLE IF EXISTS \`${table}\``]).catch(() => undefined);
         }
