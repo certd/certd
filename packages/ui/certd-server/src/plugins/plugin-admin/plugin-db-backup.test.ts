@@ -5,6 +5,7 @@ import path from "node:path";
 import esmock from "esmock";
 import JSZip from "jszip";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { decryptBackupArchive, generateBackupRsaKeyPair, loadBackupPrivateKey, verifyBackupZip } from "../../modules/db/backup/index.js";
 import { AbstractTaskPlugin, pluginRegistry } from "@certd/pipeline";
 
@@ -106,6 +107,30 @@ describe("DBBackupPlugin", () => {
     } as any;
     plugin.logger = logger as any;
     return { plugin, sshCalls, dumpCalls, summaryCalls, defaultSummary, logger, logMessages };
+  }
+
+  async function loadRealBackupPlugin(dbConfig: any) {
+    const loaded = await esmock("./plugin-db-backup.js", {
+      "@certd/plugin-plus": { AbstractPlusTaskPlugin: AbstractTaskPlugin },
+      "../plugin-lib/ssh/index.js": { SshClient: class {} },
+    });
+    const plugin = new loaded.DBBackupPlugin();
+    plugin.checkAdmin = () => {};
+    plugin.getAccess = async () => ({ windows: false });
+    const logger = { info() {}, warn() {}, error() {}, addSecret() {} };
+    plugin.ctx = {
+      logger,
+      serviceGetter: {
+        async get(name: string) {
+          if (name === "dbBackupConfig") {
+            return dbConfig;
+          }
+          throw new Error(`unexpected service: ${name}`);
+        },
+      },
+    } as any;
+    plugin.logger = logger as any;
+    return plugin;
   }
 
   function configureLocalBackup(plugin: any) {
@@ -217,7 +242,7 @@ describe("DBBackupPlugin", () => {
   });
 
   it("设置ZIP密码后只保存WinZip AES-256加密的 zip 文件并可输入密码验证", async () => {
-    const { plugin } = await loadPlugin({
+    const { plugin, defaultSummary } = await loadPlugin({
       dbConfig: { type: "postgres", database: "certd" },
     });
     const password = "zip-pass:中文!";
@@ -231,11 +256,12 @@ describe("DBBackupPlugin", () => {
     const zipPath = path.join(plugin.backupDir, files[0]);
     const manifest = await verifyBackupZip(zipPath, { password });
     assert.equal(manifest.database_type, "postgres");
+    assert.deepEqual(manifest.database_summary, defaultSummary);
     await assert.rejects(() => verifyBackupZip(zipPath, { password: "wrong-password" }), /密码错误|认证失败/);
   });
 
   it("设置RSA公钥后只保存 -encrypt.zip.enc 文件并可用私钥解密", async () => {
-    const { plugin } = await loadPlugin({
+    const { plugin, defaultSummary } = await loadPlugin({
       dbConfig: { type: "mysql", database: "certd" },
     });
     const keyPair = crypto.generateKeyPairSync("rsa", {
@@ -257,6 +283,9 @@ describe("DBBackupPlugin", () => {
     const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
     assert.equal(entries.length, 2);
     assert.ok(entries.includes("manifest.json"));
+    const manifest = JSON.parse(await zip.files["manifest.json"].async("string"));
+    assert.deepEqual(manifest.database_summary, defaultSummary);
+    assert.equal(manifest.certd_version, JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version);
   });
 
   it("同时填写ZIP密码和RSA公钥时优先使用RSA公钥加密", async () => {
@@ -391,5 +420,69 @@ describe("DBBackupPlugin", () => {
     assert.equal(fs.existsSync(oldEncBackup), false);
     assert.equal(fs.existsSync(oldOther), true);
     assert.equal(fs.existsSync(path.join(outDir, `Certd_db_backup_20261219_v${JSON.parse(await fs.promises.readFile(path.resolve(process.cwd(), "package.json"), "utf8")).version}_PostgreSQL.zip`)), true);
+  });
+
+  let hasSqlite3 = false;
+  try {
+    execFileSync("sqlite3", ["-version"], { stdio: "ignore" });
+    hasSqlite3 = true;
+  } catch (e) {
+    hasSqlite3 = false;
+  }
+  const sqliteIt = hasSqlite3 ? it : it.skip;
+  sqliteIt("真实SQLite数据库端到端备份：摘要提取、归档与本地后处理可恢复", async () => {
+    const dbPath = path.join(workDir, "real.sqlite");
+    const now = Date.now();
+    const sql = `
+CREATE TABLE sys_settings(id INTEGER PRIMARY KEY, key TEXT, setting TEXT);
+CREATE TABLE sys_user(id INTEGER PRIMARY KEY, status INTEGER);
+CREATE TABLE cd_project(id INTEGER PRIMARY KEY, disabled INTEGER);
+CREATE TABLE pi_pipeline(id INTEGER PRIMARY KEY, disabled INTEGER);
+CREATE TABLE pi_history(id INTEGER PRIMARY KEY, status TEXT, end_time TEXT);
+CREATE TABLE cd_cert_info(id INTEGER PRIMARY KEY, status TEXT, expires_time INTEGER);
+CREATE TABLE e2e_sample(id INTEGER PRIMARY KEY, val TEXT);
+INSERT INTO sys_settings VALUES (1, 'sys.public', '{"adminMode":"enterprise"}');
+INSERT INTO sys_user VALUES (1, 1), (2, 1), (3, 0);
+INSERT INTO cd_project VALUES (1, 0), (2, 1);
+INSERT INTO pi_pipeline VALUES (1, 0), (2, 0), (3, 1);
+INSERT INTO pi_history VALUES (1, 'success', '2026-12-19 10:00:00.000'), (2, 'error', '2026-12-19 11:00:00.000');
+INSERT INTO cd_cert_info VALUES (1, 'active', ${now + 10 * 86400000}), (2, 'active', ${now + 60 * 86400000}), (3, 'inactive', ${now + 10 * 86400000}), (4, 'revoked', ${now + 10 * 86400000});
+INSERT INTO e2e_sample VALUES (1, 'restore-ok');
+`;
+    execFileSync("sqlite3", [dbPath, sql]);
+    const plugin = await loadRealBackupPlugin({ type: "sqlite", database: dbPath });
+    configureLocalBackup(plugin);
+    plugin.withUpload = false;
+    await plugin.execute();
+
+    const files = await fs.promises.readdir(plugin.backupDir);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /_SQLite\.zip$/);
+    const zipPath = path.join(plugin.backupDir, files[0]);
+    const manifest = await verifyBackupZip(zipPath);
+    assert.equal(manifest.database_type, "sqlite");
+    assert.ok(manifest.database_summary?.database_version?.startsWith("3."));
+    assert.equal(manifest.database_summary?.admin_mode, "enterprise");
+    assert.equal(manifest.database_summary?.user_count, 3);
+    assert.equal(manifest.database_summary?.user_enabled_count, 2);
+    assert.equal(manifest.database_summary?.project_count, 2);
+    assert.equal(manifest.database_summary?.project_enabled_count, 1);
+    assert.equal(manifest.database_summary?.pipeline_count, 3);
+    assert.equal(manifest.database_summary?.pipeline_enabled_count, 2);
+    assert.equal(manifest.database_summary?.last_pipeline_success_time, "2026-12-19T10:00:00.000Z");
+    assert.equal(manifest.database_summary?.cert_count, 4);
+    assert.equal(manifest.database_summary?.cert_active_count, 2);
+    assert.equal(manifest.database_summary?.cert_inactive_count, 1);
+    assert.equal(manifest.database_summary?.cert_revoked_count, 1);
+    assert.equal(manifest.database_summary?.cert_expiring_30d_count, 1);
+
+    const zip = await JSZip.loadAsync(await fs.promises.readFile(zipPath), { checkCRC32: true });
+    const dumpEntry = Object.keys(zip.files).find(name => name.endsWith(".sqlite"));
+    assert.ok(dumpEntry);
+    const restoredPath = path.join(workDir, "restored.sqlite");
+    await fs.promises.writeFile(restoredPath, await zip.files[dumpEntry!].async("nodebuffer"));
+    assert.equal(execFileSync("sqlite3", [restoredPath, "PRAGMA integrity_check"]).toString().trim(), "ok");
+    assert.equal(execFileSync("sqlite3", [restoredPath, "SELECT val FROM e2e_sample WHERE id=1"]).toString().trim(), "restore-ok");
+    assert.equal(execFileSync("sqlite3", [restoredPath, "SELECT COUNT(*) FROM cd_cert_info"]).toString().trim(), "4");
   });
 });
