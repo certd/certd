@@ -2178,6 +2178,123 @@ describe("LocalCaService", () => {
     const effective: any = await service.getAcmeCa(id);
     assert.equal(effective.id, res.id);
   });
+
+  it("leakRevokeEab系统证书吊销使用叶子证书NotAfter而非订单TTL", async () => {
+    const { service, revocations } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Leak Cert NotAfter CA" });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: id, userId: 1, name: "leak eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accCertAfter", { id: "accCertAfter", caId: id, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const leaf = await makeLeafFullchain();
+    const certNotAfter = new Date(new X509Certificate(leaf.certPem).validTo).getTime();
+    const expiredOrderTtl = Date.now() - 86400000;
+    service.acmeOrderRepository.find = async () => [
+      { accountId: "accCertAfter", caId: id, status: "valid", serialNumber: "0AC101", expiresTime: expiredOrderTtl, certPem: leaf.fullchainPem },
+    ] as any;
+    const result = await service.leakRevokeEab({ caId: id, eabId: eab.id, accountIds: ["accCertAfter"], userId: 1 });
+    assert.equal(result.revokedCerts, 1);
+    const record = revocations.get(`${id}:0AC101`);
+    assert.ok(record, "应写入吊销记录");
+    assert.equal(record.expiresTime, certNotAfter, "吊销记录有效期必须使用证书NotAfter");
+    assert.ok(record.expiresTime > Date.now(), "不能在订单TTL过期时将吊销条目标为过期");
+  });
+
+  it("leakRevokeEab证书PEM缺失或无法解析时不得回退订单TTL，CRL仍保留吊销条目", async () => {
+    const { service, revocations } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Leak Missing Cert CA" });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: id, userId: 1, name: "leak missing pem eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accNoPem", { id: "accNoPem", caId: id, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const expiredOrderTtl = Date.now() - 86400000;
+    service.acmeOrderRepository.find = async () => [
+      { accountId: "accNoPem", caId: id, status: "valid", serialNumber: "0AC102", expiresTime: expiredOrderTtl, certPem: null },
+      { accountId: "accNoPem", caId: id, status: "valid", serialNumber: "0AC103", expiresTime: expiredOrderTtl, certPem: "not-a-pem" },
+    ] as any;
+    const result = await service.leakRevokeEab({ caId: id, eabId: eab.id, accountIds: ["accNoPem"], userId: 1 });
+    assert.equal(result.revokedCerts, 2);
+    for (const serialNumber of ["0AC102", "0AC103"]) {
+      const record = revocations.get(`${id}:${serialNumber}`);
+      assert.ok(record, `应写入吊销记录 ${serialNumber}`);
+      assert.equal(record.expiresTime, undefined, "不得回退到订单TTL");
+    }
+    const crl = await service.getCrl(id);
+    const parsed = new x509.X509Crl(crl.pem);
+    assert.ok(parsed.findRevoked("0AC102"), "缺失证书PEM的吊销条目必须保留在CRL中");
+    assert.ok(parsed.findRevoked("0AC103"), "无效证书PEM的吊销条目必须保留在CRL中");
+  });
+
+  it("轮换事务失败时不提前刷新Root CRL", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCa(service, { name: "Rotate CRL Atomic CA" });
+    const rootId = store.get(id).parentId;
+    const beforeCrlNumber = store.get(rootId).crlNumber;
+    let refreshCount = 0;
+    const originalRefresh = service.crlService.refreshRootCrlCache.bind(service.crlService);
+    service.crlService.refreshRootCrlCache = async (...args: any[]) => {
+      refreshCount++;
+      return await originalRefresh(...args);
+    };
+    const originalCopy = service.accessService.copyAdminsAndGrants.bind(service.accessService);
+    service.accessService.copyAdminsAndGrants = async () => {
+      throw new Error("copy grants failed");
+    };
+    try {
+      await assert.rejects(() => service.rotateIntermediateCa({ id, userId: 1 }), /copy grants failed/);
+    } finally {
+      service.accessService.copyAdminsAndGrants = originalCopy;
+    }
+    assert.equal(refreshCount, 0, "轮换失败不应刷新Root CRL");
+    assert.equal(store.get(rootId).crlNumber, beforeCrlNumber, "Root CRL序号不应提前推进");
+    assert.equal(store.get(id).rotatedToId, undefined);
+  });
+
+  it("普通CA查询DTO不包含内部Token、ACME配置或私钥", async () => {
+    const { service } = createService();
+    const { id } = await createIssuingCa(service, { name: "Token DTO Safe CA" });
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "local" });
+    await service.addGrant({ id, userId: 1, grantUserId: 2 });
+    const outputs: any[] = [
+      await service.infoSafe({ id, userId: 1 }),
+      ...(await service.listSafe({ adminUserId: 1 })),
+      await service.listOptions({ userId: 2 }),
+      await service.listAdminOptions({ adminUserId: 1, includeAll: true }),
+      await service.getOptionsByIds({ ids: [id], userId: 2 }),
+    ];
+    const items = outputs.flatMap(item => (Array.isArray(item) ? item : [item])).filter(Boolean);
+    assert.ok(items.length > 0);
+    for (const item of items) {
+      assert.equal("localAcmeToken" in item, false);
+      assert.equal("internalToken" in item, false);
+      assert.equal("acmeConfig" in item, false);
+      assert.equal("privateKeyEncrypted" in item, false);
+    }
+  });
 });
 
 describe("LocalCaService 轮换生命周期与权限级联回归", () => {

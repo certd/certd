@@ -740,7 +740,6 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.allowDirectSign = old.allowDirectSign === true;
     bean.deleted = false;
     bean.revoked = false;
-    await this.crlService.refreshRootCrlCache(root, rootPrivateKey);
     // 原子轮换：事务内锁定旧CA行并复查rotatedToId，条件更新保证并发轮换只有一个成功，避免产生两个后继
     const manager = this.getRepository().manager;
     if (!manager?.transaction) {
@@ -776,6 +775,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         }
       });
     });
+    // 事务成功后再刷新Root CRL，避免轮换失败时提前推进Root CRL序号
+    await this.crlService.refreshRootCrlCache(root, rootPrivateKey);
     await this.crlService.markBaseUrlLocked(root.id);
     await this.providerSync.onRotated(old.id, newId).catch(e => logger.error(`[local-ca] provider rotate sync failed ${old.id}->${newId}: ${e?.message || e}`));
     logger.info(`[local-ca] intermediate rotated old=${old.id} new=${newId} root=${root.id} admin=${req.userId}`);
@@ -1165,12 +1166,16 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       }
       // 系统级证书无cd_cert_info记录：复用系统证书吊销路径写入CRL（与正常ACME吊销一致）
       const effectiveCa = await this.getAcmeCa(order.caId).catch(() => null);
-      // 吊销记录有效期用叶子证书NotAfter（非订单TTL），确保证书剩余有效期内吊销条目不被CRL过滤
+      // 吊销记录有效期用叶子证书NotAfter（非订单TTL），确保证书剩余有效期内吊销条目不被CRL过滤；
+      // 证书PEM缺失/无法解析时留空有效期，让CRL永久保留该吊销条目，禁止回退到订单TTL
       const certNotAfter = leafCertNotAfterFromChain(order.certPem);
+      if (certNotAfter == null) {
+        logger.warn(`[local-ca] cannot parse certificate NotAfter during EAB leak revoke ca=${order.caId} serial=${serialNumber}; keep revocation entry indefinitely`);
+      }
       await this.recordSystemCertRevocation({
         caId: effectiveCa?.id ?? order.caId,
         serialNumber,
-        expiresTime: certNotAfter ?? order.expiresTime,
+        expiresTime: certNotAfter ?? undefined,
         userId: order.userId ?? 0,
         projectId: order.projectId,
         certPem: order.certPem,
