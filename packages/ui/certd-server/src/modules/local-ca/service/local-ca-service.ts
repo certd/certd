@@ -10,6 +10,8 @@ import { InjectEntityModel } from "@midwayjs/typeorm";
 import { EntityManager, In, IsNull, Like, Repository } from "typeorm";
 import { AccessEntity, BaseService, EncryptService, PageReq, SysSettingsService, ValidateException } from "@certd/lib-server";
 import { LocalCaEntity } from "../entity/local-ca.js";
+import { GmCertificatePairEntity } from "../../gm/entity/gm-certificate-pair.js";
+import { GmDualCertificateService } from "../../gm/service/gm-dual-certificate-service.js";
 import { LocalCaAdminEntity } from "../entity/local-ca-admin.js";
 import { LocalCaGrantEntity } from "../entity/local-ca-grant.js";
 import { AcmeAccountEntity, AcmeEabEntity, AcmeOrderEntity } from "../../acme-server/entity/acme-server.js";
@@ -214,6 +216,9 @@ class CaLockTargetChangedError extends Error {}
 export class LocalCaService extends BaseService<LocalCaEntity> {
   @InjectEntityModel(LocalCaEntity)
   repository: Repository<LocalCaEntity>;
+
+  @InjectEntityModel(GmCertificatePairEntity)
+  gmPairRepository: Repository<GmCertificatePairEntity>;
 
   @InjectEntityModel(PipelineEntity)
   pipelineRepository: Repository<PipelineEntity>;
@@ -1116,6 +1121,53 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       }
     }
     throw new ValidateException("CA轮换状态频繁变化，请稍后重试");
+  }
+
+  /**
+   * 使用 SM2 中间CA签发一张签名证书和一张加密证书，并返回本地KMC信封。
+   */
+  async issueDualLeaf(req: LocalCaScope & { id: number; domains: string[]; validityDays?: number }) {
+    const ca = await this.accessService.getGrantedCa(req);
+    if (!ca) {
+      throw new ValidateException("本地CA不存在或无访问权限");
+    }
+    if (ca.caType !== "intermediate") {
+      throw new ValidateException("根CA不能直接签发叶子证书，请选择中间CA");
+    }
+    if (ca.keyType !== "sm2") {
+      throw new ValidateException("双证书叶子必须由 SM2 中间CA签发");
+    }
+    if (ca.revoked || ca.disabled || ca.rotatedToId) {
+      throw new ValidateException("该本地CA当前不可签发");
+    }
+    if (!ca.allowDirectSign) {
+      throw new ValidateException("该CA未开启本地直签，请改用本地ACME签发，或联系管理员开启本地直签");
+    }
+    const domains = (req.domains || []).map(item => String(item).trim().toLowerCase()).filter(Boolean);
+    if (domains.length === 0) {
+      throw new ValidateException("双证书签发域名不能为空");
+    }
+    const allowedDomains = parseAllowedDomains(ca.allowedDomains);
+    matchAllowedDomains(domains, allowedDomains);
+    const maxValidityDays = await this.resolveEffectiveMaxValidityDays(ca);
+    if (maxValidityDays <= 0) {
+      throw new ValidateException("中间CA必须设置有限的最大签发天数");
+    }
+    const requestedDays = Math.max(1, Math.floor(req.validityDays || 365));
+    const validityDays = Math.min(requestedDays, maxValidityDays);
+    const privateKeyPem = this.decryptCaPrivateKey(ca);
+    const service = new GmDualCertificateService({ repository: this.gmPairRepository });
+    const result = await service.issueDual({
+      userId: req.userId,
+      projectId: req.projectId,
+      caId: ca.id,
+      caCertPem: ca.certPem,
+      caPrivateKeyPem: privateKeyPem,
+      domains,
+      validityDays,
+    });
+    logger.info(`[local-ca] dual leaf issued ca=${ca.id} pair=${result.pairId} sig=${result.signature.serialNumber} enc=${result.encryption.serialNumber}`);
+    return result;
   }
 
   /**

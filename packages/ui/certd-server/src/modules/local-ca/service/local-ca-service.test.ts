@@ -458,6 +458,29 @@ describe("LocalCaService", () => {
     assert.ok(store.get(sm2Intermediate.id).certPem);
   });
 
+  it("SM2 中间CA签发双证书叶子", async () => {
+    const { service, store } = createService();
+    const root = await service.generateCa({ userId: 1, name: "Dual Leaf Root", subject: { CN: "Dual Leaf Root" }, keyType: "sm2", validityYears: 2 });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "Dual Leaf Intermediate",
+      subject: { CN: "Dual Leaf Intermediate" },
+      keyType: "sm2",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
+    const saved: any[] = [];
+    service.gmPairRepository = { async save(entity: any) { saved.push(entity); return entity; } } as any;
+    const result = await service.issueDualLeaf({ id: intermediate.id, userId: 1, domains: ["dual-leaf.sm2.example.com"], validityDays: 30 });
+    assert.equal(result.status, "active");
+    assert.equal(saved.length, 1);
+    const intCert = new X509Certificate(store.get(intermediate.id).certPem);
+    assert.equal(new X509Certificate(result.signature.certPem).verify(intCert.publicKey), true);
+    assert.equal(new X509Certificate(result.encryption.certPem).verify(intCert.publicKey), true);
+  });
+
   it("SM2 CA 创建、签发叶子证书并记录吊销", async () => {
     const { service, revocations } = createService();
     const root = await service.generateCa({
