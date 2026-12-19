@@ -426,21 +426,46 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return safe;
   }
 
+  private getCaUnavailableReason(item: LocalCaEntity): string {
+    const reasons: string[] = [];
+    if (item.deleted) {
+      reasons.push("已归档");
+    }
+    if (item.disabled) {
+      reasons.push("已禁用");
+    }
+    if (item.revoked) {
+      reasons.push("已吊销");
+    }
+    if (item.rotatedToId) {
+      reasons.push("已轮换");
+    }
+    if (item.notAfter && item.notAfter <= Date.now()) {
+      reasons.push("已过期");
+    }
+    return reasons.join("、");
+  }
+
   private toOptionList(list: LocalCaEntity[]) {
-    return list.map(item => ({
-      id: item.id,
-      name: item.name,
-      subjectCn: item.subjectCn,
-      caType: item.caType,
-      parentId: item.parentId,
-      acmeEnabled: item.acmeEnabled,
-      disabled: item.disabled,
-      revoked: item.revoked,
-      rotatedToId: item.rotatedToId,
-      allowDirectSign: item.allowDirectSign === true,
-      notAfter: item.notAfter,
-      baseUrl: (item as any).effectiveBaseUrl,
-    }));
+    return list.map(item => {
+      const unavailableReason = this.getCaUnavailableReason(item);
+      return {
+        id: item.id,
+        name: item.name,
+        subjectCn: item.subjectCn,
+        caType: item.caType,
+        parentId: item.parentId,
+        acmeEnabled: item.acmeEnabled,
+        disabled: item.disabled,
+        revoked: item.revoked,
+        rotatedToId: item.rotatedToId,
+        allowDirectSign: item.allowDirectSign === true,
+        notAfter: item.notAfter,
+        baseUrl: (item as any).effectiveBaseUrl,
+        usable: unavailableReason === "",
+        unavailableReason: unavailableReason || null,
+      };
+    });
   }
 
   async listOptions(req: { userId: number; projectId?: number; searchKey?: string }) {
@@ -451,8 +476,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       return [];
     }
     const list = await this.find({ where: { id: In(allowedIds), caType: "intermediate", deleted: false }, order: { id: "DESC" } });
-    // 选择器仅展示可用中间CA：排除已轮换退役/禁用/归档的CA
-    const usable = list.filter(item => !item.disabled && !item.rotatedToId && !item.revoked);
+    // 选择器仅展示可用中间CA：排除已轮换退役/禁用/吊销/过期/归档的CA
+    const usable = list.filter(item => !this.getCaUnavailableReason(item));
     const filtered = usable.filter(item => !req.searchKey || item.name.toLowerCase().includes(req.searchKey.toLowerCase()) || item.subjectCn.toLowerCase().includes(req.searchKey.toLowerCase()));
     const safeList = filtered.map(item => this.toSafe(item));
     for (const item of safeList) {

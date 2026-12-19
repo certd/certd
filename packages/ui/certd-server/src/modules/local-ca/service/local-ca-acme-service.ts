@@ -22,6 +22,14 @@ function randomEabHmacKey() {
   return crypto.randomBytes(32).toString("base64url");
 }
 
+export function normalizeEabExpiresDays(value: any): number {
+  const days = Number(value);
+  if (!Number.isFinite(days) || !Number.isInteger(days) || days < 0 || days > 3650) {
+    throw new ValidateException("EAB有效期必须为0-3650天");
+  }
+  return days;
+}
+
 /**
  * 本地CA的ACME视图：CA可用性检查、EAB凭证管理与直签策略。
  * 依赖访问控制服务做归属校验；签发入口 signCsrForAcme 由 LocalCaService 编排，避免反向依赖facade。
@@ -369,7 +377,7 @@ export class LocalCaAcmeService {
       return Number.isFinite(num) ? Math.trunc(num) : fallback;
     };
     const maxUses = Math.max(0, Math.min(10000, toInt(req.maxUses, 1)));
-    const expiresDays = Math.max(0, Math.min(3650, toInt(req.expiresDays, 0)));
+    const expiresDays = req.expiresDays === undefined ? 0 : normalizeEabExpiresDays(req.expiresDays);
     const allowedDomains = normalizeAllowedDomains(req.allowedDomains);
     const bean = this.acmeEabRepository.create({
       id,
@@ -413,6 +421,9 @@ export class LocalCaAcmeService {
 
   async updateAcmeEab(req: Omit<LocalCaScope, "id"> & { caId: number; eabId: string; name?: string; remark?: string; allowedDomains?: string[]; maxUses?: number; expiresDays?: number }) {
     const ca = await this.accessService.getOwnedCa({ id: req.caId, userId: req.userId, projectId: req.projectId });
+    if (ca.caType !== "intermediate") {
+      throw new ValidateException("只有中间CA可以管理ACME凭证");
+    }
     const manager = this.repository.manager;
     if (!manager?.transaction) {
       throw new ValidateException("数据库事务不可用");
@@ -436,7 +447,7 @@ export class LocalCaAcmeService {
       patch.maxUses = Math.max(0, Math.min(10000, Number(req.maxUses) || 0));
     }
     if (req.expiresDays !== undefined) {
-      const days = Math.max(0, Number(req.expiresDays) || 0);
+      const days = normalizeEabExpiresDays(req.expiresDays);
       patch.expiresTime = days > 0 ? Date.now() + days * 86400000 : null;
     }
     const result = await runTransaction(manager, async tx => {
@@ -676,7 +687,7 @@ export class LocalCaAcmeService {
       where: { id },
       ...(useLock ? { lock: { mode: "pessimistic_write" as const } } : {}),
     });
-    if (!bean || bean.disabled || (bean.expiresTime && bean.expiresTime <= Date.now())) {
+    if (!bean || bean.disabled || bean.revoked || (bean.expiresTime && bean.expiresTime <= Date.now())) {
       return null;
     }
     let allowedDomains: string[] = [];

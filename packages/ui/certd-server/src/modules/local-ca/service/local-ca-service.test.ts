@@ -908,6 +908,54 @@ describe("LocalCaService", () => {
     assert.equal(bean.revoked, true, "不可恢复泄漏标记必须保留");
   });
 
+  it("EAB创建和修改统一校验有效期范围并拒绝非法数值", async () => {
+    const { service } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Expiry CA" });
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true });
+    for (const value of [3651, Infinity, NaN, 1.5, -1]) {
+      await assert.rejects(() => service.createAcmeEab({ caId: id, userId: 1, name: "bad expiry", expiresDays: value as any }), /EAB有效期必须为0-3650天/);
+    }
+
+    const bean: any = { id: "eab-exp", caId: id, name: "old", disabled: false, revoked: false, updateTime: 0 };
+    service.acmeEabRepository = {
+      async findOne({ where }: any) {
+        return where.id === bean.id ? { ...bean } : null;
+      },
+      async update(where: any, set: any) {
+        Object.assign(bean, set);
+        return { affected: 1 };
+      },
+      async save(entity: any) {
+        Object.assign(bean, entity);
+        return entity;
+      },
+    } as any;
+    for (const value of [3651, Infinity, NaN, 1.5, -1]) {
+      await assert.rejects(() => service.updateAcmeEab({ caId: id, eabId: "eab-exp", userId: 1, expiresDays: value as any }), /EAB有效期必须为0-3650天/);
+    }
+    await service.updateAcmeEab({ caId: id, eabId: "eab-exp", userId: 1, expiresDays: 3650 });
+    assert.ok(bean.expiresTime > Date.now() + 3640 * 86400000);
+  });
+
+  it("EAB修改接口拒绝根CA且revoked状态拒绝签发授权", async () => {
+    const { service } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "EAB Root CA",
+      subject: { CN: "EAB Root CA" },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    await assert.rejects(() => service.updateAcmeEab({ caId: root.id, userId: 1, eabId: "eab-x" }), /只有中间CA可以管理ACME凭证/);
+
+    service.acmeEabRepository = {
+      async findOne() {
+        return { id: "eab-revoked", caId: root.id, disabled: false, revoked: true, privileged: true, allowedDomains: null };
+      },
+    } as any;
+    assert.equal(await service.getAcmeEabProfile("eab-revoked"), null);
+  });
+
   it("updateAcmeEab 拒绝将可注册账户数降到已注册数以下", async () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "EAB Max Uses CA" });
@@ -1616,6 +1664,29 @@ describe("LocalCaService", () => {
 
     const grant = await service.addGrant({ id, userId: 1, grantProjectId: 10 });
     assert.equal(grant.projectId, 10);
+  });
+
+  it("getOptionsByIds保留已有引用但标记不可用原因，listOptions仅返回可用CA", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCa(service, { name: "Options Status CA" });
+    await service.addGrant({ id, userId: 1, grantUserId: 2 });
+    const usableList = await service.getOptionsByIds({ ids: [id], userId: 2 });
+    assert.equal(usableList.length, 1);
+    assert.equal((usableList[0] as any).usable, true);
+    assert.equal((usableList[0] as any).unavailableReason, null);
+
+    await service.setDisabled({ id, userId: 1, disabled: true });
+    assert.equal((await service.listOptions({ userId: 2 })).length, 0);
+    const disabledList = await service.getOptionsByIds({ ids: [id], userId: 2 });
+    assert.equal(disabledList.length, 1);
+    assert.equal((disabledList[0] as any).usable, false);
+    assert.match((disabledList[0] as any).unavailableReason, /已禁用/);
+
+    store.get(id).disabled = false;
+    store.get(id).revoked = true;
+    const revokedList = await service.getOptionsByIds({ ids: [id], userId: 2 });
+    assert.equal((revokedList[0] as any).usable, false);
+    assert.match((revokedList[0] as any).unavailableReason, /已吊销/);
   });
 
   it("EAB不再绑定用户/项目授权，独立存在", async () => {
