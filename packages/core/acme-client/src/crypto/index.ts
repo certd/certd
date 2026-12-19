@@ -9,6 +9,7 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import asn1js from 'asn1js';
 import x509 from '@peculiar/x509';
+import { isSm2Key, createSm2Jwk, createSm2Csr, createSm2AlpnCertificate, createSm2PrivateKey } from './sm2.js';
 
 
 const randomInt = promisify(crypto.randomInt);
@@ -35,8 +36,14 @@ function getKeyInfo(keyPem) {
     const result = {
         isRSA: false,
         isECDSA: false,
+        isSM2: false,
         publicKey: crypto.createPublicKey(keyPem),
     };
+
+    if (isSm2Key(keyPem)) {
+        result.isSM2 = true;
+        return result;
+    }
 
     if (result.publicKey.asymmetricKeyType === 'rsa') {
         result.isRSA = true;
@@ -106,6 +113,13 @@ export const createPrivateKey = createPrivateRsaKey;
  * ```
  */
 
+export const createPrivateSm2Key = async (encodingType = 'pkcs8'): Promise<Buffer> => {
+    if (encodingType !== 'pkcs8') {
+        throw new Error('SM2私钥仅支持PKCS#8格式');
+    }
+    return Buffer.from(createSm2PrivateKey());
+};
+
 export const createPrivateEcdsaKey = async (namedCurve = 'P-256', encodingType = 'pkcs8'): Promise<Buffer> => {
     const pair = await generateKeyPair('ec', {
         namedCurve,
@@ -134,7 +148,7 @@ export const getPublicKey = (keyPem): Buffer => {
     const info = getKeyInfo(keyPem);
 
     const publicKey = info.publicKey.export({
-        type: info.isECDSA ? 'spki' : 'pkcs1',
+        type: info.isSM2 || info.isECDSA ? 'spki' : 'pkcs1',
         format: 'pem',
     });
 
@@ -156,6 +170,13 @@ export const getPublicKey = (keyPem): Buffer => {
  */
 
 export function getJwk(keyPem) {
+    if (isSm2Key(keyPem)) {
+        const jwk = createSm2Jwk(keyPem);
+        return Object.keys(jwk).sort().reduce((result, k) => {
+            result[k] = jwk[k];
+            return result;
+        }, {});
+    }
     const jwk = crypto.createPublicKey(keyPem).export({
         format: 'jwk',
     });
@@ -178,6 +199,9 @@ export function getJwk(keyPem) {
 
 async function getWebCryptoKeyPair(keyPem) {
     const info = getKeyInfo(keyPem);
+    if (info.isSM2) {
+        throw new Error('SM2密钥不支持WebCrypto导入，请使用SM2专用签名/CSR路径');
+    }
     const jwk = getJwk(keyPem);
 
     /* Signing algorithm */
@@ -464,6 +488,11 @@ export const createCsr = async (data, keyPem = null) => {
         data.altNames.unshift(data.commonName);
     }
 
+    if (isSm2Key(keyPem)) {
+        const csr = createSm2Csr(data, keyPem);
+        return [keyPem, Buffer.from(csr)];
+    }
+
     /* CryptoKeyPair and signing algorithm from private key */
     const [keys, signingAlgorithm] = await getWebCryptoKeyPair(keyPem);
 
@@ -534,6 +563,18 @@ export const createAlpnCertificate = async (authz, keyAuthorization, keyPem = nu
     /* Pseudo-random serial - max 20 bytes, 11 for epoch (year 5138), 9 random */
     const random = await randomInt(1, 999999999);
     const serialNumber = `${Math.floor(now.getTime() / 1000)}${random}`;
+
+    if (isSm2Key(keyPem)) {
+        const pem = createSm2AlpnCertificate({
+            keyPem: keyPem.toString(),
+            commonName,
+            keyAuthorization,
+            serialNumber,
+            notBefore: now,
+            notAfter,
+        });
+        return [keyPem, Buffer.from(pem)];
+    }
 
     /* CryptoKeyPair and signing algorithm from private key */
     const [keys, signingAlgorithm] = await getWebCryptoKeyPair(keyPem);

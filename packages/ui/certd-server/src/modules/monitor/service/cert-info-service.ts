@@ -430,6 +430,21 @@ export class CertInfoService extends BaseService<CertInfoEntity> {
   }
 
   /**
+   * 直接记录本地CA签发的证书（用于本地CA直签/双证书叶子），不依赖流水线。
+   */
+  async recordLocalCaCert(req: { userId: number; projectId?: number; localCaId: number; certPem: string; keyPem?: string; serialNumber: string; fromType?: string }) {
+    const certReader = new CertReader({ crt: req.certPem, key: req.keyPem || "" });
+    return await this.updateCert({
+      fromType: req.fromType || "local-ca",
+      userId: req.userId,
+      projectId: req.projectId,
+      certReader,
+      localCaId: req.localCaId,
+      serialNumber: req.serialNumber,
+    });
+  }
+
+  /**
    * 从流水线配置中解析证书申请任务使用的ACME账号授权id（写入证书记录，吊销时读表使用）
    */
   private parseAcmeAccountAccessId(pipeline?: PipelineEntity): number | undefined {

@@ -102,6 +102,8 @@ export type CustomAcmeProvider = {
   maxRedirects?: number;
   // 是否允许 ACME 挑战访问私网/回环地址；仅受控内网 CA 开启
   allowPrivateNetworks?: boolean;
+  // 是否支持 SM2 国密证书申请；仅支持国密 ACME 的 CA 开启
+  supportsSm2?: boolean;
   // 其他参数后期扩展
   [key: string]: any;
 };

@@ -198,6 +198,7 @@ const keyTypeLabel = computed(() => {
     rsa4096: "RSA 4096",
     ecdsa256: "ECDSA P-256",
     ecdsa384: "ECDSA P-384",
+    sm2: "SM2（国密）",
   };
   return map[row.value?.keyType] || row.value?.keyType || "-";
 });

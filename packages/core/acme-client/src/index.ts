@@ -80,3 +80,5 @@ export * from './error.js'
 
 export * from './util.js'
 export * from './dns-persist.js'
+
+export { isSm2Key, createSm2Jwk, createSm2Csr, createSm2AlpnCertificate, createSm2PrivateKey, getSm2PublicKeyPem, sm2JwkToPublicKeyPem, signSm2Jws, verifySm2Jws, normalizeSm2JwsSignature, encodeSm2JwsSignature, derToRawSm2Signature, SM2_DEFAULT_USER_ID, SM2_JWS_ALGORITHM, SM2_JWS_COMPAT_ALGORITHMS, SM2_JWS_SIGNATURE_ENCODING } from './crypto/sm2.js';

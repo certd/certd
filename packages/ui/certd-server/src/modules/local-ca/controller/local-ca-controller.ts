@@ -107,8 +107,18 @@ export class LocalCaController extends CrudController<LocalCaService> {
       dnsServer: body.dnsServer,
       notBefore: body.notBefore,
       notAfter: body.notAfter,
+      generateGmKey: body.generateGmKey === true,
     });
     this.auditLog({ content: `生成根CA「${body.name}」(ID:${res.id})` });
+    return this.ok(res);
+  }
+
+  @Post("/generateGmKey", { description: Constants.per.authOnly, summary: "为根CA生成国密密钥" })
+  async generateGmKey(@Body(ALL) body: any) {
+    this.assertSystemAdmin();
+    this.assertStepUp(body.verifyToken, "生成根CA国密密钥");
+    const res = await this.service.generateGmKey({ id: Number(body.id), userId: this.getUserId(), projectId: body.projectId });
+    this.auditLog({ content: `为根CA生成国密密钥(ID:${body.id})` });
     return this.ok(res);
   }
 
@@ -184,6 +194,27 @@ export class LocalCaController extends CrudController<LocalCaService> {
       validityYears: body.validityYears,
     });
     this.auditLog({ content: `轮换中间CA(ID:${body.id})，新CA(ID:${res.id})` });
+    return this.ok(res);
+  }
+
+  @Post("/issueDual", { description: Constants.per.authOnly, summary: "签发国密双证书叶子" })
+  async issueDual(@Body(ALL) body: any) {
+    const { userId, projectId } = await this.checkCaAccess(body.id);
+    this.assertStepUp(body.verifyToken, "签发国密双证书");
+    const domains = Array.isArray(body.domains)
+      ? body.domains
+      : String(body.domains || "")
+          .split(/[,\n]+/)
+          .map((item: string) => item.trim())
+          .filter(Boolean);
+    const res = await this.service.issueDualLeaf({
+      id: Number(body.id),
+      userId,
+      projectId,
+      domains,
+      validityDays: body.validityDays ? Number(body.validityDays) : undefined,
+    });
+    this.auditLog({ content: `为本地CA(ID:${body.id})签发国密双证书叶子(pair:${res.pairId})` });
     return this.ok(res);
   }
 
@@ -578,11 +609,11 @@ export class LocalCaController extends CrudController<LocalCaService> {
   }
 
   @Get("/crl", { description: Constants.per.guest, summary: "获取本地CA证书吊销列表（公开，供CDP访问）" })
-  async crl(@Query("id") id: number, @Query("format") format?: string) {
+  async crl(@Query("id") id: number, @Query("format") format?: string, @Query("slot") slot?: string) {
     if (!id) {
       throw new Error("id is required");
     }
-    const crl = await this.service.getCrl(id);
+    const crl = await this.service.getCrl(id, slot);
     this.ctx.set("Cache-Control", "no-cache, must-revalidate");
     if (format === "pem") {
       this.ctx.set("Content-Disposition", `attachment; filename="${crl.filename}.pem"`);

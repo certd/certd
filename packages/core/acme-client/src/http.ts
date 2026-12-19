@@ -7,6 +7,7 @@ const { RSA_PKCS1_PADDING } = constants;
 import axios from './axios.js';
 import { log } from './logger.js';
 import { getJwk } from './crypto/index.js';
+import { SM2_JWS_ALGORITHM, signSm2Jws } from './crypto/sm2.js';
 
 /**
  * ACME HTTP client
@@ -396,10 +397,18 @@ class HttpClient {
         const jwk = this.getJwk();
         let headerAlg = 'RS256';
         let signerAlg = 'SHA256';
+        let isSm2 = false;
 
         /* https://datatracker.ietf.org/doc/html/rfc7518#section-3.1 */
         if (jwk.crv && (jwk.kty === 'EC')) {
-            headerAlg = 'ES256';
+            if (jwk.crv === 'sm2p256v1') {
+                headerAlg = SM2_JWS_ALGORITHM;
+                signerAlg = 'SM3';
+                isSm2 = true;
+            }
+            else {
+                headerAlg = 'ES256';
+            }
 
             if (jwk.crv === 'P-384') {
                 headerAlg = 'ES384';
@@ -413,6 +422,11 @@ class HttpClient {
 
         /* Prepare body and signer */
         const result = this.prepareSignedBody(headerAlg, url, payload, { nonce, kid });
+        if (isSm2) {
+            const signingInput = Buffer.from(`${result.protected}.${result.payload}`, 'utf8');
+            result.signature = signSm2Jws(this.accountKey.toString(), signingInput).toString('base64url');
+            return result;
+        }
         const signer = createSign(signerAlg).update(`${result.protected}.${result.payload}`, 'utf8');
 
         /* Signature - https://stackoverflow.com/questions/39554165 */

@@ -39,7 +39,7 @@
           </template>
         </a-tab-pane>
         <a-tab-pane key="certs" :tab="t('certd.localCa.tabIssuedCerts')">
-          <IssuedCerts v-if="caId" :key="'certs-' + caId" :ca-id="caId" />
+          <IssuedCerts v-if="caId" :key="'certs-' + caId" :ca-id="caId" :ca="currentCa" />
         </a-tab-pane>
         <a-tab-pane v-if="currentCa?.caType === 'intermediate'" key="permissions" :tab="t('certd.localCa.permissions')">
           <LocalCaAccess v-if="caId" :key="'perm-' + caId" :ca-id="caId" :ca-type="currentCa?.caType" :run-step-up="openStepUp" />

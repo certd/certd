@@ -267,7 +267,6 @@ describe("local-ca-crypto", function (this: any) {
     const rootCert = new X509Certificate(root.certPem);
     const intermediateCert = new X509Certificate(intermediate.certPem);
     assert.equal(intermediateCert.verify(rootCert.publicKey), true);
-
     const issued = await issueLeafCertificate({
       caCertPem: intermediate.certPem,
       caPrivateKeyPem: intermediate.privateKeyPem,
@@ -538,6 +537,11 @@ describe("local-ca-crypto", function (this: any) {
     assert.equal(verified, true);
   });
 
+  it("拒绝不支持的密钥类型", async () => {
+    await assert.rejects(() => createRootCa({ subject: { CN: "Bad Key Root" }, keyType: "rsa512" as any, validityYears: 1 }), /不支持的密钥类型/);
+    await assert.rejects(() => createCsr({ domains: ["bad.example.com"], keyType: "sm9" as any }), /不支持的密钥类型/);
+  });
+
   it("有效期参数裁剪到合法范围", async () => {
     const ca = await createRootCa({
       subject: { CN: "Validity Root CA" },
@@ -709,5 +713,79 @@ describe("imported intermediate mixed CRL confirmation", () => {
     );
     const ok = await validateImportedIntermediateCa({ certPem: int.certPem, privateKeyPem: int.privateKeyPem, parentCertPem: root.certPem, expectedCrlUrl, allowExternalCrl: true });
     assert.equal(ok.hasExternalCrl, true);
+  });
+
+  it("支持 SM2 根CA、中间CA、叶子证书、导入和 CRL", async () => {
+    const root = await createRootCa({
+      subject: { CN: "SM2 Test Root CA" },
+      keyType: "sm2",
+      validityYears: 5,
+    });
+    assert.equal(root.keyType, "sm2");
+    assert.equal(root.keySize, 256);
+    const rootCert = new X509Certificate(root.certPem);
+    assert.equal(rootCert.verify(rootCert.publicKey), true);
+    const importedRoot = await validateImportedRootCa({ certPem: root.certPem, privateKeyPem: root.privateKeyPem });
+    assert.equal(importedRoot.keyType, "sm2");
+
+    const intermediate = await createIntermediateCa({
+      rootCertPem: root.certPem,
+      rootPrivateKeyPem: root.privateKeyPem,
+      subject: { CN: "SM2 Test Intermediate CA" },
+      validityYears: 3,
+      crlDistributionPoint: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    const intermediateCert = new X509Certificate(intermediate.certPem);
+    assert.equal(intermediateCert.verify(rootCert.publicKey), true);
+    const importedIntermediate = await validateImportedIntermediateCa({
+      certPem: intermediate.certPem,
+      privateKeyPem: intermediate.privateKeyPem,
+      parentCertPem: root.certPem,
+      expectedCrlUrl: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    assert.equal(importedIntermediate.keyType, "sm2");
+    assert.equal(importedIntermediate.keySize, 256);
+
+    const issued = await issueLeafCertificate({
+      caCertPem: intermediate.certPem,
+      caPrivateKeyPem: intermediate.privateKeyPem,
+      domains: ["sm2.example.com", "*.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+      crlDistributionPoint: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    const leafCert = new X509Certificate(issued.certPem);
+    assert.equal(leafCert.verify(intermediateCert.publicKey), true);
+    assert.match(leafCert.subjectAltName, /sm2\.example\.com/);
+    assert.match(leafCert.subjectAltName, /\*\.sm2\.example\.com/);
+    assert.equal(leafCert.checkPrivateKey(crypto.createPrivateKey(issued.key)), true);
+
+    const summary = getX509Summary(issued.crt);
+    assert.match(summary.signatureAlgorithm, /SM2/i);
+    assert.equal(summary.ca, false);
+    assert.ok(summary.keyUsage.includes("digitalSignature"));
+
+    const clientIssued = await issueLeafCertificate({
+      caCertPem: intermediate.certPem,
+      caPrivateKeyPem: intermediate.privateKeyPem,
+      domains: ["client.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+      usage: "client",
+      crlDistributionPoint: "https://certd.example.com/api/sys/local-ca/crl?id=1",
+    });
+    assert.equal(verifyCertIssuedBy(clientIssued.certPem, intermediate.certPem), true);
+    const clientSummary = getX509Summary(clientIssued.crt);
+    assert.ok(clientSummary.extKeyUsage.includes("clientAuth"));
+
+    const crl = await createCrl({
+      caCertPem: intermediate.certPem,
+      caPrivateKeyPem: intermediate.privateKeyPem,
+      entries: [{ serialNumber: issued.serialNumber, revokeTime: Date.now() - 1000, reason: "keyCompromise" }],
+    });
+    const parsed = new x509.X509Crl(crl.pem);
+    const revoked = parsed.findRevoked(issued.serialNumber);
+    assert.ok(revoked);
+    assert.equal(revoked?.reason, x509.X509CrlReason.keyCompromise);
   });
 });

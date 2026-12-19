@@ -1,5 +1,11 @@
 <template>
   <div class="local-ca-tab-issued-certs">
+    <div v-if="canIssueDual" class="local-ca-issued-toolbar">
+      <a-button type="primary" size="small" @click="openIssueDual">
+        <fs-icon icon="ph:shield-check" />
+        {{ t("certd.localCa.issueDualTitle") }}
+      </a-button>
+    </div>
     <a-alert type="info" show-icon class="mb-3" :message="t('certd.localCa.issuedCertsHint')" />
     <fs-crud v-bind="crudBinding" />
   </div>
@@ -8,6 +14,7 @@
 <script setup lang="tsx">
 import { computed } from "vue";
 import { Modal, notification } from "ant-design-vue";
+import { useFormDialog } from "/@/use/use-dialog";
 import { useFs } from "@fast-crud/fast-crud";
 import { useI18n } from "/src/locales";
 import { useMounted } from "/@/use/use-mounted";
@@ -19,10 +26,52 @@ import createIssuedCertsCrudOptions from "../crud-issued-certs";
 
 defineOptions({ name: "LocalCaTabIssuedCerts" });
 
-const props = defineProps<{ caId: number }>();
+const props = defineProps<{ caId: number; ca?: any }>();
+const { openFormDialog } = useFormDialog();
 const { t } = useI18n();
 const model = useModal();
 const { openStepUp } = useStepUp();
+const canIssueDual = computed(() => props.ca?.caType === "intermediate" && props.ca?.keyType === "sm2" && props.ca?.allowDirectSign === true && !props.ca?.disabled && !props.ca?.revoked && !props.ca?.rotatedToId);
+
+async function openIssueDual() {
+  await openFormDialog({
+    title: t("certd.localCa.issueDualTitle"),
+    body: () => <a-alert type="info" show-icon class="mb-4" message={t("certd.localCa.issueDualHint")} />,
+    initialForm: { domains: "", validityDays: 365 },
+    columns: {
+      domains: {
+        title: t("certd.localCa.fields.domains"),
+        type: "textarea",
+        form: {
+          required: true,
+          rules: [{ required: true, message: t("certd.common.required") }],
+          helper: t("certd.localCa.fields.domainsHelper"),
+          component: { rows: 3 },
+        },
+      },
+      validityDays: {
+        title: t("certd.localCa.fields.validityDays"),
+        type: "number",
+        form: { required: true, component: { min: 1, max: 3650 } },
+      },
+    },
+    onSubmit: async (form: any) => {
+      const doIssue = async () => {
+        const domains = String(form.domains || "")
+          .split(/[,\n]+/)
+          .map(item => item.trim())
+          .filter(Boolean);
+        const res = await localCaApi.IssueDual({ id: props.caId, domains, validityDays: Number(form.validityDays || 365) });
+        notification.success({ message: t("certd.localCa.issueDualSuccess", { pairId: res.pairId }) });
+        await crudExpose.doRefresh({ scrollTop: false });
+      };
+      const verified = await openStepUp(t("certd.localCa.issueDualStepUpTitle"), t("certd.localCa.issueDualStepUpDesc"), doIssue);
+      if (!verified) {
+        return false;
+      }
+    },
+  });
+}
 const caIdRef = computed(() => props.caId);
 
 async function openDetail(row: any) {
@@ -88,6 +137,13 @@ useMounted(() => crudExpose.doRefresh({ scrollTop: false }));
 
   .ant-alert {
     flex: none;
+  }
+
+  .local-ca-issued-toolbar {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 8px;
   }
 
   > .fs-container,

@@ -39,6 +39,7 @@ type AliyunInstanceDetailV2 = {
               "": "Latest Windows Server compatibility",
               "-macalg SHA1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES": "Windows Server 2016 compatibility",
               "-nomac -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES": "Windows Server 2008 compatibility",
+              "-keypbe SM4-CBC -certpbe SM4-CBC": "国密SM4（需OpenSSL 3.x支持）",
             },
           },
           helper: "Options for compatibility with different Windows Server versions.",

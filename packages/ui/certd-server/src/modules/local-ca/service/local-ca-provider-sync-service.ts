@@ -88,6 +88,7 @@ export class LocalCaProviderSyncService {
       strictResourceOrigin: true,
       maxRedirects: 0,
       allowPrivateNetworks: true,
+      supportsSm2: ca.keyType === "sm2",
     };
   }
 

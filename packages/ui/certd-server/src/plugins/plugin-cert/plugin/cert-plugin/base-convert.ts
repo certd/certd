@@ -53,6 +53,7 @@ export abstract class CertApplyBaseConvertPlugin extends AbstractTaskPlugin {
         { value: "", label: "兼容 Windows Server 最新" },
         { value: "-macalg SHA1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES", label: "兼容 Windows Server 2016" },
         { value: "-nomac -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES", label: "兼容 Windows Server 2008" },
+        { value: "-keypbe SM4-CBC -certpbe SM4-CBC", label: "国密SM4（需OpenSSL 3.x支持）" },
       ],
     },
     required: false,

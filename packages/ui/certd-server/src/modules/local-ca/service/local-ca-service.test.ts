@@ -97,6 +97,7 @@ function createService() {
     createQueryBuilder() {
       let values: any;
       let params: any;
+      let whereSql = "";
       return {
         update() {
           return this;
@@ -105,17 +106,21 @@ function createService() {
           values = data;
           return this;
         },
-        where(_sql: string, data: any) {
+        where(sql: string, data: any) {
+          whereSql = sql;
           params = data;
           return this;
         },
         async execute() {
           const item = store.get(params?.id);
-          if (item && (params?.crlNumber == null || Number(item.crlNumber) === Number(params.crlNumber))) {
-            if (typeof values?.crlNumber === "function") {
-              item.crlNumber = (Number(item.crlNumber) || 0) + 1;
-            } else {
-              Object.assign(item, values);
+          const crlKey = whereSql.includes("gm_crl_number") ? "gmCrlNumber" : "crlNumber";
+          if (item && (params?.crlNumber == null || Number(item[crlKey]) === Number(params.crlNumber))) {
+            for (const [key, value] of Object.entries(values || {})) {
+              if (typeof value === "function") {
+                item[key] = (Number(item[key]) || 0) + 1;
+              } else {
+                item[key] = value;
+              }
             }
             return { affected: 1 };
           }
@@ -369,6 +374,196 @@ describe("LocalCaService", () => {
     return { rootId: root.id, id: intermediate.id };
   }
 
+  it("根CA可附加SM2根密钥并签发SM2中间CA和叶子证书", async () => {
+    const { service, store } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "Dual Root",
+      subject: { CN: "Dual Root" },
+      keyType: "rsa2048",
+      validityYears: 2,
+      generateGmKey: true,
+    });
+    const rootEntity = store.get(root.id);
+    assert.ok(rootEntity.gmCertPem);
+    assert.ok(rootEntity.gmPrivateKeyEncrypted);
+
+    const sm2Intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "SM2 Intermediate Under Dual Root",
+      subject: { CN: "SM2 Intermediate Under Dual Root" },
+      keyType: "sm2",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    const sm2IntermediateEntity = store.get(sm2Intermediate.id);
+    const gmRootCert = new X509Certificate(rootEntity.gmCertPem);
+    const sm2IntermediateCert = new X509Certificate(sm2IntermediateEntity.certPem);
+    assert.equal(sm2IntermediateCert.verify(gmRootCert.publicKey), true);
+
+    const rsaIntermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "RSA Intermediate Under Dual Root",
+      subject: { CN: "RSA Intermediate Under Dual Root" },
+      keyType: "rsa2048",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    const rsaIntermediateEntity = store.get(rsaIntermediate.id);
+    const primaryRootCert = new X509Certificate(rootEntity.certPem);
+    assert.equal(new X509Certificate(rsaIntermediateEntity.certPem).verify(primaryRootCert.publicKey), true);
+
+    await service.updateMeta({ id: sm2Intermediate.id, userId: 1, allowDirectSign: true });
+    const leaf = await service.issueLeaf({
+      id: sm2Intermediate.id,
+      userId: 1,
+      domains: ["leaf.sm2.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+    });
+    assert.equal(new X509Certificate(leaf.certPem).verify(new X509Certificate(sm2IntermediateEntity.certPem).publicKey), true);
+    await service.revokeIntermediate({ id: sm2Intermediate.id, userId: 1, reason: "keyCompromise" });
+    assert.equal(store.get(sm2Intermediate.id).revoked, true);
+    const revokedSerial = getCertSerialNumber(sm2IntermediateEntity.certPem);
+    const primaryCrl = new x509.X509Crl((await service.getCrl(root.id)).pem);
+    const gmCrl = new x509.X509Crl((await service.getCrl(root.id, "gm")).pem);
+    assert.equal(primaryCrl.findRevoked(revokedSerial), null);
+    assert.ok(gmCrl.findRevoked(revokedSerial));
+  });
+
+  it("根CA未生成国密密钥时拒绝SM2中间CA，创建后可补生成", async () => {
+    const { service, store } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "RSA Only Root",
+      subject: { CN: "RSA Only Root" },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    await assert.rejects(
+      () =>
+        service.generateIntermediateCa({
+          rootId: root.id,
+          userId: 1,
+          name: "Bad SM2 Intermediate",
+          subject: { CN: "Bad SM2 Intermediate" },
+          keyType: "sm2",
+          maxValidityDays: 365,
+          validityYears: 1,
+        }),
+      /根CA未生成国密密钥/
+    );
+    await service.generateGmKey({ id: root.id, userId: 1 });
+    assert.ok(store.get(root.id).gmCertPem);
+    await assert.rejects(() => service.generateGmKey({ id: root.id, userId: 1 }), /已生成国密密钥/);
+    const sm2Intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "Added SM2 Intermediate",
+      subject: { CN: "Added SM2 Intermediate" },
+      keyType: "sm2",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    assert.ok(store.get(sm2Intermediate.id).certPem);
+  });
+
+  it("SM2 中间CA签发双证书叶子", async () => {
+    const { service, store } = createService();
+    const root = await service.generateCa({ userId: 1, name: "Dual Leaf Root", subject: { CN: "Dual Leaf Root" }, keyType: "sm2", validityYears: 2 });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      userId: 1,
+      name: "Dual Leaf Intermediate",
+      subject: { CN: "Dual Leaf Intermediate" },
+      keyType: "sm2",
+      maxValidityDays: 365,
+      validityYears: 1,
+    });
+    await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
+    const saved: any[] = [];
+    service.gmPairRepository = {
+      async save(entity: any) {
+        saved.push(entity);
+        return entity;
+      },
+      async findOne({ where }: any) {
+        return saved.find(item => item.id === where.id) || null;
+      },
+      async update({ id }: any, patch: any) {
+        const item = saved.find(entry => entry.id === id);
+        if (item) Object.assign(item, patch);
+        return { affected: item ? 1 : 0 };
+      },
+    } as any;
+    const certRecords: any[] = [];
+    service.certInfoService = {
+      async find() {
+        return [];
+      },
+      async applyLocalRevocation(req: any) {
+        await service.certRevocationService.record(req);
+      },
+      async recordLocalCaCert(req: any) {
+        const id = certRecords.length + 1;
+        certRecords.push({ id, ...req });
+        return { id };
+      },
+    } as any;
+    const result = await service.issueDualLeaf({ id: intermediate.id, userId: 1, domains: ["dual-leaf.sm2.example.com"], validityDays: 30 });
+    assert.equal(result.status, "active");
+    assert.equal(saved.length, 1);
+    assert.equal(certRecords.length, 2);
+    assert.ok(saved[0].signatureCertInfoId);
+    assert.ok(saved[0].encryptionCertInfoId);
+    const intCert = new X509Certificate(store.get(intermediate.id).certPem);
+    assert.equal(new X509Certificate(result.signature.certPem).verify(intCert.publicKey), true);
+    assert.equal(new X509Certificate(result.encryption.certPem).verify(intCert.publicKey), true);
+    const revoked = await service.revokeDualLeaf({ id: intermediate.id, pairId: result.pairId, userId: 1, reason: "keyCompromise" });
+    assert.equal(revoked.status, "revoked");
+    assert.equal(revoked.serialNumbers.length, 2);
+    assert.equal((await service.certRevocationService.listByCa(intermediate.id)).length, 2);
+  });
+
+  it("SM2 CA 创建、签发叶子证书并记录吊销", async () => {
+    const { service, revocations } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "SM2 Service Root",
+      subject: { CN: "SM2 Service Root" },
+      keyType: "sm2",
+      validityYears: 2,
+    });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      maxValidityDays: 365,
+      userId: 1,
+      name: "SM2 Service Intermediate",
+      subject: { CN: "SM2 Service Intermediate" },
+      keyType: "sm2",
+      validityYears: 1,
+    });
+    await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
+    const issued = await service.issueLeaf({
+      id: intermediate.id,
+      userId: 1,
+      domains: ["sm2-service.example.com"],
+      keyType: "sm2",
+      validityDays: 30,
+    });
+    const leaf = new crypto.X509Certificate(issued.certPem);
+    assert.match(leaf.subjectAltName || "", /sm2-service\.example\.com/);
+    await service.recordSystemCertRevocation({
+      caId: intermediate.id,
+      serialNumber: issued.serialNumber,
+      expiresTime: Date.now() + 30 * 86400_000,
+      userId: 1,
+    });
+    assert.equal(revocations.size, 1);
+  });
+
   it("生成CA时私钥加密存储，接口返回脱敏", async () => {
     const { service, store, encryptService } = createService();
     const { id } = await service.generateCa({
@@ -381,7 +576,7 @@ describe("LocalCaService", () => {
 
     const entity = store.get(id);
     assert.ok(entity);
-    assert.match(entity.privateKeyEncrypted, /^[0-9a-f]+:[0-9a-f]+$/);
+    assert.match(entity.privateKeyEncrypted, /^(?:[0-9a-f]+:[0-9a-f]+|v2:sm4-gcm:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+)$/);
     assert.equal(entity.privateKeyHash.length, 64);
     const plain = encryptService.decrypt(entity.privateKeyEncrypted);
     assert.match(plain, /BEGIN PRIVATE KEY/);
