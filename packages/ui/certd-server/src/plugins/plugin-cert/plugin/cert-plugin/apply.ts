@@ -8,6 +8,7 @@ import { createDnsProvider, DnsProviderContext, DnsVerifier, DomainVerifiers, Ht
 import { CertReader } from "@certd/plugin-lib";
 import { CertApplyBasePlugin } from "./base.js";
 import { isPrivateKeyCompatible } from "./cert-key-reuse.js";
+import { AWS_ACM_LINKS, AWS_ACM_SSL_PROVIDER, checkAccountMatchesSslProvider, getSslProviderFeature, PRE_VALIDATED_CHALLENGE_TYPE, SslProviderFeature } from "./ssl-provider-features.js";
 import { GoogleClient } from "../../libs/google.js";
 import { EabAccess } from "../../access/index.js";
 import { DomainParser } from "@certd/plugin-lib";
@@ -66,6 +67,17 @@ const preferredChainConfigs = {
 const preferredChainSupportedProviders = Object.keys(preferredChainConfigs);
 const CERT_APPLY_RETRY_DELAY_MS = 30_000;
 
+/** 预验证与 AWS ACM 说明条目；本地 CA 继承输入定义时按常量精准移除 */
+export const PRE_VALIDATED_CHALLENGE_HELPER = `7.  <b>预验证（仅 AWS ACM）</b>：颁发机构为 AWS ACM 时自动使用且不可更改，无需配置 DNS 授权。需要先在 AWS ACM 中为域名创建 ACME 域名验证并等待其状态变为 VALID（Certd 不会代为完成），验证范围（精确域名、子域名、泛域名）须覆盖待申请的域名，验证用的 CNAME 记录须一直保留
+[AWS ACM ACME 域名验证文档](${AWS_ACM_LINKS.domainValidationDoc})
+[AWS ACM 控制台](${AWS_ACM_LINKS.console})
+`;
+export const AWS_ACM_SSL_PROVIDER_HELPER =
+  "AWS ACM：通过你在 AWS ACM 创建的 ACME 端点签发公共证书，域名需先在 AWS ACM 中完成预验证，并选择 AWS ACM 的 ACME 账号，[使用说明](https://certd.docmirror.cn/guide/use/aws-acm/)";
+export const AWS_ACM_PRIVATE_KEY_TYPE_HELPER = `AWS ACM：可用算法以 ACME 端点允许的为准，[端点说明](${AWS_ACM_LINKS.endpointDoc})`;
+export const AWS_ACM_CHECK_RETRY_HELPER = "AWS ACM：该值同时决定等待签发结果的查询次数，低于 9 时按 9 处理";
+const hideForAwsAcmMergeScript = `return { show: ctx.compute(({form}) => form.sslProvider !== '${AWS_ACM_SSL_PROVIDER}') }`;
+
 const preferredChainMergeScript = (() => {
   const configs = JSON.stringify(preferredChainConfigs);
   const supportedProviders = JSON.stringify(preferredChainSupportedProviders);
@@ -123,9 +135,9 @@ const preferredChainMergeScript = (() => {
             http: "HTTP File Validation (required for IP certificates)",
             dnses: "Multiple DNS Providers",
             auto: "Automatic Matching",
+            "pre-validated": "Pre-validated (AWS ACM only)",
           },
-          helper:
-            "1. Direct DNS: recommended when this system supports your DNS provider.\n2. Persistent DNS: configure an ACME account and a _validation-persist TXT record first; currently supported only for Google certificates.\n3. CNAME proxy: works with any registrar; add the CNAME record on first use and keep it for renewals.\n4. HTTP file: does not support wildcards and requires website file upload; required for IP certificates.\n5. Multiple DNS providers: configure a separate provider or validation method for each domain.\n6. Automatic matching: configure validation methods in Domain Management before use.",
+          helper: `1. Direct DNS: recommended when this system supports your DNS provider.\n2. Persistent DNS: configure an ACME account and a _validation-persist TXT record first; currently supported only for Google certificates.\n3. CNAME proxy: works with any registrar; add the CNAME record on first use and keep it for renewals.\n4. HTTP file: does not support wildcards and requires website file upload; required for IP certificates.\n5. Multiple DNS providers: configure a separate provider or validation method for each domain.\n6. Automatic matching: configure validation methods in Domain Management before use.\n7. Pre-validated (AWS ACM only): used automatically and locked when the certificate authority is AWS ACM; no DNS credentials are needed. Create ACME domain validation for the domains in AWS ACM first and wait until its status is VALID (Certd does not do this for you). The validation scope (exact domain, subdomains, or wildcard) must cover the requested domains, and the validation CNAME record must be kept.\n[AWS ACM ACME domain validation guide](${AWS_ACM_LINKS.domainValidationDoc})\n[AWS ACM console](${AWS_ACM_LINKS.console})`,
         },
         dnsProviderType: { title: "DNS Provider", helper: "Select the platform that hosts your domain's DNS. If it is not listed, use CNAME proxy validation." },
         dnsProviderAccess: { title: "DNS Provider Credentials", helper: "Select credentials for the DNS provider." },
@@ -133,7 +145,7 @@ const preferredChainMergeScript = (() => {
         sslProvider: {
           title: "Certificate Authority",
           helper:
-            "Let's Encrypt: easiest to use.\nGoogle: good compatibility; no proxy required.\nSSL.com: free for the apex domain and www only; a CAA record is required.\nCustom ACME: configured by an administrator in System Settings > Pipeline Settings.",
+            "Let's Encrypt: easiest to use.\nGoogle: good compatibility; no proxy required.\nSSL.com: free for the apex domain and www only; a CAA record is required.\nAWS ACM: issues public certificates through your AWS ACM ACME endpoint; domains must be pre-validated in AWS ACM and an AWS ACM ACME account is required. [Guide](https://certd.docmirror.cn/guide/use/aws-acm/)\nCustom ACME: configured by an administrator in System Settings > Pipeline Settings.",
         },
         googleCommonEabAccessId: { title: "Google Shared EAB Credentials" },
         googleCommonAcmeAccountAccessId: { title: "Google Shared ACME Account" },
@@ -149,7 +161,11 @@ const preferredChainMergeScript = (() => {
           title: "Google Service Account",
           helper: "For Google, choose either service account credentials or EAB. See the [setup guide](https://certd.docmirror.cn/guide/use/google/). A proxy or an overseas server may be required.",
         },
-        privateKeyType: { title: "Key Algorithm", optionsMapping: { rsa_2048_pkcs1: "RSA 2048 PKCS#1 (Legacy)" }, helper: "Keep the default unless needed. RSA 2048 PKCS#1 produces a legacy RSA certificate." },
+        privateKeyType: {
+          title: "Key Algorithm",
+          optionsMapping: { rsa_2048_pkcs1: "RSA 2048 PKCS#1 (Legacy)" },
+          helper: `Keep the default unless needed. RSA 2048 PKCS#1 produces a legacy RSA certificate.\nAWS ACM: the allowed algorithms are set by the ACME endpoint. [Endpoint guide](${AWS_ACM_LINKS.endpointDoc})`,
+        },
         reuseKey: { title: "Reuse Previous Private Key", helper: "Reuse the previous certificate private key on renewal to keep the public key unchanged. When enabled, renewals will not rotate the private key; disable this option and renew to rotate the key. Falls back to a new key if the old key is missing, invalid or uses a different algorithm." },
         certProfile: {
           title: "Certificate Profile",
@@ -160,7 +176,11 @@ const preferredChainMergeScript = (() => {
         useProxy: { title: "Use Proxy", helper: "Enable this if the Let's Encrypt or Google ACME endpoint is inaccessible. The system tests connectivity and uses a proxy automatically when needed." },
         reverseProxy: { title: "Custom Reverse Proxy", helper: "Enter the proxy hostname without http://.\nLet's Encrypt target: acme-v02.api.letsencrypt.org\nGoogle target: dv.acme-v02.api.pki.goog" },
         skipLocalVerify: { title: "Skip Local DNS Validation", helper: "Skipping local validation may speed up requests but can increase the chance of failure." },
-        maxCheckRetryCount: { title: "DNS Propagation Check Retries", helper: "Number of retries for checking validation records. Increase this if your DNS provider propagates changes slowly." },
+        maxCheckRetryCount: {
+          title: "DNS Propagation Check Retries",
+          helper:
+            "Number of retries for checking validation records. Increase this if your DNS provider propagates changes slowly.\nAWS ACM: this value also sets how many times the issuance result is polled; values below 9 are treated as 9.",
+        },
         waitDnsDiffuseTime: { title: "DNS Propagation Wait (Seconds)", helper: "Wait for DNS changes to propagate. If local validation fails with CNAME validation, try a longer delay such as 5–10 minutes." },
         certApplyRetryCount: { title: "Certificate Request Retries", helper: "Wait 30 seconds before retrying a failed request. Set to 0 to disable retries." },
         pfxPassword: { title: "Certificate Encryption Password", helper: "Choose whether to encrypt PFX and JKS certificates. If omitted, PFX uses an empty password and JKS uses 123456." },
@@ -214,8 +234,11 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         { value: "http", label: "HTTP文件验证（IP证书只能选它）" },
         { value: "dnses", label: "多DNS提供商" },
         { value: "auto", label: "自动匹配" },
+        // 不能手动选择，只由颁发机构切换为 AWS ACM 时联动设置
+        { value: PRE_VALIDATED_CHALLENGE_TYPE, label: "预验证（仅 AWS ACM）", disabled: true },
       ],
     },
+    mergeScript: `return { component: { disabled: ctx.compute(({form}) => form.sslProvider === '${AWS_ACM_SSL_PROVIDER}') } }`,
     required: true,
     helper: `1. <b>DNS直接验证</b>：当域名dns解析已被本系统支持时（即下方DNS解析服务商选项中可选），推荐选择此方式
 2.  <b>DNS持久验证</b>：需要先配置ACME账号和_validation-persist持久TXT记录，续期时不再增删DNS记录；当前仅 Google证书 可以申请
@@ -223,7 +246,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
 4.  <b>HTTP文件验证</b>：不支持泛域名，需要配置网站文件上传（IP证书必须选它）
 5.  <b>多DNS提供商</b>：每个域名可以选择独立的DNS提供商或校验方式
 6.  <b>自动匹配</b>：默认需在[域名管理](#/certd/cert/domain)提前配置校验方式；本地CA开启EAB直签时自动跳过
-`,
+${PRE_VALIDATED_CHALLENGE_HELPER}`,
   })
   challengeType!: string;
 
@@ -235,7 +258,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     mergeScript: `
     return {
       show: ctx.compute(({form})=>{
-          return form.challengeType === 'dns'
+          return form.challengeType === 'dns' && form.sslProvider !== '${AWS_ACM_SSL_PROVIDER}'
       }),
       component:{
         onSelectedChange: ctx.compute(({form})=>{
@@ -273,7 +296,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         })
       },
       show: ctx.compute(({form})=>{
-          return form.challengeType === 'dns'
+          return form.challengeType === 'dns' && form.sslProvider !== '${AWS_ACM_SSL_PROVIDER}'
       })
     }
     `,
@@ -310,6 +333,9 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         })
       },
       show: ctx.compute(({form})=>{
+          if (form.sslProvider === '${AWS_ACM_SSL_PROVIDER}') {
+            return false
+          }
           return form.challengeType === 'cname' ||  form.challengeType === 'http' ||  form.challengeType === 'dnses' || form.challengeType === 'dns-persist'
       }),
       helper: ctx.compute(({form})=>{
@@ -337,7 +363,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       value: "letsencrypt",
       emitImmediate: false,
       required: true,
-      helper: "Let's Encrypt：申请最简单\nGoogle：大厂光环，兼容性好，无需配置翻墙代理\nSSL.com：仅主域名和www免费,必须设置CAA记录\n自定义ACME：管理员可在「系统设置-流水线设置」中配置",
+      helper: `Let's Encrypt：申请最简单\nGoogle：大厂光环，兼容性好，无需配置翻墙代理\nSSL.com：仅主域名和www免费,必须设置CAA记录\n${AWS_ACM_SSL_PROVIDER_HELPER}\n自定义ACME：管理员可在「系统设置-流水线设置」中配置`,
       mergeScript: `return {
         component:{
           on: {
@@ -346,6 +372,14 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
               let form = scope.form || {};
               form = form.input || form.body || form;
               form.acmeAccountAccessId = null
+              // 联动只改已有取值，不把用户没填的参数填成别的值（批量修改对话框里空值表示不修改）
+              const sslProvider = scope.$event ? scope.$event.value : null
+              if (sslProvider === '${AWS_ACM_SSL_PROVIDER}') {
+                form.challengeType = '${PRE_VALIDATED_CHALLENGE_TYPE}'
+              } else if (form.challengeType === '${PRE_VALIDATED_CHALLENGE_TYPE}') {
+                // 离开 AWS ACM 时清空验证方式，由用户重新选择，不写入 dns
+                form.challengeType = null
+              }
             }
           }
         }
@@ -526,7 +560,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
         // { value: "ec_521", label: "EC 521" },
       ],
     },
-    helper: "如无特殊需求，默认即可\n选择RSA 2048 pkcs1可以获得旧版RSA证书",
+    helper: `如无特殊需求，默认即可\n选择RSA 2048 pkcs1可以获得旧版RSA证书\n${AWS_ACM_PRIVATE_KEY_TYPE_HELPER}`,
     maybeNeed: false,
     required: true,
   })
@@ -615,6 +649,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     },
     maybeNeed: true,
     helper: "跳过本地校验可以加快申请速度，同时也会增加失败概率。",
+    mergeScript: hideForAwsAcmMergeScript,
   })
   skipLocalVerify = false;
 
@@ -626,7 +661,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       vModel: "value",
     },
     maybeNeed: true,
-    helper: "检查域名验证解析记录重试次数，如果你的域名服务商解析生效速度慢，可以适当增加此值",
+    helper: `检查域名验证解析记录重试次数，如果你的域名服务商解析生效速度慢，可以适当增加此值\n${AWS_ACM_CHECK_RETRY_HELPER}`,
   })
   maxCheckRetryCount = 6;
 
@@ -639,6 +674,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     },
     maybeNeed: true,
     helper: "等待解析生效时长（秒），如果使用CNAME方式校验，本地验证失败，可以尝试延长此时间（比如5-10分钟）",
+    mergeScript: hideForAwsAcmMergeScript,
   })
   waitDnsDiffuseTime = 30;
 
@@ -676,7 +712,9 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     let eab: EabAccess = null;
     const isNewVersion = this.version === 2 || this.acmeAccountAccessId !== undefined;
     // 内置非 LE 颁发机构需要走EAB获取流程；自定义ACME无需EAB（其EAB在ACME账号授权中按需选填）
-    if (!isNewVersion && this.sslProvider && !this.sslProvider.startsWith("letsencrypt") && this.acmeProvider?.builtIn) {
+    // 端点地址来自账号的颁发机构（AWS ACM）只能通过 ACME 账号申请，不走临时创建账号的独立EAB流程
+    const sslProviderFeature = getSslProviderFeature(this.sslProvider);
+    if (!isNewVersion && this.sslProvider && !this.sslProvider.startsWith("letsencrypt") && this.acmeProvider?.builtIn && !sslProviderFeature) {
       if (this.sslProvider === "google" && this.googleAccessId) {
         this.logger.info("当前正在使用 google服务账号授权获取EAB");
         const googleAccess = await this.getAccess(this.googleAccessId);
@@ -754,7 +792,9 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
    */
   protected requiresAcmeAccount(): boolean {
     const isCustomSslProvider = this.acmeProvider != null && this.acmeProvider.builtIn !== true;
-    return this.version === 2 || isCustomSslProvider;
+    // 端点地址只记录在 ACME 账号上的颁发机构（AWS ACM），旧版步骤也必须选择账号
+    const accountOnly = getSslProviderFeature(this.sslProvider)?.directoryUrlFromAccount === true;
+    return this.version === 2 || isCustomSslProvider || accountOnly;
   }
 
   /**
@@ -842,6 +882,8 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     let dnsProvider: IDnsProvider = null;
     let domainsVerifyPlan: DomainsVerifyPlan = null;
     let acmeAccount: AcmeAccountInfo = null;
+    const sslProviderFeature = getSslProviderFeature(this.sslProvider);
+    const preValidated = this.resolvePreValidated(sslProviderFeature);
     if (this.acmeAccountAccessId) {
       const access: any = await this.getAccess(this.acmeAccountAccessId);
       acmeAccount = this.parseAcmeAccount(access.account);
@@ -850,22 +892,32 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     }
     const isCustomSslProvider = this.acmeProvider != null && this.acmeProvider.builtIn !== true;
     if (this.requiresAcmeAccount() && !acmeAccount) {
+      if (sslProviderFeature) {
+        throw new NonRetryableException(`${sslProviderFeature.title} 申请证书必须选择 ${sslProviderFeature.title} 的 ACME 账号`);
+      }
       // 自定义ACME必须复用ACME账号（账号绑定Directory URL），不允许临时建账号
       throw new Error(isCustomSslProvider ? "自定义ACME必须选择对应的ACME账号" : "请选择颁发机构对应的ACME账号");
     }
-    if (this.challengeType === "dns-persist") {
-      if (!acmeAccount) {
-        throw new Error("DNS持久验证需要先选择ACME账号");
+    if (acmeAccount) {
+      // 颁发机构与账号的配对检查放在读取任何 DNS / CNAME / HTTP 授权之前
+      checkAccountMatchesSslProvider(this.sslProvider, acmeAccount.caType);
+    }
+    // 预验证不需要也不读取任何 DNS / CNAME / HTTP 授权，任务上残留的配置一并忽略
+    if (!preValidated) {
+      if (this.challengeType === "dns-persist") {
+        if (!acmeAccount) {
+          throw new Error("DNS持久验证需要先选择ACME账号");
+        }
+        domainsVerifyPlan = await this.createDnsPersistDomainsVerifyPlan(domains, acmeAccount);
+      } else if (this.challengeType === "cname" || this.challengeType === "http" || this.challengeType === "dnses") {
+        domainsVerifyPlan = await this.createDomainsVerifyPlan(domains, this.domainsVerifyPlan, acmeAccount);
+      } else if (this.challengeType === "auto") {
+        domainsVerifyPlan = await this.createDomainsVerifyPlanByAuto(domains, acmeAccount);
+      } else {
+        const dnsProviderType = this.dnsProviderType;
+        const access = await this.getAccess(this.dnsProviderAccess);
+        dnsProvider = await this.createDnsProvider(dnsProviderType, access);
       }
-      domainsVerifyPlan = await this.createDnsPersistDomainsVerifyPlan(domains, acmeAccount);
-    } else if (this.challengeType === "cname" || this.challengeType === "http" || this.challengeType === "dnses") {
-      domainsVerifyPlan = await this.createDomainsVerifyPlan(domains, this.domainsVerifyPlan, acmeAccount);
-    } else if (this.challengeType === "auto") {
-      domainsVerifyPlan = await this.createDomainsVerifyPlanByAuto(domains, acmeAccount);
-    } else {
-      const dnsProviderType = this.dnsProviderType;
-      const access = await this.getAccess(this.dnsProviderAccess);
-      dnsProvider = await this.createDnsProvider(dnsProviderType, access);
     }
 
     const reusePrivateKey = await this.resolveReusePrivateKey();
@@ -880,10 +932,30 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       profile: this.certProfile,
       preferredChain: this.preferredChain,
       acmeAccount,
+      preValidated,
     });
 
     const certInfo = this.formatCerts(cert);
     return new CertReader(certInfo);
+  }
+
+  /**
+   * 由服务端决定实际的验证方式，不依赖表单联动：
+   * 颁发机构固定预验证时，无论任务保存的验证方式是什么都按预验证处理；预验证搭配其他颁发机构时在下单前失败
+   */
+  private resolvePreValidated(feature?: SslProviderFeature): boolean {
+    if (feature?.preValidated) {
+      if (this.challengeType === PRE_VALIDATED_CHALLENGE_TYPE) {
+        this.logger.info(`${feature.title} 使用预验证：域名需已在 ${feature.title} 中完成验证`);
+      } else {
+        this.logger.info(`${feature.title} 固定使用预验证，已忽略任务保存的域名验证方式（${this.challengeType}）及其 DNS / CNAME / HTTP 授权`);
+      }
+      return true;
+    }
+    if (this.challengeType === PRE_VALIDATED_CHALLENGE_TYPE) {
+      throw new NonRetryableException("预验证仅适用于 AWS ACM，请为当前颁发机构选择其他域名验证方式");
+    }
+    return false;
   }
 
   protected async orderWithRetry(orderOptions: Parameters<AcmeService["order"]>[0]) {

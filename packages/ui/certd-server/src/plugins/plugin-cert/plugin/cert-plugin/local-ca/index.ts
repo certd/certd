@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { IsTaskPlugin, pluginGroups, RunStrategy, TaskInput, TaskOutput } from "@certd/pipeline";
 import { CertReader } from "@certd/plugin-lib";
 import type { CustomAcmeProvider } from "@certd/lib-server";
-import { CertApplyPlugin } from "../apply.js";
+import { AWS_ACM_CHECK_RETRY_HELPER, AWS_ACM_PRIVATE_KEY_TYPE_HELPER, AWS_ACM_SSL_PROVIDER_HELPER, CertApplyPlugin, PRE_VALIDATED_CHALLENGE_HELPER } from "../apply.js";
+import { PRE_VALIDATED_CHALLENGE_TYPE } from "../ssl-provider-features.js";
 import { CertApplyBaseConvertPlugin } from "../base-convert.js";
 import type { CertInfo } from "../acme.js";
 import type { EabAccess } from "../../../access/index.js";
@@ -616,7 +617,21 @@ if (localCaInput.sslProvider) {
 }
 if (localCaInput.version) localCaInput.version.show = false;
 const acmeModes = JSON.stringify(ACME_MODES);
-if (localCaInput.challengeType) localCaInput.challengeType.value = "auto";
+if (localCaInput.challengeType) {
+  localCaInput.challengeType.value = "auto";
+  // 本地 CA 不提供预验证，移除继承来的选项与说明
+  localCaInput.challengeType.component.options = localCaInput.challengeType.component.options.filter((item: any) => item.value !== PRE_VALIDATED_CHALLENGE_TYPE);
+  localCaInput.challengeType.helper = localCaInput.challengeType.helper.replace(PRE_VALIDATED_CHALLENGE_HELPER, "");
+}
+for (const [key, line] of [
+  ["sslProvider", AWS_ACM_SSL_PROVIDER_HELPER],
+  ["privateKeyType", AWS_ACM_PRIVATE_KEY_TYPE_HELPER],
+  ["maxCheckRetryCount", AWS_ACM_CHECK_RETRY_HELPER],
+] as const) {
+  if (localCaInput[key]?.helper) {
+    localCaInput[key].helper = localCaInput[key].helper.replace(`\n${line}`, "");
+  }
+}
 if (localCaInput.challengeType) localCaInput.challengeType.mergeScript = `return {
   show: ctx.compute(({ form }) => ${acmeModes}.includes(form.mode)),
   required: ctx.compute(({ form }) => ${acmeModes}.includes(form.mode)),

@@ -62,3 +62,79 @@ describe("acmeAccount 账户JSON不暴露EAB HMAC Key", () => {
     assert.ok(!accountJson.includes("SUPER_SECRET_HMAC"), "账户JSON不得泄漏HMAC Key");
   });
 });
+
+describe("acmeAccount AWS ACM", () => {
+  const awsUrl = "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/directory";
+  const providers = [
+    { sslProvider: "letsencrypt", title: "Let's Encrypt", directoryUrl: "", needEAB: false, builtIn: true },
+    { sslProvider: "awsacm", title: "AWS ACM", directoryUrl: "", needEAB: true, builtIn: true },
+    { sslProvider: "myca", title: "我的CA", directoryUrl: "https://myca.example.com/directory", needEAB: true, builtIn: false },
+  ];
+  const serviceGetter = {
+    async get(name: string) {
+      if (name !== "customAcmeProviderService") return null;
+      return {
+        getAll: async () => providers,
+        getBySslProvider: async (id: string) => providers.find(item => item.sslProvider === id),
+      };
+    },
+  };
+
+  let created: any[] = [];
+  let MockedAccess: any;
+  async function newAccess(overrides: Record<string, any> = {}) {
+    if (!MockedAccess) {
+      class FakeAcmeService {
+        opts: any;
+        constructor(opts: any) { this.opts = opts; created.push(opts); }
+        buildAccountKey(email: string) { return `acme.config.${email}`; }
+        async getAcmeClient(email: string) {
+          await this.opts.userContext.setObj(this.buildAccountKey(email), { key: "ACCOUNT_KEY_PEM" });
+          return { getAccountUrl: () => `${awsUrl.replace(/\/directory$/, "")}/acct/1` };
+        }
+      }
+      ({ AcmeAccountAccess: MockedAccess } = await esmock("./acme-account-access.js", { "../plugin/cert-plugin/acme.js": { AcmeService: FakeAcmeService } }));
+    }
+    created = [];
+    const access: any = new MockedAccess();
+    Object.assign(access, {
+      caType: "awsacm",
+      email: "user@example.com",
+      eabKid: "aws-eab-kid",
+      eabHmacKey: "AWS_SUPER_SECRET_HMAC",
+      directoryUrl: awsUrl,
+      ctx: { serviceGetter, logger: { info() {}, warn() {}, error() {} } },
+      ...overrides,
+    });
+    return access;
+  }
+
+  it("onCaTypeList 仅对 awsacm 返回 needDirectoryUrl", async () => {
+    const options = await (await newAccess()).onCaTypeList();
+    assert.equal(options.find((i: any) => i.value === "awsacm").needDirectoryUrl, true);
+    assert.equal(options.find((i: any) => i.value === "awsacm").needEAB, true);
+    assert.ok(options.filter((i: any) => i.value !== "awsacm").every((i: any) => i.needDirectoryUrl === undefined));
+  });
+
+  it("使用去空白后的 Directory URL 与 EAB 生成账号且不泄漏 HMAC Key", async () => {
+    const accountJson = await (await newAccess({ directoryUrl: `  ${awsUrl}\n` })).onGenerateAccount();
+    const account = JSON.parse(accountJson);
+    assert.equal(account.directoryUrl, awsUrl);
+    assert.equal(account.caType, "awsacm");
+    assert.equal(account.eab.kid, "aws-eab-kid");
+    assert.ok(!accountJson.includes("AWS_SUPER_SECRET_HMAC"));
+    assert.equal(created.length, 1);
+    assert.equal(created[0].directoryUrl, awsUrl);
+  });
+
+  it("缺少或非法 Directory URL、缺少 EAB 时均拒绝生成且不发起请求", async () => {
+    for (const [overrides, pattern] of [
+      [{ directoryUrl: "" }, /ACME 端点 Directory URL/],
+      [{ directoryUrl: "https://acme.example.com/11111111-2222-3333-4444-555555555555/directory" }, /AWS ACM ACME 端点/],
+      [{ eabHmacKey: "" }, /EAB/],
+    ] as const) {
+      await assert.rejects(() => newAccess(overrides).then(a => a.onGenerateAccount()), pattern);
+      assert.equal(created.length, 0);
+    }
+  });
+});

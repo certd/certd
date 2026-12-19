@@ -20,7 +20,7 @@
 
 ### 密钥算法和 CA 配置
 
-申请任务默认使用 RSA 2048。需要 ECC 证书时，在 **密钥算法** 选择 EC 256、EC 384 或 EC 521；如果目标设备只支持传统 RSA，可保留 RSA 选项。SSL.com、Let's Encrypt、Google 和自定义 ACME 的可用算法与证书配置以该 CA 的 Directory 能力为准。
+申请任务默认使用 RSA 2048。需要 ECC 证书时，在 **密钥算法** 选择 EC 256、EC 384 或 EC 521；如果目标设备只支持传统 RSA，可保留 RSA 选项。SSL.com、Let's Encrypt、Google 和自定义 ACME 的可用算法与证书配置以该 CA 的 Directory 能力为准。AWS ACM 只支持 RSA 2048 与 EC 384，并使用预验证，详见 [AWS ACM 证书申请](../aws-acm/index.md)。
 
 ## 首选证书链
 

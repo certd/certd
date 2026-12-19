@@ -1,5 +1,5 @@
 import * as acme from "@certd/acme-client";
-import type { Challenge, ClientExternalAccountBindingOptions, UrlMapping } from "@certd/acme-client";
+import type { Challenge, ClientAutoOptions, ClientExternalAccountBindingOptions, UrlMapping } from "@certd/acme-client";
 import { ILogger, utils } from "@certd/basic";
 import { IContext } from "@certd/pipeline";
 import { IDnsProvider, IDomainParser, ISubDomainsGetter } from "@certd/plugin-lib";
@@ -7,6 +7,10 @@ import punycode from "punycode.js";
 import { IOssClient } from "../../../plugin-lib/index.js";
 import { NonRetryableException } from "@certd/lib-server";
 import { normalizePrivateKeyPem } from "./cert-key-reuse.js";
+import { checkAccountMatchesSslProvider, createAccountRequiredError, getSslProviderFeature, getValidDirectoryUrl, SslProviderFeature } from "./ssl-provider-features.js";
+/** RFC 8555 §6.7：颁发机构不接受 CSR 时返回的问题类型 */
+const ACME_BAD_CSR_ERROR_TYPE = "urn:ietf:params:acme:error:badCSR";
+
 export async function createOrderCsr(req: {
   domains: string[];
   csrInfo?: any;
@@ -115,7 +119,7 @@ export type CertInfo = {
   one?: string;
   p7b?: string;
 };
-export type SSLProvider = "letsencrypt" | "google" | "zerossl" | "sslcom" | "letsencrypt_staging" | "custom";
+export type SSLProvider = "letsencrypt" | "google" | "zerossl" | "sslcom" | "letsencrypt_staging" | "awsacm" | "custom";
 export type PrivateKeyType = "rsa_1024" | "rsa_2048" | "rsa_3072" | "rsa_4096" | "ec_256" | "ec_384" | "ec_521";
 type AcmeEabOptions = ClientExternalAccountBindingOptions & {
   id?: number;
@@ -255,12 +259,18 @@ export class AcmeService {
   async resolveUrlMapping(directoryUrl: string) {
     const urlMapping = this.buildUrlMapping(directoryUrl);
     // 显式配置了反向代理地址（如自定义ACME配置的 reverseProxy）时，直接启用 urlMapping，保证反代始终生效
-    if (this.options.reverseProxy) {
+    if (this.options.reverseProxy || this.options.useMappingProxy) {
       urlMapping.enabled = true;
       return urlMapping;
     }
-    if (this.options.useMappingProxy) {
-      urlMapping.enabled = true;
+    // 仅当目录主机命中内置代理映射时才探测连通性；AWS ACM 等无内置代理映射的端点无需额外发 GET /directory
+    let host = "";
+    try {
+      host = new URL(directoryUrl).host;
+    } catch {
+      host = "";
+    }
+    if (!host || !Object.prototype.hasOwnProperty.call(urlMapping.mappings, host)) {
       return urlMapping;
     }
     const isOk = await this.testDirectory(directoryUrl);
@@ -287,7 +297,7 @@ export class AcmeService {
       accountKey: conf.key,
       accountUrl: conf.accountUrl,
       externalAccountBinding: this.eab,
-      backoffAttempts: this.options.maxCheckRetryCount || 6,
+      backoffAttempts: this.getBackoffAttempts(),
       backoffMin: 5000,
       backoffMax: 30 * 1000,
       urlMapping,
@@ -328,18 +338,26 @@ export class AcmeService {
     return client;
   }
 
+  private getBackoffAttempts(): number {
+    const configured = this.options.maxCheckRetryCount || 6;
+    const feature = getSslProviderFeature(this.sslProvider);
+    return feature ? Math.max(configured, feature.minOrderPollAttempts) : configured;
+  }
+
   async getAcmeClientByAccount(account: AcmeAccountInfo): Promise<acme.Client> {
     if (!account?.accountKey || !account?.accountUri) {
       throw new Error("ACME账号信息无效，请重新生成ACME账号");
     }
-    const directoryUrl = account.directoryUrl || acme.getDirectoryUrl({ sslProvider: account.caType, pkType: this.options.privateKeyType });
+    // 配对检查与端点地址校验都必须先于 resolveUrlMapping：后者会探测目录地址
+    checkAccountMatchesSslProvider(this.sslProvider, account.caType);
+    const directoryUrl = this.resolveAccountDirectoryUrl(account);
     const urlMapping = await this.resolveUrlMapping(directoryUrl);
     return new acme.Client({
       sslProvider: account.caType,
       directoryUrl,
       accountKey: account.accountKey,
       accountUrl: account.accountUri,
-      backoffAttempts: this.options.maxCheckRetryCount || 6,
+      backoffAttempts: this.getBackoffAttempts(),
       backoffMin: 5000,
       backoffMax: 30 * 1000,
       urlMapping,
@@ -352,6 +370,19 @@ export class AcmeService {
     });
   }
 
+  /** 账号 JSON 可编辑，每次下单/吊销都须重新校验端点格式并使用去空白后的地址 */
+  private resolveAccountDirectoryUrl(account: AcmeAccountInfo): string {
+    const feature = getSslProviderFeature(account.caType);
+    if (feature?.directoryUrlFromAccount) {
+      const directoryUrl = getValidDirectoryUrl(feature, account.directoryUrl);
+      if (!directoryUrl) {
+        throw new NonRetryableException(`ACME账号的端点地址无效：不是 ${feature.title} ACME 端点格式（应为 ${feature.directoryUrlFormat}），请重新生成 ${feature.title} 的 ACME 账号`);
+      }
+      return directoryUrl;
+    }
+    return account.directoryUrl || acme.getDirectoryUrl({ sslProvider: account.caType, pkType: this.options.privateKeyType });
+  }
+
   /**
    * 获取ACME Directory URL：
    * 优先使用自定义 directoryUrl（自定义ACME）；缺省时使用内置颁发机构端点
@@ -359,6 +390,11 @@ export class AcmeService {
   getDirectoryUrl() {
     if (this.options.directoryUrl) {
       return this.options.directoryUrl;
+    }
+    const feature = getSslProviderFeature(this.sslProvider);
+    if (feature?.directoryUrlFromAccount) {
+      // 端点地址只记录在 ACME 账号上，没有内置端点
+      throw createAccountRequiredError(feature);
     }
     if (this.sslProvider === "custom") {
       throw new Error("自定义ACME需要填写Directory URL");
@@ -579,8 +615,14 @@ export class AcmeService {
     preferredChain?: string;
     acmeAccount?: AcmeAccountInfo;
     reusePrivateKey?: string;
+    /** 预验证：域名已在颁发机构侧完成验证，不创建任何挑战，也不需要 DNS 授权与域名验证配置 */
+    preValidated?: boolean;
   }): Promise<CertInfo> {
-    const { email, csrInfo, dnsProvider, domainsVerifyPlan, profile, preferredChain, acmeAccount } = options;
+    const { email, csrInfo, dnsProvider, domainsVerifyPlan, profile, preferredChain, acmeAccount, preValidated } = options;
+    const sslProviderFeature = getSslProviderFeature(this.sslProvider);
+    if (preValidated && !sslProviderFeature?.preValidated) {
+      throw new NonRetryableException("预验证仅适用于 AWS ACM");
+    }
     const client: acme.Client = acmeAccount ? await this.getAcmeClientByAccount(acmeAccount) : await this.getAcmeClient(email);
 
     let domains = options.domains;
@@ -601,7 +643,7 @@ export class AcmeService {
       this.logger.info("复用上次证书私钥，保持证书公钥不变");
     }
 
-    if (dnsProvider == null && domainsVerifyPlan == null) {
+    if (!preValidated && dnsProvider == null && domainsVerifyPlan == null) {
       throw new Error("dnsProvider 、 domainsVerifyPlan不能都为空");
     }
 
@@ -611,7 +653,7 @@ export class AcmeService {
     };
     /* 自动申请证书 */
     try {
-      const crt = await client.auto({
+      const autoOptions: ClientAutoOptions = {
         csr,
         email: email,
         termsOfServiceAgreed: true,
@@ -630,7 +672,13 @@ export class AcmeService {
         preferredChain,
         waitDnsDiffuseTime: this.options.waitDnsDiffuseTime,
         dnsServers: this.options.dnsServers,
-      });
+      };
+      if (preValidated) {
+        // 有任何授权不是 valid 就立即失败，不创建挑战；提交签发被限流时在同一订单上有限重试
+        autoOptions.requireValidAuthorizations = true;
+        autoOptions.finalizeRateLimitRetry = sslProviderFeature.finalizeRateLimitRetry;
+      }
+      const crt = await client.auto(autoOptions);
 
       const crtString = crt.toString();
       const cert: CertInfo = {
@@ -644,6 +692,9 @@ export class AcmeService {
       this.logger.info("证书申请成功");
       return cert;
     } catch (e) {
+      if (preValidated) {
+        throw this.wrapPreValidatedError(e, sslProviderFeature, [options.domains].flat());
+      }
       const message = e?.message;
       const REDUNDANT_WILDCARD_DOMAIN_ERROR = "redundant with a wildcard domain in the same request";
       if (message != null && message.indexOf(REDUNDANT_WILDCARD_DOMAIN_ERROR) >= 0) {
@@ -651,6 +702,35 @@ export class AcmeService {
       }
       throw e;
     }
+  }
+
+  /** 预验证失败包装为不可重试异常，附状态码/问题类型与排查引导；用户取消原样抛出 */
+  private wrapPreValidatedError(e: any, feature: SslProviderFeature, requestedDomains: string[]) {
+    if (e?.name === "CancelError") {
+      return e;
+    }
+    const domains = e?.name === "AuthorizationNotValidError" && Array.isArray(e.domains) ? e.domains : requestedDomains;
+    let reason = e?.message || String(e);
+    let status: number | undefined;
+    let problemType: string | undefined = e?.type;
+    if (e?.name === "AcmeApiError") {
+      status = e.status;
+    } else if (e?.name !== "FinalizeRateLimitedError" && typeof e?.status === "number" && e?.response?.data) {
+      const problem = e.response.data.error || e.response.data;
+      status = e.status;
+      problemType = problem.type;
+      if (problem.detail) {
+        reason = problem.detail;
+      }
+    }
+    const parts: string[] = [];
+    if (status) parts.push(`HTTP ${status}`);
+    if (problemType && !reason.includes(problemType)) parts.push(problemType);
+    if (parts.length > 0) {
+      reason = `${reason}（${parts.join("，")}）`;
+    }
+    const guidance = problemType === ACME_BAD_CSR_ERROR_TYPE ? feature.csrRejectedGuidance : feature.failureGuidance;
+    return new NonRetryableException([`${feature.title} 证书申请失败，涉及域名：${domains.join(", ")}`, `原因：${reason}`, "", guidance].join("\n"));
   }
 
   /**
@@ -670,6 +750,11 @@ export class AcmeService {
       await client.revokeCertificate(cert.crt);
       this.logger.info("证书吊销成功（ACME账号方式）");
       return;
+    }
+    const feature = getSslProviderFeature(this.sslProvider);
+    if (feature?.directoryUrlFromAccount) {
+      // 端点地址只记录在 ACME 账号上，不支持证书私钥方式吊销；判断放在「证书私钥为空」之前，给出准确原因
+      throw createAccountRequiredError(feature);
     }
     // 方式二：使用证书私钥签名
     if (!cert.key) {
