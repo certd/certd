@@ -37,6 +37,7 @@ export type CustomAcmeProviderForm = {
   strictResourceOrigin?: boolean;
   maxRedirects?: number;
   allowPrivateNetworks?: boolean;
+  supportsSm2?: boolean;
 };
 
 const props = defineProps<{
@@ -147,6 +148,15 @@ function buildColumns(editing: CustomAcmeProviderForm | null) {
         component: { name: "a-switch", vModel: "checked" },
       },
     },
+    supportsSm2: {
+      title: t("certd.sys.settings.customAcmeSupportsSm2"),
+      form: {
+        show: hideForLocked,
+        value: false,
+        helper: t("certd.sys.settings.customAcmeSupportsSm2Helper"),
+        component: { name: "a-switch", vModel: "checked" },
+      },
+    },
   };
 }
 
@@ -185,8 +195,9 @@ async function openEditor(index?: number) {
           strictResourceOrigin: editing.strictResourceOrigin ?? false,
           maxRedirects: editing.maxRedirects ?? 21,
           allowPrivateNetworks: editing.allowPrivateNetworks ?? false,
+          supportsSm2: editing.supportsSm2 ?? false,
         }
-      : { needEAB: false, strictResourceOrigin: false, maxRedirects: 21, allowPrivateNetworks: false },
+      : { needEAB: false, strictResourceOrigin: false, maxRedirects: 21, allowPrivateNetworks: false, supportsSm2: false },
     onSubmit: async (form: any) => {
       // 内置/同步条目：仅更新反向代理地址，其他字段（含 localCaId/enabled）保留
       if (isLocked) {
@@ -216,6 +227,7 @@ async function openEditor(index?: number) {
         strictResourceOrigin: form.strictResourceOrigin === true,
         maxRedirects: Number(form.maxRedirects ?? 21),
         allowPrivateNetworks: form.allowPrivateNetworks === true,
+        supportsSm2: form.supportsSm2 === true,
         builtIn: false,
       };
       if (editing) {

@@ -44,6 +44,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       body: () => <a-alert type="warning" show-icon message={t("certd.localCa.generateWarning")} description={t("certd.localCa.generateWarningDesc")} class="mb-4" />,
       initialForm: {
         exportDisabled: false,
+        generateGmKey: false,
         keyType: "rsa2048",
         validityYears: 10,
         usage: "server",
@@ -103,9 +104,24 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
               { label: "RSA 4096", value: "rsa4096" },
               { label: "ECDSA P-256", value: "ecdsa256" },
               { label: "ECDSA P-384", value: "ecdsa384" },
+              { label: "SM2（国密）", value: "sm2" },
             ],
           }),
           form: { required: true, col: { span: 12 } },
+        },
+        generateGmKey: {
+          title: t("certd.localCa.fields.generateGmKey"),
+          type: "dict-switch",
+          dict: dict({
+            data: [
+              { label: t("certd.localCa.generateGmKeyYes"), value: true, color: "blue" },
+              { label: t("certd.localCa.generateGmKeyNo"), value: false, color: "default" },
+            ],
+          }),
+          form: {
+            col: { span: 12 },
+            helper: t("certd.localCa.fields.generateGmKeyHelper"),
+          },
         },
         validityYears: {
           title: t("certd.localCa.fields.validityYears"),
@@ -187,6 +203,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
                 L: form.subjectL,
               },
               keyType: form.keyType,
+              generateGmKey: form.generateGmKey === true,
               validityYears: form.validityYears,
               usage: form.usage,
               allowedDomains: parseAllowedDomains(form.allowedDomains),
@@ -211,6 +228,24 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
         }
       },
     });
+  }
+
+  async function openGmKey(row: any) {
+    if (row?.caType !== "root") {
+      return;
+    }
+    const doGenerate = async () => {
+      try {
+        await localCaApi.GenerateGmKey({ id: row.id, projectId: row.projectId });
+        notification.success({ message: t("certd.localCa.generateGmKeySuccess") });
+        await crudExpose.doRefresh();
+      } catch (e: any) {
+        notification.error({ message: String(e?.message || e) });
+        throw e;
+      }
+    };
+    const verified = await openStepUp(t("certd.localCa.generateGmKeyTitle"), t("certd.localCa.generateGmKeyStepUp"), doGenerate);
+    return verified;
   }
 
   async function openIntermediate(root: any) {
@@ -272,6 +307,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
               { label: "RSA 4096", value: "rsa4096" },
               { label: "ECDSA P-256", value: "ecdsa256" },
               { label: "ECDSA P-384", value: "ecdsa384" },
+              { label: "SM2（国密）", value: "sm2" },
             ],
           }),
           form: { required: true, col: { span: 12 } },
@@ -826,6 +862,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
       rsa4096: "RSA 4096",
       ecdsa256: "ECDSA P-256",
       ecdsa384: "ECDSA P-384",
+      sm2: "SM2（国密）",
     };
     let allowedDomains = t("certd.localCa.unlimited");
     try {
@@ -1118,6 +1155,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
 
   return {
     openGenerate,
+    openGmKey,
     openIntermediate,
     openCreateEab,
     openEditEab,

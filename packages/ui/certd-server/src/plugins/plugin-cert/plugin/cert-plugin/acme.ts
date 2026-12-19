@@ -2,7 +2,8 @@ import * as acme from "@certd/acme-client";
 import type { Challenge, ClientExternalAccountBindingOptions, UrlMapping } from "@certd/acme-client";
 import { ILogger, utils } from "@certd/basic";
 import { IContext } from "@certd/pipeline";
-import { IDnsProvider, IDomainParser, ISubDomainsGetter } from "@certd/plugin-lib";
+import crypto from "node:crypto";
+import { IDnsProvider, IDomainParser, ISubDomainsGetter, createSm2Auth01Signature, createSm2Csr, createSm2Jwk, generateSm2PrivateKey } from "@certd/plugin-lib";
 import punycode from "punycode.js";
 import { IOssClient } from "../../../plugin-lib/index.js";
 import { NonRetryableException } from "@certd/lib-server";
@@ -33,11 +34,25 @@ export async function createOrderCsr(req: {
     encodingType = privateKeyArr[2];
   }
   if (privateKey == null) {
-    if (type === "ec") {
+    if (type === "sm2") {
+      privateKey = Buffer.from(await generateSm2PrivateKey());
+    } else if (type === "ec") {
       privateKey = await acme.crypto.createPrivateEcdsaKey(`P-${size}` as any, encodingType);
     } else {
       privateKey = await acme.crypto.createPrivateRsaKey(size, encodingType);
     }
+  }
+  if (type === "sm2") {
+    const sm2 = await createSm2Csr({
+      domains: altNames,
+      commonName: req.csrInfo?.commonName,
+      privateKeyPem: privateKey.toString(),
+    });
+    return {
+      key: outputKey || Buffer.from(sm2.privateKeyPem),
+      csr: Buffer.from(sm2.csrPem),
+      reused: !!req.reusePrivateKey,
+    };
   }
   let createCsr: any = acme.crypto.createCsr;
   if (!req.reusePrivateKey && encodingType === "pkcs1") {
@@ -114,9 +129,10 @@ export type CertInfo = {
   jks?: string;
   one?: string;
   p7b?: string;
+  gmDual?: any;
 };
 export type SSLProvider = "letsencrypt" | "google" | "zerossl" | "sslcom" | "letsencrypt_staging" | "custom";
-export type PrivateKeyType = "rsa_1024" | "rsa_2048" | "rsa_3072" | "rsa_4096" | "ec_256" | "ec_384" | "ec_521";
+export type PrivateKeyType = "rsa_1024" | "rsa_2048" | "rsa_3072" | "rsa_4096" | "ec_256" | "ec_384" | "ec_521" | "sm2";
 type AcmeEabOptions = ClientExternalAccountBindingOptions & {
   id?: number;
   accountKey?: string;
@@ -149,6 +165,8 @@ type AcmeServiceOptions = {
   maxRedirects?: number;
   /** 仅受控内网CA开启：允许挑战访问私网/回环地址 */
   allowPrivateNetworks?: boolean;
+  /** 是否使用SM2账号密钥（国密ACME） */
+  sm2AccountKey?: boolean;
 };
 
 export class AcmeService {
@@ -367,6 +385,10 @@ export class AcmeService {
   }
 
   async createNewKey() {
+    if (this.options.sm2AccountKey) {
+      const key = await acme.crypto.createPrivateSm2Key();
+      return key.toString();
+    }
     const key = await acme.crypto.createPrivateKey(2048);
     return key.toString();
   }
@@ -651,6 +673,115 @@ export class AcmeService {
       }
       throw e;
     }
+  }
+
+  /**
+   * 国密双证书 Order 自动编排：标准签名 Order + 加密 Order（auth-01 + KMC 信封）。
+   * 仅适用于支持 SM2 双证书扩展的 ACME 服务端。
+   */
+  async orderDual(options: {
+    email: string;
+    domains: string | string[];
+    dnsProvider?: any;
+    domainsVerifyPlan?: DomainsVerifyPlan;
+    csrInfo?: any;
+    reusePrivateKey?: string;
+  }): Promise<CertInfo> {
+    let domains = options.domains;
+    if (typeof domains === "string") {
+      domains = domains.split(",");
+    }
+    const encodingDomains = domains.map(domain => punycode.toASCII(domain));
+    const signatureKeyPem = options.reusePrivateKey || (await generateSm2PrivateKey());
+    const authKey = createSm2Jwk(signatureKeyPem);
+
+    // 1. 先完成签名证书 Order，服务端会校验签名证书存在且公钥与 authKey 匹配
+    const signatureCert = await this.order({
+      email: options.email,
+      domains: encodingDomains,
+      dnsProvider: options.dnsProvider,
+      domainsVerifyPlan: options.domainsVerifyPlan,
+      csrInfo: options.csrInfo || {},
+      privateKeyType: "sm2",
+      reusePrivateKey: signatureKeyPem,
+    });
+
+    const client: acme.Client = await this.getAcmeClient(options.email);
+    const identifiers = encodingDomains.map(domain => ({
+      type: utils.domain.isIp(domain) ? "ip" : "dns",
+      value: domain,
+    }));
+    const encryptionOrder = await client.createOrder({
+      identifiers,
+      authKey,
+      includeEnvelope: true,
+    });
+
+    const authzs = await client.getAuthorizations(encryptionOrder);
+    const providers: Providers = {
+      dnsProvider: options.dnsProvider,
+      domainsVerifyPlan: options.domainsVerifyPlan,
+    };
+    const accountJwk = (client as any).http.getJwk();
+    const accountThumbprint = crypto.createHash("sha256").update(JSON.stringify(accountJwk)).digest("base64url");
+
+    for (const authz of authzs) {
+      const auth01Challenge = authz.challenges.find((item: any) => item.type === "auth-01");
+      if (auth01Challenge) {
+        const authSignature = await createSm2Auth01Signature({
+          privateKeyPem: signatureKeyPem,
+          challengeUrl: auth01Challenge.url,
+          token: auth01Challenge.token,
+          accountThumbprint,
+        });
+        await client.completeChallenge(auth01Challenge, { authSignature });
+        await client.waitForValidStatus(auth01Challenge, "auth-01");
+        continue;
+      }
+      const created: any = await this.challengeCreateFn(authz, (challenge: any) => client.getChallengeKeyAuthorization(challenge), providers);
+      try {
+        await client.completeChallenge(created.challenge);
+        await client.waitForValidStatus(created.challenge);
+      } finally {
+        await this.challengeRemoveFn(authz, created.challenge, created.keyAuthorization, created.recordReq, created.recordRes, created.dnsProvider, created.httpUploader);
+      }
+    }
+
+    let order = await client.getOrder(encryptionOrder);
+    if (order.status === "ready") {
+      order = await client.finalizeOrder(order, null);
+    }
+    await client.waitForValidStatus(order, "dual-encryption");
+    const latestOrder = await client.getOrder(encryptionOrder);
+    const encryptionCert = await client.getCertificate(latestOrder);
+    const encryptionCertPem = encryptionCert.toString();
+    const envelopeValue = latestOrder.envelope || order.envelope;
+    if (!envelopeValue) {
+      throw new Error("加密证书Order未返回数字信封");
+    }
+    const serialOf = (certPem: string) => {
+      try {
+        return new crypto.X509Certificate(certPem).serialNumber;
+      } catch (e) {
+        return undefined;
+      }
+    };
+    return {
+      ...signatureCert,
+      gmDual: {
+        pairId: latestOrder.url,
+        signature: {
+          crt: signatureCert.crt,
+          key: signatureCert.key,
+          serialNumber: serialOf(signatureCert.crt),
+        },
+        encryption: {
+          crt: encryptionCertPem,
+          serialNumber: serialOf(encryptionCertPem),
+          envelope: envelopeValue,
+        },
+      },
+    };
   }
 
   /**

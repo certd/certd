@@ -170,6 +170,7 @@ const preferredChainMergeScript = (() => {
             "": "Latest Windows Server compatibility",
             "-macalg SHA1 -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES": "Windows Server 2016 compatibility",
             "-nomac -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES": "Windows Server 2008 compatibility",
+            "-keypbe SM4-CBC -certpbe SM4-CBC": "国密SM4（需OpenSSL 3.x支持）",
           },
           helper: "Options for compatibility with different Windows Server versions.",
         },
@@ -345,7 +346,12 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
               // 切换颁发机构后，清空已选择的ACME账号，避免账号与颁发机构不匹配
               let form = scope.form || {};
               form = form.input || form.body || form;
-              form.acmeAccountAccessId = null
+              form.acmeAccountAccessId = null;
+              const event = scope.$event || {};
+              form.sslProviderSupportsSm2 = event.supportsSm2 === true;
+              if (!form.sslProviderSupportsSm2 && form.privateKeyType === "sm2") {
+                form.privateKeyType = "rsa_2048";
+              }
             }
           }
         }
@@ -529,6 +535,25 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     helper: "如无特殊需求，默认即可\n选择RSA 2048 pkcs1可以获得旧版RSA证书",
     maybeNeed: false,
     required: true,
+    mergeScript: `return {
+      component: {
+        options: ctx.compute(({form}) => {
+          const options = [
+            { value: "rsa_1024", label: "RSA 1024" },
+            { value: "rsa_2048", label: "RSA 2048" },
+            { value: "rsa_3072", label: "RSA 3072" },
+            { value: "rsa_4096", label: "RSA 4096" },
+            { value: "rsa_2048_pkcs1", label: "RSA 2048 pkcs1 (旧版)" },
+            { value: "ec_256", label: "EC 256" },
+            { value: "ec_384", label: "EC 384" },
+          ];
+          if (form.sslProviderSupportsSm2 === true) {
+            options.push({ value: "sm2", label: "SM2（国密）" });
+          }
+          return options;
+        }),
+      },
+    }`,
   })
   privateKeyType!: PrivateKeyType;
 
@@ -544,6 +569,21 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     maybeNeed: true,
   })
   reuseKey = false;
+
+  @TaskInput({
+    title: "申请国密双证书",
+    value: false,
+    component: {
+      name: "a-switch",
+      vModel: "checked",
+    },
+    helper: "仅支持国密双证书扩展的ACME颁发机构可用；申请SM2签名证书+加密证书，现有单证书字段仍使用签名证书。",
+    maybeNeed: true,
+    mergeScript: `return {
+      show: ctx.compute(({form}) => form.sslProviderSupportsSm2 === true)
+    }`,
+  })
+  dualCertificate = false;
 
   @TaskInput({
     title: "证书配置",
@@ -672,6 +712,9 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
 
     // 解析当前颁发机构的系统配置（内置 + 自定义），自定义未配置时直接报错
     this.acmeProvider = await this.getAcmeProvider();
+    if (this.privateKeyType === "sm2" && this.acmeProvider?.supportsSm2 !== true) {
+      throw new NonRetryableException("当前证书颁发机构未声明支持国密SM2，请选择支持SM2的颁发机构或使用本地CA直签");
+    }
 
     let eab: EabAccess = null;
     const isNewVersion = this.version === 2 || this.acmeAccountAccessId !== undefined;
@@ -734,6 +777,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       strictResourceOrigin: provider?.strictResourceOrigin ?? builtInProvider,
       maxRedirects: provider?.maxRedirects ?? 21,
       allowPrivateNetworks: provider?.allowPrivateNetworks === true,
+      sm2AccountKey: provider?.supportsSm2 === true,
     });
     return this.acme;
   }
@@ -787,6 +831,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       .map(provider => ({
         value: provider.sslProvider,
         label: provider.builtIn ? provider.title : `${provider.title}（自定义ACME）`,
+        supportsSm2: provider.supportsSm2 === true,
       }));
   }
 
@@ -806,7 +851,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
       this.logger.info("没有找到上次证书私钥，重新生成私钥");
       return undefined;
     }
-    if (!isPrivateKeyCompatible(oldKey, this.privateKeyType)) {
+    if (!(await isPrivateKeyCompatible(oldKey, this.privateKeyType))) {
       this.logger.warn("上次证书私钥算法与当前配置不一致或无法解析，重新生成私钥");
       return undefined;
     }
@@ -892,6 +937,9 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
 
     while (true) {
       try {
+        if (this.dualCertificate) {
+          return await this.acme.orderDual(orderOptions as any);
+        }
         return await this.acme.order(orderOptions);
       } catch (e: any) {
         if (e instanceof NonRetryableException) {

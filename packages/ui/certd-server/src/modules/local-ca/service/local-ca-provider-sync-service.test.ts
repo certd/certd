@@ -77,6 +77,13 @@ describe("LocalCaProviderSyncService", () => {
     assert.equal(entry.directoryUrl, "https://certd.example.com/api/acme/4/directory");
     assert.equal(entry.needEAB, true);
     assert.equal(entry.enabled, true);
+    assert.equal(entry.supportsSm2, false);
+  });
+
+  it("只有 SM2 中间CA同步条目开启 supportsSm2", async () => {
+    const { service, settings } = createService([createCa({ keyType: "sm2" })], []);
+    await service.syncForCa(4);
+    assert.equal(settings.customAcmeProviders[0].supportsSm2, true);
   });
 
   it("内容无变化时不写设置", async () => {

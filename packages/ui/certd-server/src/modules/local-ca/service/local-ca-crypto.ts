@@ -3,13 +3,31 @@ import net from "node:net";
 // @ts-ignore
 import * as x509 from "@peculiar/x509";
 import { ValidateException } from "@certd/lib-server";
+import {
+  createSm2Crl,
+  createSm2Csr,
+  createSm2IntermediateCa,
+  createSm2RootCa,
+  detectSm2PrivateKey,
+  signSm2Csr,
+  verifySm2Csr,
+} from "@certd/plugin-lib";
 import { normalizeDomains, matchAllowedDomains, readCsrDomains } from "../../cert/service/cert-utils.js";
 export { normalizeDomains, matchAllowedDomains, getCsrDomains, verifyCertIssuedBy } from "../../cert/service/cert-utils.js";
 
 const webcrypto = crypto.webcrypto as unknown as Crypto;
 x509.cryptoProvider.set(webcrypto);
 
-export type LocalCaKeyType = "rsa2048" | "rsa3072" | "rsa4096" | "ecdsa256" | "ecdsa384";
+export type LocalCaKeyType = "rsa2048" | "rsa3072" | "rsa4096" | "ecdsa256" | "ecdsa384" | "sm2";
+
+const SUPPORTED_KEY_TYPES: LocalCaKeyType[] = ["rsa2048", "rsa3072", "rsa4096", "ecdsa256", "ecdsa384", "sm2"];
+
+function assertKeyType(keyType: string): LocalCaKeyType {
+  if (!SUPPORTED_KEY_TYPES.includes(keyType as LocalCaKeyType)) {
+    throw new Error(`不支持的密钥类型：${keyType}`);
+  }
+  return keyType as LocalCaKeyType;
+}
 export type LocalCaUsage = "server" | "client" | "both";
 
 export type LocalCaSubject = {
@@ -145,6 +163,10 @@ export function getX509Summary(certPem: string) {
     "1.3.6.1.5.5.7.3.9": "ocspSigning",
   };
   const extKeyUsage = (ekuExt?.usages || []).map((oid: string) => ekuNames[oid] || oid);
+  let signatureAlgorithm = cert.signatureAlgorithm?.hash?.name ? `${cert.signatureAlgorithm.name} (${cert.signatureAlgorithm.hash.name})` : cert.signatureAlgorithm?.name || "";
+  if (signatureAlgorithm === "1.2.156.10197.1.501") {
+    signatureAlgorithm = "SM2-with-SM3";
+  }
   return {
     serialNumber: cert.serialNumber.toUpperCase(),
     subject: cert.subject,
@@ -154,7 +176,7 @@ export function getX509Summary(certPem: string) {
     ca: Boolean(bcExt?.ca),
     keyUsage,
     extKeyUsage,
-    signatureAlgorithm: cert.signatureAlgorithm?.hash?.name ? `${cert.signatureAlgorithm.name} (${cert.signatureAlgorithm.hash.name})` : cert.signatureAlgorithm?.name || "",
+    signatureAlgorithm,
   };
 }
 
@@ -163,6 +185,7 @@ export function keySizeOf(keyType: LocalCaKeyType) {
   if (keyType === "rsa4096") return 4096;
   if (keyType === "ecdsa256") return 256;
   if (keyType === "ecdsa384") return 384;
+  if (keyType === "sm2") return 256;
   return 2048;
 }
 
@@ -176,6 +199,9 @@ function signingAlgorithmOf(keyType: LocalCaKeyType) {
   }
   if (keyType === "ecdsa384") {
     return { name: "ECDSA", hash: "SHA-384" };
+  }
+  if (keyType === "sm2") {
+    return { name: "SM2", hash: "SM3" };
   }
   return { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
 }
@@ -198,7 +224,25 @@ function keyTypeOfPrivateKey(privateKey: crypto.KeyObject): { keyType: LocalCaKe
     }
     throw new Error("仅支持 ECDSA P-256/P-384");
   }
-  throw new Error("仅支持 RSA 或 ECDSA 私钥");
+  throw new Error("仅支持 RSA、ECDSA 或 SM2 私钥");
+}
+
+async function detectKeyTypeOfPrivateKey(privateKeyPem: string): Promise<{ keyType: LocalCaKeyType; keySize: number }> {
+  // 部分 Node/OpenSSL 组合会把 SM2 私钥识别为 EC 或空类型，必须优先按 SM2 OID 判断
+  let isSm2 = false;
+  try {
+    isSm2 = await detectSm2PrivateKey(privateKeyPem);
+  } catch (e) {
+    // OpenSSL 不可用时继续按 Node 密钥类型判断，避免影响 RSA/ECDSA 导入
+  }
+  if (isSm2) {
+    return { keyType: "sm2", keySize: 256 };
+  }
+  const privateKey = crypto.createPrivateKey(privateKeyPem);
+  if (privateKey.asymmetricKeyType) {
+    return keyTypeOfPrivateKey(privateKey);
+  }
+  throw new Error("仅支持 RSA、ECDSA 或 SM2 私钥");
 }
 
 export function sha256Hex(text: string) {
@@ -353,6 +397,9 @@ async function generateKeyPair(keyType: LocalCaKeyType) {
 
 async function importSigningKey(privateKeyPem: string) {
   const privateKey = crypto.createPrivateKey(privateKeyPem);
+  if (!privateKey.asymmetricKeyType && (await detectSm2PrivateKey(privateKeyPem))) {
+    throw new Error("SM2私钥必须使用国密签名路径");
+  }
   const { keyType } = keyTypeOfPrivateKey(privateKey);
   const keyDer = x509.PemConverter.decodeFirst(privateKeyPem);
   if (isEcKeyType(keyType)) {
@@ -376,13 +423,35 @@ export async function createRootCa(req: { subject: LocalCaSubject; keyType: Loca
     throw new Error("CA名称(CN)不能为空");
   }
   const validityYears = Math.max(1, Math.min(20, req.validityYears || 10));
-  const keyType = req.keyType || "rsa2048";
-  const { keys, privateKeyPem, keySize, signingAlgorithm } = await generateKeyPair(keyType);
+  const keyType = assertKeyType(req.keyType || "rsa2048");
   const notBefore = req.notBefore != null ? new Date(req.notBefore) : new Date(Date.now() - 5 * 60 * 1000);
   const notAfter = req.notAfter != null ? new Date(req.notAfter) : new Date(notBefore.getTime() + validityYears * 365 * 24 * 3600 * 1000);
   if (notAfter.getTime() <= notBefore.getTime()) {
     throw new Error("CA失效时间必须晚于生效时间");
   }
+  if (keyType === "sm2") {
+    const cert = await createSm2RootCa({
+      subject: req.subject,
+      serialNumber: randomSerialHex(),
+      notBefore: notBefore.getTime(),
+      notAfter: notAfter.getTime(),
+      pathLength: 1,
+    });
+    return {
+      certPem: normalizePem(cert.certPem),
+      privateKeyPem: normalizePem(cert.privateKeyPem),
+      keySize: 256,
+      keyType,
+      subject: req.subject,
+      subjectCn: req.subject.CN,
+      fingerprintSha256: fingerprintOf(cert.certPem),
+      notBefore: notBefore.getTime(),
+      notAfter: notAfter.getTime(),
+      pathLength: 1,
+      serialNumber: getCertSerialNumber(cert.certPem),
+    };
+  }
+  const { keys, privateKeyPem, keySize, signingAlgorithm } = await generateKeyPair(keyType);
   const name = buildName(req.subject);
   const cert = await x509.X509CertificateGenerator.createSelfSigned(
     {
@@ -495,8 +564,8 @@ export async function createIntermediateCa(req: {
   if (constraints.pathLength === 0) {
     throw new Error("上级根CA的pathlen=0，不能签发中间CA；请新建一个pathlen>=1的根CA");
   }
-  const keyType = req.keyType || "rsa2048";
-  const { keys, privateKeyPem, keySize } = await generateKeyPair(keyType);
+  const rootIsSm2 = await detectSm2PrivateKey(req.rootPrivateKeyPem);
+  const keyType = assertKeyType(req.keyType || (rootIsSm2 ? "sm2" : "rsa2048"));
   const now = Date.now();
   const notBefore = req.notBefore != null ? new Date(req.notBefore) : new Date(now - 5 * 60 * 1000);
   if (notBefore.getTime() < rootCert.notBefore.getTime() - 5 * 60 * 1000) {
@@ -512,6 +581,34 @@ export async function createIntermediateCa(req: {
   if (notAfter.getTime() <= notBefore.getTime()) {
     throw new Error("上级CA剩余有效期不足，无法签发中间CA");
   }
+  if (keyType === "sm2" || rootIsSm2) {
+    if (!rootIsSm2 || keyType !== "sm2") {
+      throw new Error("当前仅支持 SM2 CA 签发 SM2 中间CA");
+    }
+    const cert = await createSm2IntermediateCa({
+      rootCertPem: req.rootCertPem,
+      rootPrivateKeyPem: req.rootPrivateKeyPem,
+      subject: req.subject,
+      serialNumber: randomSerialHex(),
+      notBefore: notBefore.getTime(),
+      notAfter: notAfter.getTime(),
+      crlDistributionPoint: req.crlDistributionPoint,
+    });
+    return {
+      certPem: normalizePem(cert.certPem),
+      privateKeyPem: normalizePem(cert.privateKeyPem),
+      keySize: 256,
+      keyType: "sm2",
+      subject: req.subject,
+      subjectCn: req.subject.CN,
+      fingerprintSha256: fingerprintOf(cert.certPem),
+      notBefore: notBefore.getTime(),
+      notAfter: notAfter.getTime(),
+      pathLength: 0,
+      serialNumber: getCertSerialNumber(cert.certPem),
+    };
+  }
+  const { keys, privateKeyPem, keySize } = await generateKeyPair(keyType);
   const { signingKey, signingAlgorithm } = await importSigningKey(req.rootPrivateKeyPem);
   const cert = await x509.X509CertificateGenerator.create(
     {
@@ -586,7 +683,7 @@ export async function validateImportedRootCa(req: { certPem: string; privateKeyP
   } catch (e: any) {
     throw new Error(`CA证书验签失败：${e.message}`);
   }
-  const { keyType, keySize } = keyTypeOfPrivateKey(privateKey);
+  const { keyType, keySize } = await detectKeyTypeOfPrivateKey(privateKeyPem);
   if (!cert.checkPrivateKey(privateKey)) {
     throw new Error("CA私钥与CA证书不匹配");
   }
@@ -727,7 +824,7 @@ export async function validateImportedIntermediateCa(req: { certPem: string; pri
       throw new Error("中间CA使用了外部CRL地址，无法校验其可用性；如确认继续，请确认后重试");
     }
   }
-  const { keyType, keySize } = keyTypeOfPrivateKey(privateKey);
+  const { keyType, keySize } = await detectKeyTypeOfPrivateKey(privateKeyPem);
   const x509Cert = new x509.X509Certificate(certPem);
   const subject = nameToSubject(x509Cert.subjectName);
   if (!subject.CN) {
@@ -752,7 +849,20 @@ export async function validateImportedIntermediateCa(req: { certPem: string; pri
 
 export async function createCsr(req: { domains: string[]; keyType: LocalCaKeyType; usage?: LocalCaUsage }): Promise<CreateCsrResult> {
   const domains = normalizeDomains(req.domains);
-  const { keys, privateKeyPem, keySize, signingAlgorithm } = await generateKeyPair(req.keyType || "rsa2048");
+  const keyType = assertKeyType(req.keyType || "rsa2048");
+  if (keyType === "sm2") {
+    const cn = domains[0];
+    const result = await createSm2Csr({
+      domains,
+      commonName: cn.length <= 64 ? cn : undefined,
+    });
+    return {
+      csrPem: normalizePem(result.csrPem),
+      privateKeyPem: normalizePem(result.privateKeyPem),
+      keySize: 256,
+    };
+  }
+  const { keys, privateKeyPem, keySize, signingAlgorithm } = await generateKeyPair(keyType);
   // CN最长64字符；超长域名不能截断后写入CN，否则会与SAN不一致并被签发校验拒绝
   const cn = domains[0];
   const name = cn.length <= 64 ? new x509.Name([{ CN: [cn] }] as any) : new x509.Name([]);
@@ -802,6 +912,7 @@ export async function signCsr(req: {
   maxValidityDays?: number;
   allowedDomains?: string[];
   usage?: LocalCaUsage;
+  keyUsage?: string;
   crlDistributionPoint?: string;
   /** 私有CA完全可自定义起止时间（支持backdate模拟历史证书） */
   notBefore?: number;
@@ -819,6 +930,74 @@ export async function signCsr(req: {
     csr = new x509.Pkcs10CertificateRequest(req.csrPem);
   } catch (e: any) {
     throw new Error(`CSR解析失败：${e.message}`);
+  }
+  const csrIsSm2 = (csr as any).signatureAlgorithm?.name === "1.2.156.10197.1.501";
+  const caIsSm2 = await detectSm2PrivateKey(req.caPrivateKeyPem);
+  if (csrIsSm2 || caIsSm2) {
+    if (!csrIsSm2 || !caIsSm2) {
+      throw new Error("当前仅支持 SM2 CA 与 SM2 CSR 组合");
+    }
+    if (!(await verifySm2Csr(req.csrPem))) {
+      throw new Error("CSR签名验证失败");
+    }
+    const domains = readCsrDomains(csr);
+    const csrCn = csr.subjectName.getField("CN")[0];
+    if (csrCn) {
+      const normalizedCn = String(csrCn).trim().toLowerCase().replace(/\.$/, "");
+      const normalizedDomains = domains.map(domain => String(domain).trim().toLowerCase().replace(/\.$/, ""));
+      if (!normalizedDomains.includes(normalizedCn)) {
+        throw new Error("CSR Subject CN 不在 SAN 域名范围内");
+      }
+    }
+    matchAllowedDomains(domains, req.allowedDomains);
+    const requestedDays = Math.max(1, Math.floor(req.validityDays || 90));
+    const maxDays = req.maxValidityDays && req.maxValidityDays > 0 ? req.maxValidityDays : requestedDays;
+    const days = Math.min(requestedDays, maxDays);
+    const defaultStart = new Date(now - 5 * 60 * 1000);
+    const caLimit = caCert.notAfter.getTime() - 7 * 24 * 3600 * 1000;
+    const defaultEnd = new Date(Math.min(now + days * 24 * 3600 * 1000, caLimit));
+    let notBefore = defaultStart;
+    let notAfter = defaultEnd;
+    const customStart = req.notBefore != null ? Number(req.notBefore) : NaN;
+    const customEnd = req.notAfter != null ? Number(req.notAfter) : NaN;
+    const customValid =
+      Number.isFinite(customStart) &&
+      Number.isFinite(customEnd) &&
+      customStart <= now &&
+      customStart >= caCert.notBefore.getTime() - 5 * 60 * 1000 &&
+      customEnd > customStart &&
+      customEnd <= caCert.notAfter.getTime() &&
+      customEnd - customStart <= maxDays * 24 * 3600 * 1000;
+    if (customValid) {
+      notBefore = new Date(customStart);
+      notAfter = new Date(Math.min(customEnd, caLimit));
+    }
+    if (notAfter.getTime() <= notBefore.getTime()) {
+      throw new Error("CA证书剩余有效期不足，无法签发");
+    }
+    const serialNumber = randomSerialHex();
+    const signed = await signSm2Csr({
+      caCertPem,
+      caPrivateKeyPem: req.caPrivateKeyPem,
+      csrPem: req.csrPem,
+      serialNumber,
+      notBefore: notBefore.getTime(),
+      notAfter: notAfter.getTime(),
+      subjectCn: csrCn ? String(csrCn) : undefined,
+      domains,
+      usage: req.usage || "server",
+      keyUsage: req.keyUsage,
+      crlDistributionPoint: req.crlDistributionPoint,
+    });
+    const certPem = normalizePem(signed.certPem);
+    return {
+      certPem,
+      chainPem: caCertPem,
+      fullchainPem: `${certPem.trim()}\n${caCertPem.trim()}\n`,
+      serialNumber,
+      notBefore: notBefore.getTime(),
+      notAfter: notAfter.getTime(),
+    };
   }
   if (!(await csr.verify(webcrypto))) {
     throw new Error("CSR签名验证失败");
@@ -958,6 +1137,15 @@ export async function issueLeafCertificate(req: {
 export async function createCrl(req: { caCertPem: string; caPrivateKeyPem: string; entries: CrlEntryInput[]; nextUpdateDays?: number; crlNumber?: number }): Promise<CrlResult> {
   const caCertPem = normalizePem(req.caCertPem);
   const caCert = new x509.X509Certificate(caCertPem);
+  if (await detectSm2PrivateKey(req.caPrivateKeyPem)) {
+    return await createSm2Crl({
+      caCertPem,
+      caPrivateKeyPem: req.caPrivateKeyPem,
+      entries: req.entries,
+      crlNumber: req.crlNumber,
+      nextUpdateDays: req.nextUpdateDays,
+    });
+  }
   const { signingKey, signingAlgorithm } = await importSigningKey(req.caPrivateKeyPem);
   const thisUpdate = new Date(Date.now() - 5 * 60 * 1000);
   const nextUpdateDays = Math.max(1, Math.min(365, req.nextUpdateDays || 7));

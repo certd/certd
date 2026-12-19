@@ -1,6 +1,6 @@
 import crypto, { KeyObject, X509Certificate } from "node:crypto";
 import dns from "node:dns/promises";
-import { createCustomResolver } from "@certd/acme-client";
+import { createCustomResolver, sm2JwkToPublicKeyPem } from "@certd/acme-client";
 import net from "node:net";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
@@ -9,6 +9,7 @@ import { In, LessThan, MoreThan, Not, Repository } from "typeorm";
 import type { AcmeIssuerBackend } from "../acme-issuer-backend.js";
 import type { AcmeIssuedCertificateStore } from "../acme-issued-certificate-store.js";
 import { getCsrDomains, matchAllowedDomains, normalizeDomains, verifyCertIssuedBy } from "../../cert/service/cert-utils.js";
+import { buildSm2Auth01Message, getGmKmcProvider, verifySm2Data } from "@certd/plugin-lib";
 import { AcmeAccountEntity, AcmeAuthzEntity, AcmeChallengeEntity, AcmeEabEntity, AcmeOrderEntity } from "../entity/acme-server.js";
 import { AcmeProblem, assertJwkStrength, base64urlDecode, decodeJws, jwkThumbprint, randomId, sha256Base64Url, verifyJwsSignature } from "../protocol/acme-jws.js";
 import { DEFAULT_INTRANET_RULES, matchIpAllowlist, matchesIpRule, resolveClientIp } from "../protocol/acme-access.js";
@@ -43,7 +44,11 @@ export function sanitizePublicJwk(jwk: any) {
     }
     result[field] = jwk[field];
   }
-  // 校验公钥可解析且满足强度/曲线下限（RSA>=2048，EC仅P-256/P-384），避免弱密钥注册为账户
+  // 校验公钥可解析且满足强度/曲线下限（RSA>=2048，EC仅P-256/P-384/SM2），避免弱密钥注册为账户
+  if (result.kty === "EC" && result.crv === "sm2p256v1") {
+    assertJwkStrength(result);
+    return result;
+  }
   let key: KeyObject;
   try {
     key = crypto.createPublicKey({ key: result, format: "jwk" });
@@ -76,6 +81,9 @@ export class AcmeServerService {
 
   @Config("koa")
   koaConfig: any;
+
+  /** 可注入生产 KMC Provider；默认使用 plugin-lib 的 provider 注册表 */
+  gmKmcProvider?: any;
 
   @Inject("acmeIssuedCertificateStore")
   certificateStore: AcmeIssuedCertificateStore;
@@ -251,6 +259,40 @@ export class AcmeServerService {
       const expiresTime = now + ORDER_TTL;
       const authzIds: string[] = [];
 
+      const authKey = payload.authKey;
+      if (authKey != null) {
+        if (authKey.kty !== "EC" || authKey.crv !== "sm2p256v1" || !authKey.x || !authKey.y) {
+          throw new AcmeProblem("malformed", "authKey必须是sm2p256v1 JWK");
+        }
+        const authz = authzRepo.create({
+          id: randomId(),
+          caId,
+          orderId,
+          accountId: account.id,
+          identifierType: identifiers[0].type,
+          identifierValue: identifiers[0].value.startsWith("*.") ? identifiers[0].value.slice(2) : identifiers[0].value,
+          wildcard: false,
+          status: directIssue ? "valid" : "pending",
+          expiresTime,
+        });
+        await authzRepo.save(authz);
+        authzIds.push(authz.id);
+        const token = crypto.randomBytes(32).toString("base64url");
+        const challenge = challengeRepo.create({
+          id: randomId(),
+          caId,
+          orderId,
+          authzId: authz.id,
+          accountId: account.id,
+          type: "auth-01",
+          token,
+          keyAuthorization: JSON.stringify(authKey),
+          status: directIssue ? "valid" : "pending",
+          validatedTime: directIssue ? now : null,
+        });
+        await challengeRepo.save(challenge);
+      }
+
       for (const identifier of identifiers) {
         const wildcard = identifier.type === "dns" && identifier.value.startsWith("*.");
         const authzValue = wildcard ? identifier.value.slice(2) : identifier.value;
@@ -297,6 +339,7 @@ export class AcmeServerService {
           authzIds: JSON.stringify(authzIds),
           expiresTime,
           directIssue,
+          includeEnvelope: payload.includeEnvelope === true,
         })
       );
     });
@@ -343,6 +386,34 @@ export class AcmeServerService {
     return this.toChallenge(latest, await this.baseUrl(caId));
   }
 
+  private async assertEncryptionSignatureCertReady(txOrderRepo: any, caId: number, account: AcmeAccountEntity, order: AcmeOrderEntity, authKey: any) {
+    const orders = await txOrderRepo.find({ where: { caId, accountId: account.id, status: "valid" } });
+    const expectedIdentifiers = JSON.stringify(JSON.parse(order.identifiers).map((item: any) => `${item.type}:${item.value}`).sort());
+    const authPublicDer = crypto.createPublicKey(sm2JwkToPublicKeyPem(authKey)).export({ type: "spki", format: "der" });
+    for (const candidate of orders || []) {
+      if (candidate.id === order.id || !candidate.certPem) {
+        continue;
+      }
+      const candidateIdentifiers = JSON.stringify(JSON.parse(candidate.identifiers).map((item: any) => `${item.type}:${item.value}`).sort());
+      if (candidateIdentifiers !== expectedIdentifiers) {
+        continue;
+      }
+      try {
+        const cert = new X509Certificate(candidate.certPem);
+        if (new Date(cert.validTo).getTime() <= Date.now()) {
+          continue;
+        }
+        const certPublicDer = cert.publicKey.export({ type: "spki", format: "der" });
+        if (Buffer.compare(certPublicDer, authPublicDer) === 0) {
+          return candidate;
+        }
+      } catch (e) {
+        // ignore invalid historical certs
+      }
+    }
+    throw new AcmeProblem("signingCertRequired", "加密证书Order要求先完成同账户、同域名的有效签名证书Order", 403);
+  }
+
   async finalizeOrder(ctx: any, caId: number, orderId: string, body: any) {
     // CA可用性/ACME总开关由 verifyAccount 内的 getAcmeCa 统一校验，避免事务外再读CA造成归属歧义
     const { account } = await this.verifyAccount(ctx, caId, body);
@@ -356,18 +427,25 @@ export class AcmeServerService {
     }
     const jws = decodeJws(body);
     const csrValue = jws.payload?.csr;
-    if (typeof csrValue !== "string") {
+    const auth01Challenge = await this.challengeRepository.findOne({ where: { orderId, caId, type: "auth-01" } });
+    const isEncryptionOrder = !!auth01Challenge && (csrValue == null || csrValue === "");
+    if (!isEncryptionOrder && typeof csrValue !== "string") {
       throw new AcmeProblem("badCSR", "缺少CSR");
     }
     let csrPem: string;
-    let csrDomains: string[];
-    try {
-      csrPem = toPemCsr(base64urlDecode(csrValue));
-      csrDomains = getCsrDomains(csrPem);
-    } catch (e: any) {
-      throw new AcmeProblem("badCSR", `CSR解析失败：${e.message}`);
+    let csrDomains: string[] = [];
+    if (!isEncryptionOrder) {
+      try {
+        csrPem = toPemCsr(base64urlDecode(csrValue));
+        csrDomains = getCsrDomains(csrPem);
+      } catch (e: any) {
+        throw new AcmeProblem("badCSR", `CSR解析失败：${e.message}`);
+      }
     }
     const checkCsrDomains = (order: AcmeOrderEntity) => {
+      if (isEncryptionOrder) {
+        return;
+      }
       const orderIdentifiers = JSON.parse(order.identifiers).map((item: any) => item.value);
       const expected = normalizeDomains(orderIdentifiers).sort();
       const actual = normalizeDomains(csrDomains).sort();
@@ -429,8 +507,23 @@ export class AcmeServerService {
       }
 
       let signed;
+      let envelope: any = null;
       try {
-        signed = await this.issuer.signCsrForAcme(freshCa.id, csrPem, freshConfig.validityDays, tx);
+        if (isEncryptionOrder) {
+          const authKey = JSON.parse(auth01Challenge!.keyAuthorization);
+          await this.assertEncryptionSignatureCertReady(orderRepository, caId, account, order, authKey);
+          const recipientPublicKeyPem = sm2JwkToPublicKeyPem(authKey);
+          const kmc = this.gmKmcProvider || getGmKmcProvider();
+          const domains = JSON.parse(order.identifiers).map((item: any) => item.value);
+          const encryptionKey = await kmc.generateEncryptionKey({ domains, commonName: domains[0] });
+          csrPem = encryptionKey.csrPem;
+          signed = await this.issuer.signCsrForAcme(freshCa.id, csrPem, freshConfig.validityDays, tx, "keyEncipherment,dataEncipherment,keyAgreement");
+          if (order.includeEnvelope === true) {
+            envelope = await kmc.createEnvelope({ privateKeyPem: encryptionKey.privateKeyPem, recipientPublicKeyPem });
+          }
+        } else {
+          signed = await this.issuer.signCsrForAcme(freshCa.id, csrPem, freshConfig.validityDays, tx);
+        }
       } catch (e: any) {
         logger.warn(`[acme] finalize signing failed ca=${freshCa.id} order=${order.id} account=${account.id}: ${e?.message || e}`);
         throw new AcmeProblem("serverInternal", `证书签发失败：${e.message}`, 500);
@@ -439,6 +532,9 @@ export class AcmeServerService {
       order.csr = csrPem;
       order.certPem = signed.fullchainPem;
       order.serialNumber = signed.serialNumber;
+      if (envelope) {
+        order.envelope = JSON.stringify(envelope);
+      }
       order.updateTime = new Date();
       await orderRepository.save(order);
       // 证书归属与签名CA保持一致：轮换期间事务外CA可能与事务内 freshCa 不同，必须用实际签发CA(freshCa.id)
@@ -871,7 +967,7 @@ export class AcmeServerService {
     challenge.updateTime = new Date();
     await this.challengeRepository.save(challenge);
     try {
-      await this.performValidation(challenge, authz, ca.dnsServer);
+      await this.performValidation(challenge, authz, ca.dnsServer, payload);
       challenge.status = "valid";
       challenge.validatedTime = Date.now();
       authz.status = "valid";
@@ -890,7 +986,26 @@ export class AcmeServerService {
     await this.refreshOrderStatus(ca, authz.orderId);
   }
 
-  private async performValidation(challenge: AcmeChallengeEntity, authz: AcmeAuthzEntity, dnsServer?: string | null) {
+  private async performValidation(challenge: AcmeChallengeEntity, authz: AcmeAuthzEntity, dnsServer?: string | null, payload?: any) {
+    if (challenge.type === "auth-01") {
+      const authKey = JSON.parse(challenge.keyAuthorization);
+      const signatureValue = payload?.authSignature;
+      if (typeof signatureValue !== "string") {
+        throw new Error("auth-01缺少authSignature");
+      }
+      const account = await this.accountRepository.findOne({ where: { id: challenge.accountId, caId: challenge.caId } });
+      if (!account) {
+        throw new Error("auth-01账户不存在");
+      }
+      const challengeUrl = `${await this.baseUrl(challenge.caId)}/challenge/${challenge.id}`;
+      const message = buildSm2Auth01Message({ challengeUrl, token: challenge.token, accountThumbprint: account.thumbprint });
+      const publicKeyPem = sm2JwkToPublicKeyPem(authKey);
+      const verified = await verifySm2Data({ publicKeyPem, data: message, signature: base64urlDecode(signatureValue) });
+      if (!verified) {
+        throw new Error("auth-01签名验证失败");
+      }
+      return;
+    }
     if (challenge.type === "dns-01") {
       const expected = sha256Base64Url(challenge.keyAuthorization);
       let records: string[][];
@@ -967,6 +1082,7 @@ export class AcmeServerService {
       authorizations: authzIds.map((id: string) => `${base}/authz/${id}`),
       finalize: `${base}/finalize/${order.id}`,
       ...(order.certPem ? { certificate: `${base}/cert/${order.id}` } : {}),
+      ...(order.includeEnvelope === true && order.envelope ? { envelope: order.envelope } : {}),
     };
   }
 

@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { AcmeServerService, sanitizePublicJwk } from "./acme-server-service.js";
 import { base64urlEncode, jwkThumbprint, verifyJwsSignature } from "../protocol/acme-jws.js";
+import { createSm2Jwk, generateSm2PrivateKey, signSm2Data } from "@certd/plugin-lib";
+import { derToRawSm2Signature } from "@certd/acme-client";
 
 function createJwsBody(header: any, payload: any = null) {
   return {
@@ -41,6 +43,13 @@ describe("AcmeServerService account JWK", () => {
     assert.equal((sanitizePublicJwk(p384) as any).crv, "P-384");
   });
 
+  it("接受 SM2 JWK，拒绝无效坐标", async () => {
+    const privateKeyPem = await generateSm2PrivateKey();
+    const jwk = createSm2Jwk(privateKeyPem);
+    assert.deepEqual(sanitizePublicJwk({ ...jwk, use: "sig" }), jwk);
+    assert.throws(() => sanitizePublicJwk({ ...jwk, x: "bad" }), /SM2 JWK公钥坐标必须为32字节/);
+  });
+
   it("拒绝弱密钥：RSA<2048、EC P-521、OKP", () => {
     assert.throws(
       () => sanitizePublicJwk(rsaJwk(1024)),
@@ -69,6 +78,25 @@ describe("AcmeServerService JWS签名算法与曲线约束", () => {
       signature,
     } as any;
   }
+
+  it("SM2-with-SM3 JWS 可通过验签，篡改签名失败", async () => {
+    const privateKeyPem = await generateSm2PrivateKey();
+    const jwk = createSm2Jwk(privateKeyPem);
+    const header = { alg: "SM2-with-SM3", jwk, url: "https://ca.example.com/order", nonce: "nonce-1" };
+    const protectedB64 = base64urlEncode(JSON.stringify(header));
+    const payloadB64 = base64urlEncode(JSON.stringify({ identifiers: [{ type: "dns", value: "sm2.example.com" }] }));
+    const signingInput = Buffer.from(`${protectedB64}.${payloadB64}`);
+    const signature = await signSm2Data({ privateKeyPem, data: signingInput });
+    const jws = { header, payloadRaw: payloadB64, payload: {}, signingInput, signature } as any;
+    assert.equal(verifyJwsSignature(jws, jwk), true);
+    const rawSignature = derToRawSm2Signature(signature);
+    assert.equal(rawSignature.length, 64);
+    assert.equal(verifyJwsSignature({ ...jws, signature: rawSignature }, jwk), true);
+    const tampered = Buffer.from(signature);
+    tampered[tampered.length - 1] ^= 0x01;
+    assert.equal(verifyJwsSignature({ ...jws, signature: tampered }, jwk), false);
+    assert.throws(() => verifyJwsSignature({ ...jws, header: { ...header, alg: "ES256" } }, jwk), /SM2曲线不支持签名算法/);
+  });
 
   it("ES256对应P-256可通过真实签名验证", () => {
     const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -280,6 +308,51 @@ describe("AcmeServerService EAB不可恢复禁用", () => {
       signature: base64urlEncode("signature"),
     };
     await assert.rejects(() => service.verifyExternalAccountBinding(102, eab, jwkThumbprint(jwk)), /EAB凭证不可用/);
+  });
+});
+
+describe("AcmeServerService EAB 限制", () => {
+  function makeEab(kid: string, jwk: any, hmacKey: string, caId = 102) {
+    const url = `https://certd.example.com/api/acme/${caId}/new-account`;
+    const protectedValue = base64urlEncode(JSON.stringify({ alg: "HS256", kid, url }));
+    const payload = base64urlEncode(JSON.stringify(jwk));
+    const signature = crypto.createHmac("sha256", Buffer.from(hmacKey, "base64url")).update(`${protectedValue}.${payload}`).digest("base64url");
+    return { protected: protectedValue, payload, signature };
+  }
+  function createEabService(secret: any) {
+    const service: any = new AcmeServerService();
+    service.issuer = {
+      async getCaBaseUrl() {
+        return "https://certd.example.com";
+      },
+      async getAcmeEabSecret() {
+        return secret;
+      },
+    };
+    return service;
+  }
+  const jwk = { kty: "EC", crv: "P-256", x: "x-value", y: "y-value" };
+  const hmacKey = crypto.randomBytes(32).toString("base64url");
+  const validSecret = { id: "eab-1", hmacKey, disabled: false, revoked: false, maxUses: 0, usedCount: 0, expiresTime: null };
+
+  it("正确 EAB 签名通过，错误 HMAC 签名拒绝", async () => {
+    const service = createEabService(validSecret);
+    const eab = makeEab("eab-1", jwk, hmacKey);
+    await assert.doesNotReject(() => service.verifyExternalAccountBinding(102, eab, jwkThumbprint(jwk)));
+    await assert.rejects(() => service.verifyExternalAccountBinding(102, { ...eab, signature: base64urlEncode("bad") }, jwkThumbprint(jwk)), /EAB签名验证失败/);
+  });
+
+  it("EAB 过期、禁用、撤销、额度耗尽均拒绝", async () => {
+    const eab = makeEab("eab-1", jwk, hmacKey);
+    for (const secret of [
+      { ...validSecret, expiresTime: Date.now() - 1000 },
+      { ...validSecret, disabled: true },
+      { ...validSecret, revoked: true },
+      { ...validSecret, maxUses: 1, usedCount: 1 },
+    ]) {
+      const service = createEabService(secret);
+      await assert.rejects(() => service.verifyExternalAccountBinding(102, eab, jwkThumbprint(jwk)), /EAB凭证不可用/);
+    }
   });
 });
 

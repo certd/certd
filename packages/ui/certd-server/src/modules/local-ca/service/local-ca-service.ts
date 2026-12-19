@@ -10,6 +10,9 @@ import { InjectEntityModel } from "@midwayjs/typeorm";
 import { EntityManager, In, IsNull, Like, Repository } from "typeorm";
 import { AccessEntity, BaseService, EncryptService, PageReq, SysSettingsService, ValidateException } from "@certd/lib-server";
 import { LocalCaEntity } from "../entity/local-ca.js";
+import { GmCertificatePairEntity } from "../../gm/entity/gm-certificate-pair.js";
+import { GmDualCertificateService } from "../../gm/service/gm-dual-certificate-service.js";
+import { getGmKmcProvider } from "@certd/plugin-lib";
 import { LocalCaAdminEntity } from "../entity/local-ca-admin.js";
 import { LocalCaGrantEntity } from "../entity/local-ca-grant.js";
 import { AcmeAccountEntity, AcmeEabEntity, AcmeOrderEntity } from "../../acme-server/entity/acme-server.js";
@@ -53,6 +56,13 @@ function isUniqueConstraintError(e: any) {
   return ["SQLITE_CONSTRAINT", "23505", "ER_DUP_ENTRY"].includes(code) || /UNIQUE constraint failed|duplicate key|Duplicate entry/i.test(message);
 }
 
+function hashAlgorithmOf(keyType?: string) {
+  if (keyType === "sm2") {
+    return "SM3";
+  }
+  return "SHA256";
+}
+
 /**
  * 从fullchain PEM解析叶子证书（首张证书）的NotAfter毫秒时间戳。
  * ACME Order的expiresTime是订单TTL（数天），不是证书有效期；吊销记录/CRL与归档检查必须用证书NotAfter，
@@ -78,6 +88,8 @@ export function leafCertNotAfterFromChain(certPem?: string | null): number | nul
 export type LocalCaGenerateReq = {
   userId: number;
   projectId?: number;
+  /** 创建标准根CA时额外生成一张SM2根证书/密钥 */
+  generateGmKey?: boolean;
   name: string;
   subject: LocalCaSubject;
   keyType?: LocalCaKeyType;
@@ -141,12 +153,13 @@ export type LocalCaSignCsrReq = LocalCaScope & {
   csrPem: string;
   validityDays?: number;
   usage?: LocalCaUsage;
+  keyUsage?: string;
   internal?: boolean;
   notBefore?: number;
   notAfter?: number;
 };
 
-export type LocalCaSafe = Omit<LocalCaEntity, "privateKeyEncrypted" | "privateKeyHash">;
+export type LocalCaSafe = Omit<LocalCaEntity, "privateKeyEncrypted" | "privateKeyHash" | "gmPrivateKeyEncrypted" | "gmPrivateKeyHash">;
 
 /**
  * 本地CA对外统一入口（facade）：保留CA生命周期、签发与查询编排，
@@ -204,6 +217,9 @@ class CaLockTargetChangedError extends Error {}
 export class LocalCaService extends BaseService<LocalCaEntity> {
   @InjectEntityModel(LocalCaEntity)
   repository: Repository<LocalCaEntity>;
+
+  @InjectEntityModel(GmCertificatePairEntity)
+  gmPairRepository: Repository<GmCertificatePairEntity>;
 
   @InjectEntityModel(PipelineEntity)
   pipelineRepository: Repository<PipelineEntity>;
@@ -283,6 +299,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       const safe = item as any;
       delete safe.privateKeyEncrypted;
       delete safe.privateKeyHash;
+      delete safe.gmPrivateKeyEncrypted;
+      delete safe.gmPrivateKeyHash;
       // acmeConfig含密码哈希/内部凭证，列表只暴露派生的acmeMode，配置走专用脱敏接口
       const config = this.readAcmeConfig(safe.acmeConfig);
       safe.acmeMode = this.acmeService.resolveAcmeMode(config);
@@ -536,6 +554,16 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       notBefore: req.notBefore,
       notAfter: req.notAfter,
     });
+    let gmMaterial: any = null;
+    if (keyType !== "sm2" && req.generateGmKey === true) {
+      gmMaterial = await createRootCa({
+        subject: req.subject,
+        keyType: "sm2",
+        validityYears: req.validityYears || 10,
+        notBefore: req.notBefore,
+        notAfter: req.notAfter,
+      });
+    }
     const bean = new LocalCaEntity();
     bean.name = req.name.trim();
     bean.source = "generated";
@@ -543,7 +571,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.parentId = null;
     bean.keyType = keyType;
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -553,6 +581,15 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.fingerprintSha256 = material.fingerprintSha256;
     bean.notBefore = material.notBefore;
     bean.notAfter = material.notAfter;
+    if (gmMaterial) {
+      bean.gmCertPem = gmMaterial.certPem;
+      bean.gmPrivateKeyEncrypted = this.encryptService.encrypt(gmMaterial.privateKeyPem);
+      bean.gmKeyEncryptVersion = "1";
+      bean.gmPrivateKeyHash = sha256Hex(gmMaterial.privateKeyPem);
+      bean.gmFingerprintSha256 = gmMaterial.fingerprintSha256;
+      bean.gmNotBefore = gmMaterial.notBefore;
+      bean.gmNotAfter = gmMaterial.notAfter;
+    }
     bean.usage = req.usage || "server";
     const list = normalizeAllowedDomains(req.allowedDomains);
     bean.allowedDomains = list.length ? JSON.stringify(list) : null;
@@ -577,6 +614,44 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return { id: res.id };
   }
 
+  async generateGmKey(req: { id: number; userId: number; projectId?: number }) {
+    const root = await this.accessService.getOwnedCa({ id: req.id, userId: req.userId, projectId: req.projectId }, true);
+    if (root.caType !== "root") {
+      throw new ValidateException("只有根CA可以生成国密密钥");
+    }
+    if (root.disabled || root.deleted || root.revoked) {
+      throw new ValidateException("根CA已禁用、归档或吊销，不能生成国密密钥");
+    }
+    if (root.keyType === "sm2") {
+      throw new ValidateException("当前根CA已是SM2根CA");
+    }
+    if (root.gmCertPem && root.gmPrivateKeyEncrypted) {
+      throw new ValidateException("该根CA已生成国密密钥，不能重复生成");
+    }
+    const subject = JSON.parse(root.subject) as LocalCaSubject;
+    const gmMaterial = await createRootCa({
+      subject,
+      keyType: "sm2",
+      validityYears: Math.max(1, Math.ceil((Number(root.notAfter) - Number(root.notBefore)) / (365 * 24 * 3600 * 1000))),
+      notBefore: Number(root.notBefore),
+      notAfter: Number(root.notAfter),
+    });
+    await this.repository.update(
+      { id: root.id },
+      {
+        gmCertPem: gmMaterial.certPem,
+        gmPrivateKeyEncrypted: this.encryptService.encrypt(gmMaterial.privateKeyPem),
+        gmKeyEncryptVersion: "1",
+        gmPrivateKeyHash: sha256Hex(gmMaterial.privateKeyPem),
+        gmFingerprintSha256: gmMaterial.fingerprintSha256,
+        gmNotBefore: gmMaterial.notBefore,
+        gmNotAfter: gmMaterial.notAfter,
+      }
+    );
+    logger.info(`[local-ca] root gm key generated ca=${root.id} admin=${req.userId}`);
+    return { id: root.id, gmFingerprintSha256: gmMaterial.fingerprintSha256 };
+  }
+
   async generateIntermediateCa(req: LocalCaIntermediateReq) {
     await this.assertNameAvailable(req);
     const root = await this.accessService.getOwnedCa({ id: req.rootId, userId: req.userId, projectId: req.projectId }, true);
@@ -586,14 +661,30 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (root.disabled) {
       throw new ValidateException("根CA已禁用，不能签发中间CA");
     }
-    const rootPrivateKey = this.decryptCaPrivateKey(root);
+    const rootIsGm = root.keyType === "sm2";
+    const requestedKeyType = req.keyType || "rsa2048";
+    let rootCertPem = root.certPem;
+    const primaryRootKey = this.decryptCaPrivateKey(root);
+    let rootPrivateKey = primaryRootKey;
+    if (requestedKeyType === "sm2") {
+      if (!rootIsGm) {
+        if (!root.gmCertPem || !root.gmPrivateKeyEncrypted) {
+          throw new ValidateException("根CA未生成国密密钥/证书，不能签发国密中间CA，请先为根CA生成国密密钥");
+        }
+        rootCertPem = root.gmCertPem;
+        rootPrivateKey = decryptCaPrivateKey({ privateKeyEncrypted: root.gmPrivateKeyEncrypted, privateKeyHash: root.gmPrivateKeyHash }, value => this.encryptService.decrypt(value));
+      }
+    } else if (rootIsGm) {
+      throw new ValidateException("SM2根CA只能签发SM2中间CA");
+    }
+    const crlSlot = requestedKeyType === "sm2" && !rootIsGm ? "gm" : "primary";
     const material = await createIntermediateCa({
-      rootCertPem: root.certPem,
+      rootCertPem,
       rootPrivateKeyPem: rootPrivateKey,
       subject: req.subject,
-      keyType: req.keyType,
+      keyType: requestedKeyType,
       validityYears: req.validityYears,
-      crlDistributionPoint: await this.crlService.getCrlUrl(root),
+      crlDistributionPoint: await this.crlService.getCrlUrl(root, crlSlot),
       notBefore: req.notBefore,
       notAfter: req.notAfter,
     });
@@ -602,9 +693,10 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.source = "generated";
     bean.caType = "intermediate";
     bean.parentId = root.id;
+    bean.parentKeySlot = crlSlot;
     bean.keyType = material.keyType || "rsa2048";
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(bean.keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -633,7 +725,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.exportDisabled = req.exportDisabled === true;
     bean.deleted = false;
     bean.revoked = false;
-    await this.crlService.refreshRootCrlCache(root, rootPrivateKey);
+    await this.crlService.refreshRootCrlCache(root, crlSlot === "primary" ? primaryRootKey : undefined, crlSlot);
     const res = await this.add(bean);
     await this.accessService.addAdminAccess(res.id, req.userId, "owner");
     await this.crlService.markBaseUrlLocked(root.id);
@@ -674,22 +766,25 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     await this.assertNameAvailable({ userId: req.userId, name });
     const rootPrivateKey = this.decryptCaPrivateKey(root);
     const subject = req.subject || (JSON.parse(old.subject) as LocalCaSubject);
+    const rotatedKeyType = req.keyType || (old.keyType as LocalCaKeyType);
+    const rotatedSlot = old.parentKeySlot === "gm" && rotatedKeyType === "sm2" ? "gm" : "primary";
     const material = await createIntermediateCa({
-      rootCertPem: root.certPem,
-      rootPrivateKeyPem: rootPrivateKey,
+      rootCertPem: rotatedSlot === "gm" ? root.gmCertPem : root.certPem,
+      rootPrivateKeyPem: rotatedSlot === "gm" ? decryptCaPrivateKey({ privateKeyEncrypted: root.gmPrivateKeyEncrypted, privateKeyHash: root.gmPrivateKeyHash }, value => this.encryptService.decrypt(value)) : rootPrivateKey,
       subject,
-      keyType: req.keyType || (old.keyType as LocalCaKeyType),
+      keyType: rotatedKeyType,
       validityYears: req.validityYears || Math.max(1, Math.round((Number(old.notAfter) - Number(old.notBefore)) / (365 * 24 * 3600 * 1000))),
-      crlDistributionPoint: await this.crlService.getCrlUrl(root),
+      crlDistributionPoint: await this.crlService.getCrlUrl(root, rotatedSlot),
     });
     const bean = new LocalCaEntity();
     bean.name = name;
     bean.source = "generated";
     bean.caType = "intermediate";
     bean.parentId = root.id;
+    bean.parentKeySlot = rotatedSlot;
     bean.keyType = material.keyType || old.keyType;
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(bean.keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -715,7 +810,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.allowDirectSign = old.allowDirectSign === true;
     bean.deleted = false;
     bean.revoked = false;
-    await this.crlService.refreshRootCrlCache(root, rootPrivateKey);
+    await this.crlService.refreshRootCrlCache(root, rotatedSlot === "primary" ? rootPrivateKey : undefined, rotatedSlot);
     // 原子轮换：事务内锁定旧CA行并复查rotatedToId，条件更新保证并发轮换只有一个成功，避免产生两个后继
     const manager = this.getRepository().manager;
     if (!manager?.transaction) {
@@ -865,7 +960,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.parentId = parent?.id ?? null;
     bean.keyType = material.keyType || "rsa2048";
     bean.keySize = material.keySize;
-    bean.hashAlgorithm = "SHA256";
+    bean.hashAlgorithm = hashAlgorithmOf(bean.keyType);
     bean.subject = JSON.stringify(material.subject);
     bean.subjectCn = material.subjectCn;
     bean.certPem = material.certPem;
@@ -953,6 +1048,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       maxValidityDays,
       allowedDomains: parseAllowedDomains(ca.allowedDomains),
       usage: (req.usage || ca.usage) as LocalCaUsage,
+      keyUsage: req.keyUsage,
       crlDistributionPoint: await this.crlService.getCrlUrl(ca),
       notBefore: req.notBefore,
       notAfter: req.notAfter,
@@ -1034,6 +1130,159 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
   }
 
   /**
+   * 使用 SM2 中间CA签发一张签名证书和一张加密证书，并返回本地KMC信封。
+   */
+  async issueDualLeaf(req: LocalCaScope & { id: number; domains: string[]; validityDays?: number }) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const initial = await this.followRotation(await this.accessService.getGrantedCa(req), req);
+      try {
+        return await localCaMutex.runExclusive(caConfigKey(initial.id), async () => {
+          const granted = await this.followRotation(await this.accessService.getGrantedCa(req), req);
+          if (Number(granted.id) !== Number(initial.id)) {
+            throw new CaLockTargetChangedError();
+          }
+          const ca = await this.repository.findOne({ where: { id: granted.id, deleted: false } });
+          if (!ca) {
+            throw new ValidateException("本地CA不存在或无访问权限");
+          }
+          if (ca.caType !== "intermediate") {
+            throw new ValidateException("根CA不能直接签发叶子证书，请选择中间CA");
+          }
+          if (ca.keyType !== "sm2") {
+            throw new ValidateException("双证书叶子必须由 SM2 中间CA签发");
+          }
+          if (ca.rotatedToId) {
+            throw new ValidateException("该CA已轮换，旧一代CA只读，请使用最新一代CA签发");
+          }
+          if (ca.revoked || ca.disabled) {
+            throw new ValidateException("该本地CA当前不可签发");
+          }
+          if (!ca.allowDirectSign) {
+            throw new ValidateException("该CA未开启本地直签，请改用本地ACME签发，或联系管理员开启本地直签");
+          }
+          await this.crlService.assertCaNotRevokedByParent(ca);
+          const domains = (req.domains || []).map(item => String(item).trim().toLowerCase()).filter(Boolean);
+          if (domains.length === 0) {
+            throw new ValidateException("双证书签发域名不能为空");
+          }
+          const allowedDomains = parseAllowedDomains(ca.allowedDomains);
+          matchAllowedDomains(domains, allowedDomains);
+          const maxValidityDays = await this.resolveEffectiveMaxValidityDays(ca);
+          if (maxValidityDays <= 0) {
+            throw new ValidateException("中间CA必须设置有限的最大签发天数");
+          }
+          const requestedDays = Math.max(1, Math.floor(req.validityDays || 365));
+          const validityDays = Math.min(requestedDays, maxValidityDays);
+          const privateKeyPem = this.decryptCaPrivateKey(ca);
+          const service = new GmDualCertificateService({ repository: this.gmPairRepository });
+          const result = await service.issueDual({
+            userId: req.userId,
+            projectId: req.projectId,
+            caId: ca.id,
+            caCertPem: ca.certPem,
+            caPrivateKeyPem: privateKeyPem,
+            domains,
+            validityDays,
+            kmc: getGmKmcProvider(),
+          });
+          await this.assertCaStillUsable(ca.id);
+          if (!ca.baseUrlLocked) {
+            await this.markBaseUrlLocked(ca.id);
+          }
+          let signatureCertInfoId: number | undefined;
+          let encryptionCertInfoId: number | undefined;
+          if (this.certInfoService && typeof (this.certInfoService as any).recordLocalCaCert === "function") {
+            const sigInfo = await this.certInfoService.recordLocalCaCert({
+              userId: req.userId,
+              projectId: req.projectId,
+              localCaId: ca.id,
+              certPem: result.signature.fullchainPem,
+              keyPem: result.signature.privateKeyPem,
+              serialNumber: result.signature.serialNumber,
+              fromType: "local-ca-dual",
+            });
+            const encInfo = await this.certInfoService.recordLocalCaCert({
+              userId: req.userId,
+              projectId: req.projectId,
+              localCaId: ca.id,
+              certPem: result.encryption.fullchainPem,
+              serialNumber: result.encryption.serialNumber,
+              fromType: "local-ca-dual",
+            });
+            signatureCertInfoId = sigInfo?.id;
+            encryptionCertInfoId = encInfo?.id;
+            if (this.gmPairRepository) {
+              await this.gmPairRepository.update(
+                { id: result.pairId },
+                { signatureCertInfoId, encryptionCertInfoId } as any
+              );
+            }
+          }
+          logger.info(`[local-ca] dual leaf issued ca=${ca.id} pair=${result.pairId} sig=${result.signature.serialNumber} enc=${result.encryption.serialNumber}`);
+          return result;
+        });
+      } catch (e: any) {
+        if (e instanceof CaLockTargetChangedError) {
+          continue;
+        }
+        throw e;
+      }
+    }
+    throw new ValidateException("CA轮换状态频繁变化，请稍后重试");
+  }
+
+  async revokeDualLeaf(req: LocalCaScope & { pairId: string; reason?: string }) {
+    if (!this.gmPairRepository) {
+      throw new ValidateException("双证书配对仓库不可用");
+    }
+    const pair = await this.gmPairRepository.findOne({ where: { id: req.pairId } });
+    if (!pair) {
+      throw new ValidateException("双证书配对记录不存在");
+    }
+    if (pair.userId !== req.userId || (req.projectId != null && pair.projectId !== req.projectId)) {
+      throw new ValidateException("无权吊销该双证书配对");
+    }
+    const ca = await this.findOne({ where: { id: pair.caId, deleted: false } });
+    if (!ca) {
+      throw new ValidateException("签发双证书的本地CA不存在");
+    }
+    const revokedTime = Date.now();
+    const expiresTime = new Date(Number(ca.notAfter || Date.now())).getTime();
+    const certInfoIds: Record<string, number | undefined> = {
+      [String(pair.signatureSerial)]: pair.signatureCertInfoId,
+      [String(pair.encryptionSerial)]: pair.encryptionCertInfoId,
+    };
+    for (const serialNumber of [pair.signatureSerial, pair.encryptionSerial].filter(Boolean)) {
+      const certInfoId = certInfoIds[String(serialNumber)];
+      if (certInfoId && this.certInfoService && typeof (this.certInfoService as any).applyLocalRevocation === "function") {
+        await this.certInfoService.applyLocalRevocation({
+          certInfoId,
+          caId: pair.caId,
+          userId: req.userId,
+          projectId: req.projectId,
+          serialNumber,
+          expiresTime,
+          reason: req.reason || "unspecified",
+        });
+      } else {
+        await this.certRevocationService.record({
+          caId: pair.caId,
+          userId: req.userId,
+          projectId: req.projectId,
+          serialNumber,
+          revokedTime,
+          expiresTime,
+          reason: req.reason || "unspecified",
+        } as any);
+      }
+    }
+    pair.status = "revoked";
+    pair.updateTime = Date.now();
+    await this.gmPairRepository.save(pair);
+    return { pairId: pair.id, status: "revoked", serialNumbers: [pair.signatureSerial, pair.encryptionSerial].filter(Boolean) };
+  }
+
+  /**
    * 签名期间CA可能被并发禁用/吊销；返回证书前再次确认，避免把已失效CA新签的证书交给调用方。
    */
   private async assertCaStillUsable(caId: number, manager?: EntityManager) {
@@ -1077,7 +1326,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
    * ACME直签编排入口：组合ACME视图校验与签发核心。
    * 保留在facade以避免ACME子服务反向依赖LocalCaService造成循环。
    */
-  async signCsrForAcme(caId: number, csrPem: string, validityDays = 90, manager?: EntityManager) {
+  async signCsrForAcme(caId: number, csrPem: string, validityDays = 90, manager?: EntityManager, keyUsage?: string) {
     const ca = await this.acmeService.getAcmeCa(caId);
     return await this.signCsr(
       {
@@ -1085,6 +1334,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         userId: 0,
         csrPem,
         validityDays,
+        keyUsage,
         internal: true,
       },
       manager
@@ -1202,12 +1452,12 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return await this.acmeService.consumeAcmeEab(id, manager);
   }
 
-  async getCrl(id: number) {
-    return await this.crlService.getCrl(id);
+  async getCrl(id: number, slot?: string) {
+    return await this.crlService.getCrl(id, slot);
   }
 
-  async getCrlInfo(req: LocalCaScope) {
-    return await this.crlService.getCrlInfo(req);
+  async getCrlInfo(req: LocalCaScope, slot?: string) {
+    return await this.crlService.getCrlInfo(req, slot);
   }
 
   async getCaBaseUrl(caId: number) {
@@ -1756,7 +2006,9 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (!root || root.caType !== "root") {
       throw new ValidateException("中间CA的上级根CA不存在");
     }
-    if (!verifyCertIssuedBy(ca.certPem, root.certPem)) {
+    const parentSlot = ca.parentKeySlot === "gm" ? "gm" : "primary";
+    const rootIssuerCertPem = parentSlot === "gm" && root.gmCertPem ? root.gmCertPem : root.certPem;
+    if (!verifyCertIssuedBy(ca.certPem, rootIssuerCertPem)) {
       throw new ValidateException("中间CA证书不是由该根CA签发，拒绝吊销");
     }
     const serialNumber = getCertSerialNumber(ca.certPem);
@@ -1775,14 +2027,12 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       // 先持久化不可逆吊销状态与吊销记录，再生成CRL；CRL失败也不能恢复签发能力
       await runTransaction(manager, async tx => {
         await tx.getRepository(LocalCaEntity).update({ id: ca.id }, { disabled: true, revoked: true });
-        // 递增Root的CRL序号，防止并发的旧Root CRL覆盖包含本次吊销的新CRL
-        await tx
-          .getRepository(LocalCaEntity)
-          .createQueryBuilder()
-          .update()
-          .set({ lastCrlTime: -1, crlNumber: () => "crl_number + 1" } as any)
-          .where("id = :id", { id: root.id })
-          .execute();
+        // 递增对应Root槽位的CRL序号，防止并发的旧Root CRL覆盖包含本次吊销的新CRL
+        const crlSet =
+          parentSlot === "gm"
+            ? ({ gmLastCrlTime: -1, gmCrlNumber: () => "gm_crl_number + 1" } as any)
+            : ({ lastCrlTime: -1, crlNumber: () => "crl_number + 1" } as any);
+        await tx.getRepository(LocalCaEntity).createQueryBuilder().update().set(crlSet).where("id = :id", { id: root.id }).execute();
         await this.certRevocationService.record(
           {
             caId: root.id,
@@ -1798,11 +2048,11 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       });
       // 这是显式的 Root 私钥使用操作：只在吊销中间CA时解密一次，生成并缓存Root CRL
       try {
-        crlNumber = await this.crlService.refreshRootCrlCache(root);
+        crlNumber = await this.crlService.refreshRootCrlCache(root, undefined, parentSlot);
       } catch (e: any) {
         logger.warn(`[local-ca] intermediate revoke crl refresh failed ca=${ca.id} root=${root.id}: ${e?.message || e}`);
         // 只更新缓存标记，避免用事务前的旧实体覆盖已经递增的CRL序号
-        await this.repository.update({ id: root.id }, { lastCrlTime: -1 } as any);
+        await this.repository.update({ id: root.id }, parentSlot === "gm" ? ({ gmLastCrlTime: -1 } as any) : ({ lastCrlTime: -1 } as any));
         throw e;
       }
     });
@@ -1817,6 +2067,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return {
       filename: `local-ca-${ca.id}-public-key.pem`,
       pem: getPublicKeyPem(ca.certPem),
+      ...(ca.gmCertPem ? { gmPem: getPublicKeyPem(ca.gmCertPem) } : {}),
     };
   }
 
@@ -1863,11 +2114,27 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       `# Not After: ${new Date(Number(ca.notAfter)).toISOString()}`,
       "# Keep this file secure. The private key can issue trusted certificates.",
       "",
+      "# Primary CA Certificate",
       ca.certPem.trim(),
       "",
+      "# Primary CA Private Key",
       privateKeyPem.trim(),
       "",
     ];
+    if (ca.gmCertPem || ca.gmPrivateKeyEncrypted) {
+      if (!ca.gmCertPem || !ca.gmPrivateKeyEncrypted) {
+        throw new ValidateException("根CA国密证书或私钥不完整，无法完整导出");
+      }
+      const gmPrivateKeyPem = decryptCaPrivateKey({ privateKeyEncrypted: ca.gmPrivateKeyEncrypted, privateKeyHash: ca.gmPrivateKeyHash }, value => this.encryptService.decrypt(value));
+      lines.push(
+        "# GM SM2 Root Certificate",
+        ca.gmCertPem.trim(),
+        "",
+        "# GM SM2 Root Private Key",
+        gmPrivateKeyPem.trim(),
+        ""
+      );
+    }
     const filename = `local-ca-${ca.id}-${ca.subjectCn.replace(/[^a-zA-Z0-9._-]/g, "_")}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.pem`;
     // 导出到专用临时目录，0600权限，最多保留24小时，由定时任务清理
     const exportDir = this.getExportDir();
@@ -2061,6 +2328,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return {
       filename: `local-ca-${ca.id}.pem`,
       pem: ca.certPem,
+      ...(ca.gmCertPem ? { gmPem: ca.gmCertPem } : {}),
     };
   }
 
@@ -2135,6 +2403,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     const copy: any = { ...item };
     delete copy.privateKeyEncrypted;
     delete copy.privateKeyHash;
+    delete copy.gmPrivateKeyEncrypted;
+    delete copy.gmPrivateKeyHash;
     // acmeConfig 含 Basic密码哈希/自定义头密钥/IP白名单，禁止经DTO泄漏；访问控制配置走专用脱敏接口getAcmeAccess
     delete copy.acmeConfig;
     return copy;

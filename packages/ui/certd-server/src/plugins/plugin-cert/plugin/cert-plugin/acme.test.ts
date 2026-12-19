@@ -359,3 +359,68 @@ describe("AcmeService custom directoryUrl", () => {
     await assert.rejects(() => service.getAcmeClient("user@example.com"), /自定义ACME需要填写Directory URL/);
   });
 });
+
+describe("AcmeService orderDual", () => {
+  it("完成签名Order后自动创建加密Order并提交auth-01签名", async () => {
+    const { generateSm2PrivateKey } = await import("@certd/plugin-lib");
+    const signatureKeyPem = await generateSm2PrivateKey();
+    const service = new AcmeService({
+      userId: 1,
+      userContext: {} as any,
+      logger: logger as any,
+      sslProvider: "custom",
+      privateKeyType: "sm2",
+      domainParser: {} as any,
+    });
+    let completedPayload: any = null;
+    let createOrderPayload: any = null;
+    let finalizedWithEmpty = false;
+    let orderState: any = { url: "https://ca/order/enc", status: "ready", authorizations: ["https://ca/authz/1"], finalize: "https://ca/finalize/enc" };
+    const fakeClient: any = {
+      http: {
+        getJwk(): any {
+          return { kty: "EC", crv: "sm2p256v1", x: "x", y: "y" };
+        },
+      },
+      async createOrder(data: any) {
+        createOrderPayload = data;
+        return { ...orderState };
+      },
+      async getAuthorizations() {
+        return [{ identifier: { value: "example.com" }, challenges: [{ type: "auth-01", url: "https://ca/chall/1", token: "tok-1", status: "pending" }] }];
+      },
+      async completeChallenge(_challenge: any, payload: any) {
+        completedPayload = payload;
+        return { status: "valid" };
+      },
+      async waitForValidStatus(item: any) {
+        return item;
+      },
+      async getOrder() {
+        return { ...orderState };
+      },
+      async finalizeOrder(order: any, csr: any) {
+        finalizedWithEmpty = csr === null;
+        orderState = { ...orderState, status: "valid", envelope: JSON.stringify({ format: "certd-sm2-envelope-v1", kmcId: "local-sm2", encryptedPrivateKey: "ZW5j" }) };
+        return { ...orderState };
+      },
+      async getCertificate() {
+        return Buffer.from("ENC-CERT-PEM");
+      },
+    };
+    service.order = async (opts: any) => {
+      assert.equal(opts.privateKeyType, "sm2");
+      assert.equal(opts.reusePrivateKey, signatureKeyPem);
+      return { crt: "SIG-CERT-PEM", key: signatureKeyPem, csr: "SIG-CSR" };
+    };
+    service.getAcmeClient = async () => fakeClient as any;
+    const cert = await service.orderDual({ email: "u@example.com", domains: ["example.com"], reusePrivateKey: signatureKeyPem });
+    assert.equal(createOrderPayload.includeEnvelope, true);
+    assert.equal(createOrderPayload.authKey.crv, "sm2p256v1");
+    assert.equal(typeof completedPayload.authSignature, "string");
+    assert.equal(finalizedWithEmpty, true);
+    assert.equal(cert.crt, "SIG-CERT-PEM");
+    assert.equal(cert.gmDual.encryption.crt, "ENC-CERT-PEM");
+    assert.ok(cert.gmDual.encryption.envelope);
+  });
+});

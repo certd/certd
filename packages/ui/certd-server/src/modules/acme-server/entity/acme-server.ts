@@ -74,6 +74,12 @@ export class AcmeOrderEntity {
   @Column({ name: "direct_issue", default: false })
   directIssue: boolean;
 
+  @Column({ name: "include_envelope", default: false })
+  includeEnvelope: boolean;
+
+  @Column({ type: "text", nullable: true })
+  envelope: string;
+
   @Column({ name: "create_time", default: () => "CURRENT_TIMESTAMP" })
   createTime: Date;
 
