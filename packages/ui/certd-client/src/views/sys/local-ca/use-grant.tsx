@@ -91,7 +91,7 @@ export function useLocalCaGrantDialogs() {
     const userOptions = buildOptions(users.value, grantedUserIds);
     const projectOptions = buildOptions(projects.value, grantedProjectIds);
     // 项目模式依赖商业版企业模式；未开启时只提供用户授权
-    const projectModeEnabled = projectStore.isEnterprise.value;
+    const projectModeEnabled = projectStore.isEnterprise;
     const modeOptions = [{ label: t("certd.localCa.grantModeUser"), value: "user" }];
     if (projectModeEnabled) {
       modeOptions.push({ label: t("certd.localCa.grantModeProject"), value: "project" });
