@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import { AcmeServerService, sanitizePublicJwk } from "./acme-server-service.js";
 import { base64urlEncode, jwkThumbprint, verifyJwsSignature } from "../protocol/acme-jws.js";
+import { createCsr } from "../../local-ca/service/local-ca-crypto.js";
 
 function createJwsBody(header: any, payload: any = null) {
   return {
@@ -688,5 +689,76 @@ describe("AcmeServerService 创建订单事务内账户状态复查", () => {
     assert.equal(ctx.status, 201);
     assert.equal(order.status, "pending");
     assert.equal(calls.orderSaveCount, 1);
+  });
+});
+
+describe("AcmeServerService finalize 订单签发CA持久化", () => {
+  it("finalizeOrder持久化实际签发CA freshCa.id（轮换场景）", async () => {
+    const service: any = new AcmeServerService();
+    const { csrPem } = await createCsr({ domains: ["finalize.example.com"], keyType: "rsa2048" });
+    const csrDer = Buffer.from(
+      csrPem
+        .replace(/-----BEGIN CERTIFICATE REQUEST-----|-----END CERTIFICATE REQUEST-----/g, "")
+        .replace(/\s+/g, ""),
+      "base64"
+    );
+    const account: any = { id: "acc", caId: 101, userId: 1, status: "valid", eabId: "eab-1" };
+    const order: any = {
+      id: "ord-1",
+      caId: 101,
+      accountId: "acc",
+      status: "ready",
+      identifiers: JSON.stringify([{ type: "dns", value: "finalize.example.com" }]),
+      authzIds: "[]",
+      expiresTime: Date.now() + 3600000,
+    };
+    let savedOrder: any = null;
+    const orderRepository: any = {
+      async findOne() {
+        return order;
+      },
+      async update() {
+        return { affected: 1 };
+      },
+      async save(entity: any) {
+        savedOrder = { ...entity };
+        Object.assign(order, entity);
+        return entity;
+      },
+    };
+    const accountRepository = { async findOne() { return account; } };
+    orderRepository.manager = {
+      connection: { options: { type: "better-sqlite3" } },
+      async transaction(fn: any) {
+        return await fn({
+          connection: { options: { type: "better-sqlite3" } },
+          getRepository: (entity: any) => (entity?.name === "AcmeAccountEntity" ? accountRepository : orderRepository),
+        });
+      },
+    };
+    service.orderRepository = orderRepository;
+    service.accountRepository = { manager: orderRepository.manager };
+    service.certificateStore = { async saveIssuedCertificate() {} };
+    service.issuer = {
+      async getAcmeCaForUpdate() {
+        return { id: 202, allowedDomains: null, acmeConfig: null };
+      },
+      async getAcmeEabProfile() {
+        return { id: "eab-1", allowedDomains: [], privileged: false };
+      },
+      async signCsrForAcme(caId: number) {
+        assert.equal(caId, 202, "应由事务内解析出的实际CA签发");
+        return { fullchainPem: "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n", serialNumber: "AABB" };
+      },
+      async getCaBaseUrl() {
+        return "https://certd.example.com";
+      },
+    };
+    service.verifyAccount = async () => ({ account, jws: {} });
+    const body = createJwsBody({ kid: "https://certd.example.com/api/acme/101/account/acc", url: "https://certd.example.com/api/acme/101/finalize/ord-1" }, { csr: base64urlEncode(csrDer) });
+    const res = await service.finalizeOrder({ path: "/api/acme/101/finalize/ord-1" }, 101, "ord-1", body);
+    assert.equal(res.status, "valid");
+    assert.equal(savedOrder.status, "valid");
+    assert.equal(savedOrder.issuedCaId, 202, "订单必须持久化实际签发CA，而非ACME命名空间CA");
   });
 });

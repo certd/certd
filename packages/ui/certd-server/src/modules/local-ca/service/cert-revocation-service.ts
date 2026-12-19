@@ -18,6 +18,8 @@ export type RecordRevocationReq = {
   reason?: string;
   expiresTime?: number;
   certPem?: string;
+  // 仅当调用方持有可信证书NotAfter（如应急吊销重试回填）时允许修正已有记录的有效期
+  allowExpiresTimeCorrection?: boolean;
 };
 
 function normalizeSerialNumber(value: string) {
@@ -47,6 +49,13 @@ export class CertRevocationService {
     }
     const existing = await this.findBySerial(req.caId, serialNumber, manager);
     if (existing) {
+      if (this.canCorrectExpiresTime(existing, req)) {
+        const expiresTime = Number(req.expiresTime);
+        // 只修正证书有效期，保留原始吊销时间、原因和证书元数据
+        await repository.update({ id: existing.id }, { expiresTime });
+        existing.expiresTime = expiresTime;
+        logger.info(`[local-ca] revocation expiresTime corrected ca=${req.caId} serial=${serialNumber} expires=${expiresTime}`);
+      }
       return existing;
     }
     const bean = repository.create({
@@ -68,6 +77,20 @@ export class CertRevocationService {
     }
     logger.info(`[local-ca] revocation recorded ca=${req.caId} cert=${req.certInfoId ?? "-"} serial=${serialNumber} user=${req.userId} reason=${saved.reason}`);
     return saved;
+  }
+
+  private canCorrectExpiresTime(existing: { expiresTime?: number | null }, req: RecordRevocationReq) {
+    if (req.allowExpiresTimeCorrection !== true) {
+      return false;
+    }
+    if (req.expiresTime == null) {
+      return false;
+    }
+    const nextExpiresTime = Number(req.expiresTime);
+    if (!Number.isFinite(nextExpiresTime) || nextExpiresTime <= 0) {
+      return false;
+    }
+    return existing.expiresTime !== nextExpiresTime;
   }
 
   async findBySerial(caId: number, serialNumber: string, manager?: EntityManager) {

@@ -58,16 +58,21 @@ function isUniqueConstraintError(e: any) {
  * ACME Order的expiresTime是订单TTL（数天），不是证书有效期；吊销记录/CRL与归档检查必须用证书NotAfter，
  * 否则订单过期后吊销条目会被CRL过滤、归档会误判证书已过期。无法解析时返回null（调用方须保守处理）。
  */
-export function leafCertNotAfterFromChain(certPem?: string | null): number | null {
+export function extractLeafCertPem(certPem?: string | null): string | null {
   if (!certPem) {
     return null;
   }
   const match = certPem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
-  if (!match) {
+  return match ? match[0] : null;
+}
+
+export function leafCertNotAfterFromChain(certPem?: string | null): number | null {
+  const leafCertPem = extractLeafCertPem(certPem);
+  if (!leafCertPem) {
     return null;
   }
   try {
-    const cert = new crypto.X509Certificate(match[0]);
+    const cert = new crypto.X509Certificate(leafCertPem);
     const t = new Date(cert.validTo).getTime();
     return Number.isFinite(t) ? t : null;
   } catch {
@@ -1165,7 +1170,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         continue;
       }
       // 系统级证书无cd_cert_info记录：复用系统证书吊销路径写入CRL（与正常ACME吊销一致）
-      const effectiveCa = await this.getAcmeCa(order.caId).catch(() => null);
+      // 必须写入证书实际签发CA，不能使用ACME当前有效CA（轮换后会把历史证书吊销写到新CA的CRL）
+      const issuedCaId = await this.resolveLeakOrderIssuedCaId(order);
       // 吊销记录有效期用叶子证书NotAfter（非订单TTL），确保证书剩余有效期内吊销条目不被CRL过滤；
       // 证书PEM缺失/无法解析时留空有效期，让CRL永久保留该吊销条目，禁止回退到订单TTL
       const certNotAfter = leafCertNotAfterFromChain(order.certPem);
@@ -1173,17 +1179,52 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         logger.warn(`[local-ca] cannot parse certificate NotAfter during EAB leak revoke ca=${order.caId} serial=${serialNumber}; keep revocation entry indefinitely`);
       }
       await this.recordSystemCertRevocation({
-        caId: effectiveCa?.id ?? order.caId,
+        caId: issuedCaId,
         serialNumber,
         expiresTime: certNotAfter ?? undefined,
         userId: order.userId ?? 0,
         projectId: order.projectId,
         certPem: order.certPem,
         reason: "EAB泄漏应急处置",
+        allowExpiresTimeCorrection: certNotAfter != null,
       });
       revokedCerts++;
     }
     return { disabledAccounts: result.disabledAccounts, revokedCerts };
+  }
+
+  /**
+   * 解析EAB泄漏订单证书的实际签发CA：
+   * 1. 优先使用签发时持久化的 issuedCaId；
+   * 2. 历史订单无 issuedCaId 时，用叶子证书公钥验签匹配轮换链上的CA证书；
+   * 3. 仍无法确定时回退订单命名空间CA（order.caId），禁止回退到ACME当前最新CA。
+   */
+  private async resolveLeakOrderIssuedCaId(order: any): Promise<number> {
+    const explicitId = Number(order.issuedCaId);
+    if (Number.isInteger(explicitId) && explicitId > 0) {
+      const ca = await this.findOne({ where: { id: explicitId } });
+      if (ca) {
+        return ca.id;
+      }
+    }
+    const leafCertPem = extractLeafCertPem(order.certPem);
+    if (leafCertPem) {
+      let chain: number[] = [];
+      try {
+        chain = await this.accessService.collectRotationChain(order.caId);
+      } catch (e: any) {
+        logger.warn(`[local-ca] collect rotation chain failed during EAB leak revoke ca=${order.caId}: ${e?.message || e}`);
+      }
+      const candidateIds = [...new Set([...chain, order.caId])];
+      for (const caId of candidateIds) {
+        const ca = await this.findOne({ where: { id: caId } });
+        if (ca?.certPem && verifyCertIssuedBy(leafCertPem, ca.certPem)) {
+          return ca.id;
+        }
+      }
+    }
+    logger.warn(`[local-ca] cannot resolve issued CA for historical order ca=${order.caId} serial=${order.serialNumber}; fallback to order CA`);
+    return order.caId;
   }
 
   async createAcmeEab(
@@ -1645,22 +1686,20 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
   /**
    * ACME系统级证书（未绑定用户仓库）也需要写入CRL；此入口只允许ACME服务在完成协议授权后调用。
    */
-  async recordSystemCertRevocation(req: { caId: number; serialNumber: string; expiresTime?: number; userId?: number; projectId?: number; reason?: string; certPem?: string }) {
+  async recordSystemCertRevocation(req: { caId: number; serialNumber: string; expiresTime?: number; userId?: number; projectId?: number; reason?: string; certPem?: string; allowExpiresTimeCorrection?: boolean }) {
     const ca = await this.findOne({ where: { id: req.caId } });
     if (!ca) {
       throw new ValidateException("本地CA不存在");
-    }
-    const existing = await this.certRevocationService.findBySerial(ca.id, req.serialNumber);
-    if (existing) {
-      return existing.revokedTime;
     }
     const manager = this.repository.manager;
     if (!manager?.transaction) {
       throw new ValidateException("数据库事务不可用，无法安全吊销证书");
     }
     const revokedTime = Date.now();
-    await runTransaction(manager, async tx => {
-      await this.certRevocationService.record(
+    return await runTransaction(manager, async tx => {
+      const existing = await this.certRevocationService.findBySerial(ca.id, req.serialNumber, tx);
+      const previousExpiresTime = existing?.expiresTime;
+      const saved = await this.certRevocationService.record(
         {
           caId: ca.id,
           userId: req.userId ?? 0,
@@ -1670,9 +1709,15 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
           expiresTime: req.expiresTime,
           reason: req.reason,
           certPem: req.certPem,
+          allowExpiresTimeCorrection: req.allowExpiresTimeCorrection === true,
         },
         tx
       );
+      const isNewRecord = !existing;
+      const expiresTimeCorrected = !!existing && saved.expiresTime !== previousExpiresTime;
+      if (!isNewRecord && !expiresTimeCorrected) {
+        return existing.revokedTime;
+      }
       await tx
         .getRepository(LocalCaEntity)
         .createQueryBuilder()
@@ -1680,8 +1725,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         .set({ lastCrlTime: -1, crlNumber: () => "crl_number + 1" } as any)
         .where("id = :id", { id: ca.id })
         .execute();
+      return saved.revokedTime;
     });
-    return revokedTime;
   }
 
   /**

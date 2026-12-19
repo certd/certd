@@ -427,6 +427,7 @@ export class AcmeServerService {
       order.csr = csrPem;
       order.certPem = signed.fullchainPem;
       order.serialNumber = signed.serialNumber;
+      order.issuedCaId = freshCa.id;
       order.updateTime = new Date();
       await orderRepository.save(order);
       // 证书归属与签名CA保持一致：轮换期间事务外CA可能与事务内 freshCa 不同，必须用实际签发CA(freshCa.id)

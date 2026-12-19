@@ -667,6 +667,7 @@ export class LocalCaAcmeService {
         }
         orders.push({
           caId: order.caId,
+          issuedCaId: order.issuedCaId ?? null,
           serialNumber: order.serialNumber,
           certPem: order.certPem || null,
           userId: account.userId ?? 0,
