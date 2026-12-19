@@ -44,10 +44,12 @@ RUN if [ -f /etc/debian_version ]; then \
             iputils-ping \
             dnsutils \
             iproute2 \
+            mariadb-client \
+            postgresql-client \
         && apt-get clean \
         && rm -rf /var/lib/apt/lists/*; \
     elif [ -f /etc/alpine-release ]; then \
-        apk add --no-cache openssl wget ca-certificates; \
+        apk add --no-cache openssl wget ca-certificates mariadb-client postgresql-client; \
     else \
         echo "Unsupported base image"; exit 1; \
     fi

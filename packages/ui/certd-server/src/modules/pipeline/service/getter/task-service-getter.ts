@@ -16,6 +16,7 @@ import { CnameProviderService } from "../../../cname/service/cname-provider-serv
 import { LocalCaGetter } from "../../../local-ca/service/local-ca-getter.js";
 import { LocalCaSignerGetter } from "../../../local-ca/service/local-ca-signer-getter.js";
 import { LocalCaService } from "../../../local-ca/service/local-ca-service.js";
+import { DbAdapter } from "../../../db/index.js";
 
 const serviceNames = ["ocrService", "certInfoService", "customAcmeProviderService"];
 // 服务端按插件类型硬编码本地CA能力白名单，不信任插件自声明
@@ -42,6 +43,9 @@ export class TaskServiceGetter implements IServiceGetter {
     // 仅服务端白名单内插件类型可获取本地CA能力；第三方插件无法通过自声明提升
     return TRUSTED_LOCAL_CA_PLUGINS[this.pluginType || ""]?.includes(name) === true;
   }
+  private hasDbBackupCapability(): boolean {
+    return this.pluginType === "DBBackupPlugin";
+  }
   async get<T>(serviceName: string): Promise<T> {
     if (serviceName === "subDomainsGetter") {
       return (await this.getSubDomainsGetter()) as T;
@@ -61,6 +65,12 @@ export class TaskServiceGetter implements IServiceGetter {
         throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取本地CA读取能力`);
       }
       return (await this.getLocalCaGetter()) as T;
+    } else if (serviceName === "dbBackupConfig") {
+      if (!this.hasDbBackupCapability()) {
+        throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取数据库备份配置`);
+      }
+      const dbAdapter: DbAdapter = await this.appCtx.getAsync("dbAdapter");
+      return dbAdapter.getBackupConfig() as T;
     } else if (serviceName === "localCaSignerGetter") {
       if (!this.hasLocalCaCapability("localCaSignerGetter")) {
         throw new Error(`插件 ${this.pluginType || "unknown"} 无权获取本地CA签发能力`);

@@ -3,6 +3,7 @@ import { PostgresqlAdapter } from "./postgresql.js";
 import { Config, Init, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { SqlAdapter } from "./d.js";
 import { MysqlAdapter } from "./mysql.js";
+import { DbBackupConfig, normalizeDbBackupConfig } from "./backup.js";
 
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
@@ -10,6 +11,9 @@ export class DbAdapter implements SqlAdapter {
   adapter: SqlAdapter;
   @Config("typeorm.dataSource.default.type")
   dbType: string;
+
+  @Config("typeorm.dataSource.default")
+  dataSourceConfig: Record<string, any>;
 
   @Init()
   async init() {
@@ -36,5 +40,12 @@ export class DbAdapter implements SqlAdapter {
 
   date(columnName: string) {
     return this.adapter.date(columnName);
+  }
+
+  getBackupConfig(): DbBackupConfig {
+    return normalizeDbBackupConfig({
+      rawConfig: this.dataSourceConfig,
+      fallbackType: this.dbType,
+    });
   }
 }

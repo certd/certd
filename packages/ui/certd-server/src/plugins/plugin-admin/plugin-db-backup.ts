@@ -8,6 +8,7 @@ import * as os from "node:os";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
 import { pipeline } from "stream/promises";
+import { createDatabaseDump, DbBackupConfig, getDbBackupFileKind } from "../../modules/db/backup.js";
 const defaultBackupDir = "certd_backup";
 const defaultFilePrefix = "db_backup";
 
@@ -15,8 +16,8 @@ const defaultFilePrefix = "db_backup";
   name: "DBBackupPlugin",
   title: "数据库备份",
   icon: "lucide:database-backup",
-  desc: "【仅管理员可用】仅支持备份SQLite数据库",
-  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Back up the SQLite database." } },
+  desc: "【仅管理员可用】自动识别当前数据库（SQLite/MySQL/PostgreSQL）并备份",
+  i18n: { "en-US": { title: "Database Backup", desc: "[Administrators only] Automatically detect and back up the current database (SQLite/MySQL/PostgreSQL)." } },
   group: pluginGroups.admin.key,
   showRunStrategy: true,
   default: {
@@ -167,40 +168,26 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       throw new Error("保留天数必须是非负整数");
     }
 
-    this.logger.info("开始备份数据库");
-
-    let dbPath = process.env.certd_typeorm_dataSource_default_database;
-    dbPath = dbPath || "./data/db.sqlite";
-    if (!fs.existsSync(dbPath)) {
-      this.logger.error("数据库文件不存在：", dbPath);
-      return;
-    }
-    const dbTmpFilename = `${this.filePrefix}_${dayjs().format("YYYYMMDD_HHmmss")}_sqlite`;
-    const dbZipFilename = `${dbTmpFilename}.zip`;
-    const tempDir = path.resolve(os.tmpdir(), "certd_backup");
-    if (!fs.existsSync(tempDir)) {
-      await fs.promises.mkdir(tempDir, { recursive: true });
-    }
+    const dbConfig = await this.getDbBackupConfig();
+    this.logger.info(`开始备份数据库，当前数据库类型：${dbConfig.type}`);
+    const dbKind = getDbBackupFileKind(dbConfig.type);
+    const timestamp = dayjs().format("YYYYMMDD_HHmmss");
+    const backupBaseName = `${this.filePrefix}_${timestamp}_${dbKind}`;
+    const dbTmpFilename = dbConfig.type === "sqlite" ? backupBaseName : `${backupBaseName}.sql`;
+    const dbZipFilename = `${backupBaseName}.zip`;
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "certd_backup_"));
+    await fs.promises.chmod(tempDir, 0o700);
     const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
     const dbZipPath = path.resolve(tempDir, dbZipFilename);
 
     try {
-      //复制到临时目录
-      await fs.promises.copyFile(dbPath, dbTmpPath);
-      // //本地压缩
-      // const zip = new JSZip();
-      // const stream = fs.createReadStream(dbTmpPath);
-      // // 使用流的方式添加文件内容
-      // zip.file(dbTmpFilename, stream, {binary: true, compression: 'DEFLATE'});
+      await createDatabaseDump({
+        config: dbConfig,
+        outputPath: dbTmpPath,
+        tempDir,
+        logger: this.logger,
+      });
 
-      // const uploadDir = path.resolve('data', 'upload');
-      // if (this.withUpload && fs.existsSync(uploadDir)) {
-      //   zip.folder(uploadDir);
-      // }
-
-      // const content = await zip.generateAsync({type: 'nodebuffer'});
-
-      // await fs.promises.writeFile(dbZipPath, content);
       // 创建可写流
       const outputStream = fs.createWriteStream(dbZipPath);
       const zip = new JSZip();
@@ -247,8 +234,20 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     this.logger.info("数据库备份完成");
   }
 
+  private async getDbBackupConfig(): Promise<DbBackupConfig> {
+    const serviceGetter = this.ctx?.serviceGetter;
+    if (!serviceGetter) {
+      throw new Error("无法获取当前数据库配置，数据库备份配置服务不可用");
+    }
+    const config = await serviceGetter.get<DbBackupConfig>("dbBackupConfig");
+    if (!config?.type || !config?.database) {
+      throw new Error("无法获取当前数据库配置");
+    }
+    return config;
+  }
+
   private async localBackup(dbPath: string, backupDir: string, backupPath: string) {
-    if (!backupPath.startsWith("/")) {
+    if (!path.isAbsolute(backupPath)) {
       backupPath = path.join("./data/", backupPath);
     }
     const dir = path.dirname(backupPath);
@@ -266,8 +265,14 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       const now = Date.now();
       let count = 0;
       files.forEach(file => {
+        if (!file.startsWith(`${this.filePrefix}_`) || !file.endsWith(".zip")) {
+          return;
+        }
         const filePath = path.join(dir, file);
         const stat = fs.statSync(filePath);
+        if (!stat.isFile()) {
+          return;
+        }
         if (now - stat.mtimeMs > this.retainDays * 24 * 60 * 60 * 1000) {
           fs.unlinkSync(filePath as fs.PathLike);
           count++;
