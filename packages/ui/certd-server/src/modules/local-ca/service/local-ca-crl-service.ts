@@ -11,6 +11,12 @@ import { CertRevocationService } from "./cert-revocation-service.js";
 import { LocalCaAccessService, LocalCaScope } from "./local-ca-access-service.js";
 import { createCrl, decryptCaPrivateKey, getCrlInfo as parseCrlInfo, getCertSerialNumber } from "./local-ca-crypto.js";
 
+export type LocalCaCrlSlot = "primary" | "gm";
+
+function normalizeCrlSlot(slot?: string): LocalCaCrlSlot {
+  return slot === "gm" ? "gm" : "primary";
+}
+
 export function normalizeBaseUrl(value?: string) {
   const text = String(value || "").trim();
   if (!text) {
@@ -57,23 +63,26 @@ export class LocalCaCrlService {
   @Inject()
   accessService: LocalCaAccessService;
 
-  async getCrl(id: number) {
+  async getCrl(id: number, slot?: string) {
     const ca = await this.repository.findOne({ where: { id } });
     if (!ca) {
       throw new ValidateException("本地CA不存在");
     }
+    const crlSlot = normalizeCrlSlot(slot);
     if (ca.caType === "root") {
-      if (!ca.lastCrlPem || Number(ca.lastCrlTime || 0) <= 0) {
-        throw new ValidateException("Root CRL尚未生成或已失效；请先创建中间CA或执行显式的Root CRL刷新");
+      const pem = crlSlot === "gm" ? ca.gmLastCrlPem : ca.lastCrlPem;
+      const time = crlSlot === "gm" ? ca.gmLastCrlTime : ca.lastCrlTime;
+      if (!pem || Number(time || 0) <= 0) {
+        throw new ValidateException(crlSlot === "gm" ? "国密Root CRL尚未生成或已失效" : "Root CRL尚未生成或已失效；请先创建中间CA或执行显式的Root CRL刷新");
       }
-      const parsed = new x509.X509Crl(ca.lastCrlPem);
+      const parsed = new x509.X509Crl(pem);
       if (parsed.nextUpdate && parsed.nextUpdate.getTime() <= Date.now()) {
         throw new ValidateException("Root CRL已过期，请通过管理接口执行显式刷新（需2FA/Passkey）");
       }
       return {
-        pem: ca.lastCrlPem,
+        pem,
         der: Buffer.from(parsed.rawData),
-        filename: `local-ca-${ca.id}.crl`,
+        filename: `local-ca-${ca.id}${crlSlot === "gm" ? "-gm" : ""}.crl`,
       };
     }
     const cached = this.readCachedCrl(ca, 60 * 60 * 1000);
@@ -154,8 +163,8 @@ export class LocalCaCrlService {
     throw new ValidateException("CRL生成失败且没有可用缓存，请稍后重试");
   }
 
-  async getCrlInfo(req: LocalCaScope) {
-    const crl = await this.getCrl(req.id);
+  async getCrlInfo(req: LocalCaScope, slot?: string) {
+    const crl = await this.getCrl(req.id, slot);
     const info = parseCrlInfo(crl.pem);
     // 序列号统一大写展示，与证书仓库/吊销记录存储格式一致
     if (Array.isArray(info.entries)) {
@@ -167,13 +176,17 @@ export class LocalCaCrlService {
     };
   }
 
-  private async storeCrlCache(caId: number, crlNumber: number, pem: string) {
+  private async storeCrlCache(caId: number, crlNumber: number, pem: string, slot: LocalCaCrlSlot = "primary") {
     // 只有当前 CRL Number 仍是本次生成值时才能覆盖，避免旧生成覆盖新CRL
+    if (slot === "gm") {
+      const result = await this.repository.createQueryBuilder().update().set({ gmLastCrlPem: pem, gmLastCrlTime: Date.now() } as any).where("id = :id AND gm_crl_number = :crlNumber", { id: caId, crlNumber }).execute();
+      return (result.affected || 0) > 0;
+    }
     const result = await this.repository.createQueryBuilder().update().set({ lastCrlPem: pem, lastCrlTime: Date.now() }).where("id = :id AND crl_number = :crlNumber", { id: caId, crlNumber }).execute();
     return (result.affected || 0) > 0;
   }
 
-  private async nextCrlNumber(caId: number) {
+  private async nextCrlNumber(caId: number, slot: LocalCaCrlSlot = "primary") {
     const manager = this.repository.manager;
     if (!manager?.transaction) {
       throw new ValidateException("数据库事务不可用，无法生成CRL序号");
@@ -181,25 +194,26 @@ export class LocalCaCrlService {
     return await runTransaction(manager, async tx => {
       const repository = tx.getRepository(LocalCaEntity);
       const metadata: any = repository.metadata;
-      const column = metadata?.findColumnWithPropertyName?.("crlNumber")?.databaseName || "crl_number";
+      const property = slot === "gm" ? "gmCrlNumber" : "crlNumber";
+      const column = metadata?.findColumnWithPropertyName?.(property)?.databaseName || (slot === "gm" ? "gm_crl_number" : "crl_number");
       const updated = await repository
         .createQueryBuilder()
         .update()
-        .set({ crlNumber: () => `${column} + 1` })
+        .set({ [property]: () => `${column} + 1` } as any)
         .where("id = :id", { id: caId })
         .execute();
       if (!updated.affected) {
         throw new ValidateException("本地CA不存在");
       }
       const ca = await repository.findOne({ where: { id: caId } });
-      return Number(ca.crlNumber);
+      return Number(ca[property]);
     });
   }
 
-  private async getRevocationEntries(caId: number) {
+  private async getRevocationEntries(caId: number, slot: LocalCaCrlSlot = "primary") {
     const revoked = await this.certRevocationService.listByCa(caId);
     const now = Date.now();
-    return revoked
+    const entries = revoked
       .filter(item => item.serialNumber)
       .filter(item => !item.expiresTime || item.expiresTime > now)
       .map(item => ({
@@ -207,6 +221,12 @@ export class LocalCaCrlService {
         revokeTime: item.revokedTime,
         reason: item.reason,
       }));
+    const intermediates = await this.repository.find({ where: { parentId: caId } });
+    const gmSerials = new Set(intermediates.filter(item => item.parentKeySlot === "gm").map(item => getCertSerialNumber(item.certPem).toUpperCase()));
+    if (slot === "gm") {
+      return entries.filter(item => gmSerials.has(item.serialNumber.toUpperCase()));
+    }
+    return entries.filter(item => !gmSerials.has(item.serialNumber.toUpperCase()));
   }
 
   /**
@@ -214,26 +234,34 @@ export class LocalCaCrlService {
    * Root条目只在创建中间CA、吊销中间CA、显式刷新时变化；条件写入失败说明有并发刷新/吊销，
    * 必须重试，不能把未写入的序号当成成功结果返回。
    */
-  async refreshRootCrlCache(root: LocalCaEntity, rootPrivateKeyPem?: string) {
-    const privateKeyPem = rootPrivateKeyPem || this.decryptCaPrivateKey(root);
+  async refreshRootCrlCache(root: LocalCaEntity, rootPrivateKeyPem?: string, slot: LocalCaCrlSlot = "primary") {
+    let certPem = root.certPem;
+    let privateKeyPem = rootPrivateKeyPem || this.decryptCaPrivateKey(root);
+    if (slot === "gm") {
+      if (!root.gmCertPem || !root.gmPrivateKeyEncrypted) {
+        throw new ValidateException("根CA未生成国密密钥/证书，不能生成国密Root CRL");
+      }
+      certPem = root.gmCertPem;
+      privateKeyPem = rootPrivateKeyPem || decryptCaPrivateKey({ privateKeyEncrypted: root.gmPrivateKeyEncrypted, privateKeyHash: root.gmPrivateKeyHash }, value => this.encryptService.decrypt(value));
+    }
     const maxAttempts = 3;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const crlNumber = await this.nextCrlNumber(root.id);
-      const entries = await this.getRevocationEntries(root.id);
+      const crlNumber = await this.nextCrlNumber(root.id, slot);
+      const entries = await this.getRevocationEntries(root.id, slot);
       const crl = await createCrl({
-        caCertPem: root.certPem,
+        caCertPem: certPem,
         caPrivateKeyPem: privateKeyPem,
         entries,
         crlNumber,
         nextUpdateDays: 365,
       });
-      if (await this.storeCrlCache(root.id, crlNumber, crl.pem)) {
-        logger.info(`[local-ca] root crl generated ca=${root.id} number=${crlNumber} entries=${entries.length} attempts=${attempt + 1}`);
+      if (await this.storeCrlCache(root.id, crlNumber, crl.pem, slot)) {
+        logger.info(`[local-ca] root crl generated ca=${root.id} slot=${slot} number=${crlNumber} entries=${entries.length} attempts=${attempt + 1}`);
         return crlNumber;
       }
-      logger.warn(`[local-ca] root crl cache conflict ca=${root.id} number=${crlNumber} attempt=${attempt + 1}`);
+      logger.warn(`[local-ca] root crl cache conflict ca=${root.id} slot=${slot} number=${crlNumber} attempt=${attempt + 1}`);
     }
-    logger.warn(`[local-ca] root crl refresh exhausted ca=${root.id} attempts=${maxAttempts}`);
+    logger.warn(`[local-ca] root crl refresh exhausted ca=${root.id} slot=${slot} attempts=${maxAttempts}`);
     throw new ValidateException("Root CRL刷新期间发生并发变更，请重试");
   }
 
@@ -248,12 +276,20 @@ export class LocalCaCrlService {
     }
   }
 
-  async refreshRootCrl(req: LocalCaScope) {
+  async refreshRootCrl(req: LocalCaScope, slot?: string) {
     const root = await this.accessService.getOwnedCa(req, true);
     if (root.caType !== "root") {
       throw new ValidateException("只有Root CA可以执行Root CRL刷新");
     }
+    if (slot) {
+      const crlNumber = await this.refreshRootCrlCache(root, undefined, normalizeCrlSlot(slot));
+      return { crlNumber };
+    }
     const crlNumber = await this.refreshRootCrlCache(root);
+    if (root.gmCertPem && root.gmPrivateKeyEncrypted) {
+      const gmCrlNumber = await this.refreshRootCrlCache(root, undefined, "gm");
+      return { crlNumber, gmCrlNumber };
+    }
     return { crlNumber };
   }
 
@@ -267,6 +303,9 @@ export class LocalCaCrlService {
     }
     await this.accessService.getAdminAccess(root.id, req.userId, true);
     const crlNumber = await this.refreshRootCrlCache(root);
+    if (root.gmCertPem && root.gmPrivateKeyEncrypted) {
+      await this.refreshRootCrlCache(root, undefined, "gm");
+    }
     logger.info(`[local-ca] archived root crl refreshed ca=${root.id} number=${crlNumber} user=${req.userId}`);
     return { crlNumber };
   }
@@ -287,9 +326,10 @@ export class LocalCaCrlService {
     return normalizeBaseUrl(installInfo?.bindUrl || "http://127.0.0.1:7001");
   }
 
-  async getCrlUrl(ca: LocalCaEntity) {
+  async getCrlUrl(ca: LocalCaEntity, slot: LocalCaCrlSlot = "primary") {
     const baseUrl = await this.resolveBaseUrl(ca);
-    return `${baseUrl}/api/sys/local-ca/crl?id=${ca.id}`;
+    const suffix = slot === "gm" ? "&slot=gm" : "";
+    return `${baseUrl}/api/sys/local-ca/crl?id=${ca.id}${suffix}`;
   }
 
   async markBaseUrlLocked(caId: number, manager?: EntityManager) {

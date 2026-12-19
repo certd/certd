@@ -14,6 +14,14 @@ describe("acme-client SM2 JWS", () => {
     publicKeyPem = getSm2PublicKeyPem(privateKeyPem);
   });
 
+  it("raw r/s 含前导零时生成规范 DER", () => {
+    const raw = Buffer.alloc(64);
+    raw[31] = 1;
+    raw[63] = 1;
+    const der = normalizeSm2JwsSignature(raw);
+    assert.equal(der.toString("hex"), "3006020101020101");
+  });
+
   it("raw 签名首字节为 0x30 时仍按 r||s 解析", () => {
     const raw = Buffer.alloc(64, 0x11);
     raw[0] = 0x30;

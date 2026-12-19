@@ -1,6 +1,6 @@
 # 国密证书与 ACME Profile
 
-Certd 当前提供 **G1 单证书国密** 与 **G2 国密 ACME** 的基础实现；**G3 双证书/KMC** 尚未实现，不能把单张 SM2 证书等同于完整的国密 TLS 双证书体系。
+Certd 当前提供 **G1 单证书国密**、**G2 国密 ACME** 与 **G3 双证书叶子/KMC/ACME 双 Order** 的服务端基础实现；根 CA 仍按单张 CA 签名证书处理，双证书作用于终端叶子证书，不能把单张 SM2 证书等同于完整的国密 TLS 双证书体系。
 
 ## 支持范围
 
@@ -15,7 +15,7 @@ Certd 当前提供 **G1 单证书国密** 与 **G2 国密 ACME** 的基础实现
 | SM4 存储加密 | 需显式开启 | 默认仍为 AES-256-CBC，显式配置后使用 SM4-GCM |
 | PFX/DER/P7B | SM2 支持 | PFX 额外支持 `SM4-CBC` 加密 |
 | JKS | SM2 不支持 | `jks-go` 不支持 SM2，转换时会跳过或明确报错 |
-| 双证书/KMC | 服务端基础实现 | 提供本地 SM2 KMC、信封封装/解封、双证书配对及 ACME 双 Order（含 auth-01/信封）服务端流程；客户端自动编排和生产 KMC 未完成 |
+| 双证书/KMC | 服务端基础实现 | 提供本地 SM2 KMC、信封封装/解封、双证书配对、双证书叶子签发/吊销、ACME 双 Order 服务端流程及客户端编排入口；生产 KMC、硬件密码机和双证书部署未完成 |
 | `auth-01` 草案 | 服务端可选扩展 | 订单携带 `authKey` 时创建专用 `auth-01` 授权/挑战并验证 SM2 签名；标准 Challenge 不受影响 |
 
 ## 运行环境
@@ -50,11 +50,17 @@ CERTD_ENCRYPT_ALGORITHM=sm4-gcm
 
 `CERTD_ENCRYPT_ALGORITHM=auto` 依赖节点能力，不适合要求一致性的集群部署。SM4-GCM 密文需要节点支持 SM4/SM3；降级到不支持的节点前需回退数据或保留支持 SM4 的节点。
 
+## 根 CA 与中间 CA
+
+- 根 CA 默认只持有单张 CA 签名证书，不采用“签名根证书 + 加密根证书”双证书。
+- 需要同时支持 RSA/ECDSA 与 SM2 时，可在根 CA 记录中显式开启 GM 槽位，作为双算法信任锚共管；它不是国密签名/加密根双证书，两张根证书各自独立导出、CRL 和生命周期。
+- 中间 CA 仍按单算法实例管理：primary 槽位签发标准中间 CA，GM 槽位签发 SM2 中间 CA；SM2 双证书叶子由 SM2 中间 CA 同时签发签名证书和加密证书。
+
 ## 当前限制
 
 - 已覆盖本地 ACME 主流程集成测试：SM2 账户注册/EAB、订单、真实 DNS-01 与 HTTP-01 Challenge、Finalize、证书下载、吊销；续期、账户密钥轮换和吊销后 CRL 端到端验证仍未完成。
 - HTTP-01 真实测试依赖 Linux mount/network namespace 隔离（无权限或环境不支持时测试会 skip）；DNS-01 使用本地 UDP DNS 测试服务器。
 - 尚未使用 GmSSL、Tongsuo 或独立国密 ACME 客户端做交叉互操作验证。
 - 本地 CA 服务层已验证 SM2 创建、签发、吊销；SQLite 并发 EAB 测试受当前 Node 原生驱动绑定影响，需在支持的环境中补跑。
-- G3 已提供本地 KMC、SM2 信封、双证书配对及 ACME 双 Order 服务端自动签发；客户端自动编排、生产 KMC、硬件密码机和双证书部署仍未完成。
+- G3 已提供本地 KMC、SM2 信封、双证书叶子签发/证书仓库/整对吊销、CRL 槽位以及 ACME 双 Order 服务端与客户端编排入口；生产 KMC、硬件密码机、双证书专用部署适配器仍未完成。
 - 未完成 Node/OpenSSL 版本矩阵、Docker/ARM64 和生产环境验收。

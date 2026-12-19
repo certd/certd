@@ -81,6 +81,18 @@ export class LocalCaEntity {
   @Column({ name: "gm_not_after", comment: "附加SM2根证书过期时间(ms)", type: "bigint", nullable: true })
   gmNotAfter: number;
 
+  @Column({ name: "parent_key_slot", comment: "中间CA签发来源根槽位:primary/gm", length: 20, default: "primary" })
+  parentKeySlot: string;
+
+  @Column({ name: "gm_crl_number", comment: "国密根槽位CRL单调递增序号", type: "bigint", default: 0 })
+  gmCrlNumber: number;
+
+  @Column({ name: "gm_last_crl_pem", comment: "国密根槽位最近一次成功生成的CRL", type: "text", nullable: true })
+  gmLastCrlPem: string;
+
+  @Column({ name: "gm_last_crl_time", comment: "国密根槽位最近一次CRL生成时间(ms)", type: "bigint", nullable: true })
+  gmLastCrlTime: number;
+
   @Column({ name: "not_before", comment: "生效时间(ms)", type: "bigint" })
   notBefore: number;
 

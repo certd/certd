@@ -375,9 +375,16 @@ class AcmeClient {
      * ```
      */
 
-    async finalizeOrder(order, csr) {
+    async finalizeOrder(order, csr = null) {
         if (!order.finalize) {
             throw new Error('Unable to finalize order, URL not found');
+        }
+
+        if (csr == null) {
+            const data = {};
+            const resp = await this.api.finalizeOrder(order.finalize, data);
+            resp.data.url = order.url;
+            return resp.data;
         }
 
         if (!Buffer.isBuffer(csr)) {
@@ -555,11 +562,11 @@ class AcmeClient {
      * ```
      */
 
-    async completeChallenge(challenge) {
+    async completeChallenge(challenge, payload = {}) {
         if (this.opts.signal && this.opts.signal.aborted) {
             throw new CancelError('用户取消');
         }
-        const resp = await this.api.completeChallenge(challenge.url, {});
+        const resp = await this.api.completeChallenge(challenge.url, payload);
         return resp.data;
     }
 

@@ -289,7 +289,7 @@ describe("ACME Server SM2 集成路径", function (this: any) {
     assert.equal(auth01Result.status, "valid");
     assert.equal(orders.get(order.id).status, "ready");
 
-    const csr = await createSm2Csr({ domains: ["sm2-acme-test.example"], commonName: "sm2-acme-test.example" });
+    const csr = await createSm2Csr({ domains: ["sm2-acme-test.example"], commonName: "sm2-acme-test.example", privateKeyPem: authKeyPrivatePem });
     const csrDer = Buffer.from(csr.csrPem.replace(/-----[^-]+-----/g, "").replace(/\s/g, ""), "base64");
     const finalizeUrl = `https://certd.example.com/api/acme/1/finalize/${order.id}`;
     const finalizeCtx = ctxFor(`/api/acme/1/finalize/${order.id}`);

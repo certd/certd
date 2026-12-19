@@ -176,8 +176,22 @@ function encodeDerLength(length) {
     return Buffer.from([0x80 | bytes.length, ...bytes]);
 }
 
+function trimDerInteger(bytes) {
+    let start = 0;
+    while (start < bytes.length - 1 && bytes[start] === 0) {
+        start++;
+    }
+    return bytes.subarray(start);
+}
+
 function encodeDerInteger(bytes) {
-    let value = bytes[0] & 0x80 ? Buffer.concat([Buffer.from([0]), bytes]) : bytes;
+    let value = trimDerInteger(bytes);
+    if (value.length === 0) {
+        value = Buffer.from([0]);
+    }
+    if (value[0] & 0x80) {
+        value = Buffer.concat([Buffer.from([0]), value]);
+    }
     return Buffer.concat([Buffer.from([0x02]), encodeDerLength(value.length), value]);
 }
 

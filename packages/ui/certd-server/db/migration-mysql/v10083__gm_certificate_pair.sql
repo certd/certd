@@ -8,6 +8,8 @@ CREATE TABLE `cd_gm_certificate_pair`
   `status`              varchar(20) NOT NULL DEFAULT 'pending',
   `signature_serial`    varchar(100),
   `encryption_serial`   varchar(100),
+  `signature_cert_info_id` integer,
+  `encryption_cert_info_id` integer,
   `signature_cert_pem`  longtext,
   `encryption_cert_pem` longtext,
   `kmc_id`              varchar(50),

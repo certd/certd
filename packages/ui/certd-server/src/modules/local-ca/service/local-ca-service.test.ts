@@ -97,6 +97,7 @@ function createService() {
     createQueryBuilder() {
       let values: any;
       let params: any;
+      let whereSql = "";
       return {
         update() {
           return this;
@@ -105,17 +106,21 @@ function createService() {
           values = data;
           return this;
         },
-        where(_sql: string, data: any) {
+        where(sql: string, data: any) {
+          whereSql = sql;
           params = data;
           return this;
         },
         async execute() {
           const item = store.get(params?.id);
-          if (item && (params?.crlNumber == null || Number(item.crlNumber) === Number(params.crlNumber))) {
-            if (typeof values?.crlNumber === "function") {
-              item.crlNumber = (Number(item.crlNumber) || 0) + 1;
-            } else {
-              Object.assign(item, values);
+          const crlKey = whereSql.includes("gm_crl_number") ? "gmCrlNumber" : "crlNumber";
+          if (item && (params?.crlNumber == null || Number(item[crlKey]) === Number(params.crlNumber))) {
+            for (const [key, value] of Object.entries(values || {})) {
+              if (typeof value === "function") {
+                item[key] = (Number(item[key]) || 0) + 1;
+              } else {
+                item[key] = value;
+              }
             }
             return { affected: 1 };
           }
@@ -421,6 +426,11 @@ describe("LocalCaService", () => {
     assert.equal(new X509Certificate(leaf.certPem).verify(new X509Certificate(sm2IntermediateEntity.certPem).publicKey), true);
     await service.revokeIntermediate({ id: sm2Intermediate.id, userId: 1, reason: "keyCompromise" });
     assert.equal(store.get(sm2Intermediate.id).revoked, true);
+    const revokedSerial = getCertSerialNumber(sm2IntermediateEntity.certPem);
+    const primaryCrl = new x509.X509Crl((await service.getCrl(root.id)).pem);
+    const gmCrl = new x509.X509Crl((await service.getCrl(root.id, "gm")).pem);
+    assert.equal(primaryCrl.findRevoked(revokedSerial), null);
+    assert.ok(gmCrl.findRevoked(revokedSerial));
   });
 
   it("根CA未生成国密密钥时拒绝SM2中间CA，创建后可补生成", async () => {
@@ -474,13 +484,47 @@ describe("LocalCaService", () => {
     });
     await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
     const saved: any[] = [];
-    service.gmPairRepository = { async save(entity: any) { saved.push(entity); return entity; } } as any;
+    service.gmPairRepository = {
+      async save(entity: any) {
+        saved.push(entity);
+        return entity;
+      },
+      async findOne({ where }: any) {
+        return saved.find(item => item.id === where.id) || null;
+      },
+      async update({ id }: any, patch: any) {
+        const item = saved.find(entry => entry.id === id);
+        if (item) Object.assign(item, patch);
+        return { affected: item ? 1 : 0 };
+      },
+    } as any;
+    const certRecords: any[] = [];
+    service.certInfoService = {
+      async find() {
+        return [];
+      },
+      async applyLocalRevocation(req: any) {
+        await service.certRevocationService.record(req);
+      },
+      async recordLocalCaCert(req: any) {
+        const id = certRecords.length + 1;
+        certRecords.push({ id, ...req });
+        return { id };
+      },
+    } as any;
     const result = await service.issueDualLeaf({ id: intermediate.id, userId: 1, domains: ["dual-leaf.sm2.example.com"], validityDays: 30 });
     assert.equal(result.status, "active");
     assert.equal(saved.length, 1);
+    assert.equal(certRecords.length, 2);
+    assert.ok(saved[0].signatureCertInfoId);
+    assert.ok(saved[0].encryptionCertInfoId);
     const intCert = new X509Certificate(store.get(intermediate.id).certPem);
     assert.equal(new X509Certificate(result.signature.certPem).verify(intCert.publicKey), true);
     assert.equal(new X509Certificate(result.encryption.certPem).verify(intCert.publicKey), true);
+    const revoked = await service.revokeDualLeaf({ id: intermediate.id, pairId: result.pairId, userId: 1, reason: "keyCompromise" });
+    assert.equal(revoked.status, "revoked");
+    assert.equal(revoked.serialNumbers.length, 2);
+    assert.equal((await service.certRevocationService.listByCa(intermediate.id)).length, 2);
   });
 
   it("SM2 CA 创建、签发叶子证书并记录吊销", async () => {

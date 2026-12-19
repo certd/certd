@@ -383,6 +383,34 @@ export class AcmeServerService {
     return this.toChallenge(latest, await this.baseUrl(caId));
   }
 
+  private async assertEncryptionSignatureCertReady(txOrderRepo: any, caId: number, account: AcmeAccountEntity, order: AcmeOrderEntity, authKey: any) {
+    const orders = await txOrderRepo.find({ where: { caId, accountId: account.id, status: "valid" } });
+    const expectedIdentifiers = JSON.stringify(JSON.parse(order.identifiers).map((item: any) => `${item.type}:${item.value}`).sort());
+    const authPublicDer = crypto.createPublicKey(sm2JwkToPublicKeyPem(authKey)).export({ type: "spki", format: "der" });
+    for (const candidate of orders || []) {
+      if (candidate.id === order.id || !candidate.certPem) {
+        continue;
+      }
+      const candidateIdentifiers = JSON.stringify(JSON.parse(candidate.identifiers).map((item: any) => `${item.type}:${item.value}`).sort());
+      if (candidateIdentifiers !== expectedIdentifiers) {
+        continue;
+      }
+      try {
+        const cert = new X509Certificate(candidate.certPem);
+        if (new Date(cert.validTo).getTime() <= Date.now()) {
+          continue;
+        }
+        const certPublicDer = cert.publicKey.export({ type: "spki", format: "der" });
+        if (Buffer.compare(certPublicDer, authPublicDer) === 0) {
+          return candidate;
+        }
+      } catch (e) {
+        // ignore invalid historical certs
+      }
+    }
+    throw new AcmeProblem("signingCertRequired", "加密证书Order要求先完成同账户、同域名的有效签名证书Order", 403);
+  }
+
   async finalizeOrder(ctx: any, caId: number, orderId: string, body: any) {
     // CA可用性/ACME总开关由 verifyAccount 内的 getAcmeCa 统一校验，避免事务外再读CA造成归属歧义
     const { account } = await this.verifyAccount(ctx, caId, body);
@@ -480,6 +508,7 @@ export class AcmeServerService {
       try {
         if (isEncryptionOrder) {
           const authKey = JSON.parse(auth01Challenge!.keyAuthorization);
+          await this.assertEncryptionSignatureCertReady(orderRepository, caId, account, order, authKey);
           const recipientPublicKeyPem = sm2JwkToPublicKeyPem(authKey);
           const kmc = new LocalSm2KmcProvider();
           const domains = JSON.parse(order.identifiers).map((item: any) => item.value);

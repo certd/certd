@@ -588,11 +588,11 @@ export class LocalCaController extends CrudController<LocalCaService> {
   }
 
   @Get("/crl", { description: Constants.per.guest, summary: "获取本地CA证书吊销列表（公开，供CDP访问）" })
-  async crl(@Query("id") id: number, @Query("format") format?: string) {
+  async crl(@Query("id") id: number, @Query("format") format?: string, @Query("slot") slot?: string) {
     if (!id) {
       throw new Error("id is required");
     }
-    const crl = await this.service.getCrl(id);
+    const crl = await this.service.getCrl(id, slot);
     this.ctx.set("Cache-Control", "no-cache, must-revalidate");
     if (format === "pem") {
       this.ctx.set("Content-Disposition", `attachment; filename="${crl.filename}.pem"`);

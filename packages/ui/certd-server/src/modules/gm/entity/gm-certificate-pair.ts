@@ -26,6 +26,12 @@ export class GmCertificatePairEntity {
   @Column({ name: "encryption_serial", length: 100, nullable: true })
   encryptionSerial: string;
 
+  @Column({ name: "signature_cert_info_id", nullable: true })
+  signatureCertInfoId: number;
+
+  @Column({ name: "encryption_cert_info_id", nullable: true })
+  encryptionCertInfoId: number;
+
   @Column({ name: "signature_cert_pem", type: "text", nullable: true })
   signatureCertPem: string;
 
