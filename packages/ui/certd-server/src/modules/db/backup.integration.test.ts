@@ -5,7 +5,17 @@ import crypto from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import JSZip from "jszip";
 import type { DbBackupConfig } from "./backup/index.js";
-import { createBackupArchive, createDatabaseDump, decryptBackupArchive, encryptBackupArchive, extractBackupZipEntry, verifyBackupZip, withTempDir } from "./backup/index.js";
+import {
+  createBackupArchive,
+  createDatabaseDump,
+  decryptBackupArchive,
+  encryptBackupArchive,
+  extractBackupZipEntry,
+  generateBackupRsaKeyPair,
+  verifyBackupRsaKeyPair,
+  verifyBackupZip,
+  withTempDir,
+} from "./backup/index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
 
@@ -133,6 +143,7 @@ async function verifyRsaPublicKeyArchive(opts: {
   dbType: DbBackupConfig["type"];
   publicKey: string;
   privateKey: string;
+  privateKeyPassphrase?: string;
 }) {
   const plainZipPath = path.join(opts.tempDir, `plain-${crypto.randomBytes(4).toString("hex")}.zip`);
   const encryptedPath = path.join(opts.tempDir, `backup-${crypto.randomBytes(4).toString("hex")}.zip.enc`);
@@ -157,6 +168,7 @@ async function verifyRsaPublicKeyArchive(opts: {
     inputPath: encryptedPath,
     outputPath: decryptedZipPath,
     privateKey: opts.privateKey,
+    privateKeyPassphrase: opts.privateKeyPassphrase,
   });
   const { dumpBuffer } = await readAndVerifyZip(decryptedZipPath, opts.dumpFilename, opts.dbType);
   return dumpBuffer;
@@ -238,19 +250,60 @@ describe("database backup real database integration", () => {
         writing = false;
         await writerPromise;
 
-        const integrity = await runCommand("sqlite3", [dumpPath, "PRAGMA integrity_check"]);
-        assert.equal(integrity.stdout.trim(), "ok");
-        const index = await runCommand("sqlite3", [dumpPath, "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_wal_txn'"]);
-        assert.equal(index.stdout.trim(), "idx_wal_txn");
-        const brokenTransactions = await runCommand(
-          "sqlite3",
-          [dumpPath, "SELECT COUNT(*) FROM (SELECT txn FROM wal_sample GROUP BY txn HAVING COUNT(*) != 2)"]
+        const dumpFilename = "Certd_db_backup_20261219_v1.48.0_SQLite.sqlite";
+        const verifyRestoredSqlite = async (filePath: string) => {
+          const integrity = await runCommand("sqlite3", [filePath, "PRAGMA integrity_check"]);
+          assert.equal(integrity.stdout.trim(), "ok");
+          const index = await runCommand("sqlite3", [filePath, "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_wal_txn'"]);
+          assert.equal(index.stdout.trim(), "idx_wal_txn");
+          const brokenTransactions = await runCommand(
+            "sqlite3",
+            [filePath, "SELECT COUNT(*) FROM (SELECT txn FROM wal_sample GROUP BY txn HAVING COUNT(*) != 2)"]
+          );
+          assert.equal(brokenTransactions.stdout.trim(), "0");
+          const initialValue = await runCommand("sqlite3", [filePath, "SELECT val FROM wal_sample WHERE txn=0 AND side=1"]);
+          assert.equal(initialValue.stdout.trim(), "wal-data");
+          const plainCount = await runCommand("sqlite3", [filePath, "SELECT COUNT(*) FROM wal_plain"]);
+          assert.equal(plainCount.stdout.trim(), "3000");
+        };
+        const verifyAndRestore = async (label: string, dumpBuffer: Buffer) => {
+          const restoredPath = path.join(tempDir, `restored-${label}.sqlite`);
+          await fs.promises.writeFile(restoredPath, dumpBuffer);
+          await verifyRestoredSqlite(restoredPath);
+        };
+
+        const plain = await verifyArchiveAndExtract({
+          dumpPath,
+          dumpFilename,
+          dbType: "sqlite",
+          zipPath: path.join(tempDir, "backup.zip"),
+        });
+        await verifyAndRestore("plain", plain.dumpBuffer);
+
+        const zipPasswordDump = await verifyZipPasswordArchive({
+          tempDir,
+          dumpPath,
+          dumpFilename,
+          dbType: "sqlite",
+          password: "sqlite-zip-pass:中文!",
+        });
+        await verifyAndRestore("zip-password", zipPasswordDump);
+
+        const keyPair = await generateBackupRsaKeyPair(2048, "sqlite-key-pass-123");
+        assert.equal(
+          verifyBackupRsaKeyPair(keyPair.publicKey, keyPair.privateKey, "sqlite-key-pass-123"),
+          true
         );
-        assert.equal(brokenTransactions.stdout.trim(), "0");
-        const initialValue = await runCommand("sqlite3", [dumpPath, "SELECT val FROM wal_sample WHERE txn=0 AND side=1"]);
-        assert.equal(initialValue.stdout.trim(), "wal-data");
-        const plainCount = await runCommand("sqlite3", [dumpPath, "SELECT COUNT(*) FROM wal_plain"]);
-        assert.equal(plainCount.stdout.trim(), "3000");
+        const rsaDump = await verifyRsaPublicKeyArchive({
+          tempDir,
+          dumpPath,
+          dumpFilename,
+          dbType: "sqlite",
+          publicKey: keyPair.publicKey,
+          privateKey: keyPair.privateKey,
+          privateKeyPassphrase: "sqlite-key-pass-123",
+        });
+        await verifyAndRestore("rsa", rsaDump);
       } finally {
         writing = false;
         await writerPromise.catch(() => undefined);
@@ -336,11 +389,8 @@ describe("database backup real database integration", () => {
           assert.deepEqual(passwordDump, dumpBuffer);
           await restoreAndVerify(passwordDump);
 
-          const keyPair = crypto.generateKeyPairSync("rsa", {
-            modulusLength: 2048,
-            publicKeyEncoding: { type: "spki", format: "pem" },
-            privateKeyEncoding: { type: "pkcs8", format: "pem" },
-          });
+          const keyPair = await generateBackupRsaKeyPair(2048);
+          assert.equal(verifyBackupRsaKeyPair(keyPair.publicKey, keyPair.privateKey), true);
           const keyDump = await verifyRsaPublicKeyArchive({
             tempDir,
             dumpPath: finalDumpPath,
@@ -519,11 +569,10 @@ describe("database backup real database integration", () => {
           assert.deepEqual(passwordDump, dumpBuffer);
           await restoreAndVerify(passwordDump, 2);
 
-          const keyPair = crypto.generateKeyPairSync("rsa", {
-            modulusLength: 2048,
-            publicKeyEncoding: { type: "spki", format: "pem" },
-            privateKeyEncoding: { type: "pkcs8", format: "pem" },
-          });
+          const otherKeyPair = await generateBackupRsaKeyPair(2048);
+          const keyPair = await generateBackupRsaKeyPair(2048, "pg-key-pass-123");
+          assert.equal(verifyBackupRsaKeyPair(keyPair.publicKey, keyPair.privateKey, "pg-key-pass-123"), true);
+          assert.equal(verifyBackupRsaKeyPair(keyPair.publicKey, otherKeyPair.privateKey), false);
           const keyDump = await verifyRsaPublicKeyArchive({
             tempDir,
             dumpPath: finalDumpPath,
@@ -531,6 +580,7 @@ describe("database backup real database integration", () => {
             dbType: "postgres",
             publicKey: keyPair.publicKey,
             privateKey: keyPair.privateKey,
+            privateKeyPassphrase: "pg-key-pass-123",
           });
           assert.deepEqual(keyDump, dumpBuffer);
           await restoreAndVerify(keyDump, 3);
