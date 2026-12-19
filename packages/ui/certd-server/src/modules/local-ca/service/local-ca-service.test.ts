@@ -315,6 +315,7 @@ function createService() {
     "certRevocationService",
     "sysSettingsService",
     "providerSync",
+    "projectService",
   ];
   for (const sub of [accessService, crlService, acmeService]) {
     for (const key of sharedKeys) {
@@ -339,6 +340,13 @@ function createService() {
     async removeForCa() {},
     async onRotated() {},
     async reconcileAll() {},
+  } as any;
+  const projects = new Map<number, any>([[10, { id: 10, userId: -1, adminId: 1, name: "Project 10", disabled: false }]]);
+  (service as any).projectService = {
+    projects,
+    async info(id: number) {
+      return projects.get(Number(id)) || null;
+    },
   } as any;
 
   return { service, store, encryptService, revocations };
@@ -1596,6 +1604,18 @@ describe("LocalCaService", () => {
 
     await service.removeGrant({ id, userId: 1, grantId: userGrant.id });
     assert.equal((await service.listOptions({ userId: 2, projectId: 99 })).length, 0);
+  });
+
+  it("项目授权必须校验项目存在且未禁用", async () => {
+    const { service } = createService();
+    const { id } = await createIssuingCa(service, { name: "Project Validate CA" });
+
+    await assert.rejects(() => service.addGrant({ id, userId: 1, grantProjectId: 999 }), /项目不存在/);
+    (service as any).projectService.projects.set(12, { id: 12, userId: -1, adminId: 1, name: "Disabled Project", disabled: true });
+    await assert.rejects(() => service.addGrant({ id, userId: 1, grantProjectId: 12 }), /项目已禁用/);
+
+    const grant = await service.addGrant({ id, userId: 1, grantProjectId: 10 });
+    assert.equal(grant.projectId, 10);
   });
 
   it("EAB不再绑定用户/项目授权，独立存在", async () => {
