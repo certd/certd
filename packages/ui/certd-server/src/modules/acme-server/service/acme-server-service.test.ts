@@ -588,3 +588,105 @@ describe("AcmeServerService Basic Auth 强制HTTPS", () => {
     await service.assertAccess(makeCtx({ encrypted: false }), 2);
   });
 });
+
+describe("AcmeServerService 创建订单事务内账户状态复查", () => {
+  function createOrderService(driverType: string, freshStatus: string) {
+    const calls: { findOne: any[]; orderSaveCount: number } = { findOne: [], orderSaveCount: 0 };
+    const service: any = new AcmeServerService();
+    service.issuer = {
+      async getAcmeCa() {
+        return { id: 102, allowedDomains: null, acmeConfig: null };
+      },
+      async getCaBaseUrl() {
+        return "https://certd.example.com";
+      },
+      async getAcmeEabProfile() {
+        return { id: "eab-1", allowedDomains: [], privileged: false };
+      },
+    };
+    const staleAccount: any = { id: "acc", caId: 102, eabId: "eab-1", status: "valid", thumbprint: "thumb" };
+    service.verifyAccount = async () => ({
+      jws: { payload: { identifiers: [{ type: "dns", value: "example.com" }] } },
+      account: staleAccount,
+    });
+    const orderRepository = {
+      async count() {
+        return 0;
+      },
+      create(data: any) {
+        return data;
+      },
+      async save(data: any) {
+        calls.orderSaveCount++;
+        return data;
+      },
+    };
+    const childRepository = {
+      create(data: any) {
+        return data;
+      },
+      async save(data: any) {
+        return data;
+      },
+    };
+    service.accountRepository = {
+      manager: {
+        connection: { options: { type: driverType } },
+        async transaction(fn: any) {
+          const tx = {
+            connection: { options: { type: driverType } },
+            getRepository(entity: any) {
+              if (entity?.name === "AcmeAccountEntity") {
+                return {
+                  async findOne(options: any) {
+                    calls.findOne.push(options);
+                    return { id: "acc", caId: 102, eabId: "eab-1", status: freshStatus, thumbprint: "thumb" };
+                  },
+                };
+              }
+              if (entity?.name === "AcmeOrderEntity") {
+                return orderRepository;
+              }
+              return childRepository;
+            },
+          };
+          return await fn(tx);
+        },
+      },
+    };
+    return { service, calls };
+  }
+
+  it("非SQLite：事务内加行锁重查并拒绝已停用账户创建订单", async () => {
+    const { service, calls } = createOrderService("postgres", "deactivated");
+    const ctx: any = { status: 200, set() {} };
+    await assert.rejects(
+      () => service.newOrder(ctx, 102, {}),
+      (e: any) => e.status === 401 && e.type === "unauthorized" && String(e.message).includes("账户已停用，无法创建订单")
+    );
+    assert.equal(calls.findOne.length, 1);
+    assert.deepEqual(calls.findOne[0].lock, { mode: "pessimistic_write" });
+    assert.equal(calls.orderSaveCount, 0);
+  });
+
+  it("SQLite：不支持行锁时仍在事务内重读并拒绝已停用账户创建订单", async () => {
+    const { service, calls } = createOrderService("better-sqlite3", "deactivated");
+    const ctx: any = { status: 200, set() {} };
+    await assert.rejects(
+      () => service.newOrder(ctx, 102, {}),
+      (e: any) => e.status === 401 && String(e.message).includes("账户已停用，无法创建订单")
+    );
+    assert.equal(calls.findOne.length, 1);
+    assert.equal(calls.findOne[0].lock, undefined);
+    assert.equal(calls.orderSaveCount, 0);
+  });
+
+  it("账户仍为valid时正常创建订单", async () => {
+    const { service, calls } = createOrderService("postgres", "valid");
+    const ctx: any = { status: 200, headers: {} as any, set(key: string, value: string) { this.headers[key] = value; } };
+    const order = await service.newOrder(ctx, 102, {});
+    assert.equal(ctx.status, 201);
+    assert.equal(order.status, "pending");
+    assert.equal(calls.orderSaveCount, 1);
+  });
+});
