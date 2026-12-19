@@ -10,7 +10,6 @@ describe("ssl provider features", () => {
     assert.ok(feature);
     assert.equal(feature.preValidated, true);
     assert.equal(feature.directoryUrlFromAccount, true);
-    assert.deepEqual(feature.allowedPrivateKeyTypes, ["rsa_2048", "ec_384"]);
     assert.equal(feature.minOrderPollAttempts, 9);
     assert.deepEqual(feature.finalizeRateLimitRetry, { maxRetries: 3, delayMs: 6000, jitterMs: 3000 });
   });

@@ -34,8 +34,6 @@ export type SslProviderFeature = {
   directoryUrlFormat: string;
   /** 固定使用预验证 */
   preValidated: boolean;
-  /** 允许的私钥算法 */
-  allowedPrivateKeyTypes: string[];
   /** 订单轮询（退避）最少次数 */
   minOrderPollAttempts: number;
   /** 提交签发被限流时的重试参数 */
@@ -51,7 +49,8 @@ const AWS_ACM_FAILURE_GUIDANCE = [
   "1. 在 AWS ACM 控制台确认该域名的「ACME 域名验证」状态为 VALID，且验证范围（精确域名 / 子域名 / 泛域名）覆盖待申请的域名；",
   "2. 确认域名验证使用的 CNAME 记录仍然存在（删除后预验证会失效）；",
   "3. 如果签发仍在进行中，可调大「检查解析重试次数」后重新运行（AWS ACM 下该值低于 9 时按 9 处理）；",
-  "4. 如果提交签发被颁发机构限流，请稍后重新运行，或错开多条 AWS ACM 流水线的运行时间。",
+  "4. 如果提交签发被颁发机构限流，请稍后重新运行，或错开多条 AWS ACM 流水线的运行时间；",
+  "5. 如果提交签发被拒绝（例如 IAM 显式拒绝），确认「加密算法」被该 ACME 端点允许（可用算法以端点配置为准）。",
   `ACME 域名验证文档：${AWS_ACM_LINKS.domainValidationDoc}`,
   `ACME 排障文档：${AWS_ACM_LINKS.troubleshootingDoc}`,
   `ACM 控制台：${AWS_ACM_LINKS.console}`,
@@ -59,7 +58,7 @@ const AWS_ACM_FAILURE_GUIDANCE = [
 
 const AWS_ACM_CSR_REJECTED_GUIDANCE = [
   "颁发机构拒绝了证书签名请求（CSR），与域名验证无关。请确认：",
-  "1. 「加密算法」为 RSA 2048 或 EC 384，且该 ACME 端点允许这种算法；",
+  "1. 「加密算法」被该 ACME 端点允许（可用算法以端点配置为准）；",
   "2. 仍未解决时对照 ACME 排障文档排查。",
   `ACME 排障文档：${AWS_ACM_LINKS.troubleshootingDoc}`,
 ].join("\n");
@@ -71,7 +70,6 @@ const SSL_PROVIDER_FEATURES: Record<string, SslProviderFeature> = {
     directoryUrlPattern: /^https:\/\/acm-acme-enroll\.[a-z0-9]+(?:-[a-z0-9]+)*\.api\.aws\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/directory$/,
     directoryUrlFormat: "https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory",
     preValidated: true,
-    allowedPrivateKeyTypes: ["rsa_2048", "ec_384"],
     // 9 次查询之间退避 5+10+20+30×5 秒，累计 185 秒，覆盖 AWS 要求的至少 120 秒签发等待
     minOrderPollAttempts: 9,
     // AWS 对 FinalizeOrder 限速每 5 秒 1 次

@@ -571,9 +571,9 @@ describe("CertApplyPlugin 预验证与颁发机构的配对", () => {
   });
 });
 
-describe("CertApplyPlugin AWS ACM 私钥算法限制", () => {
-  for (const privateKeyType of ["rsa_2048", "ec_384"]) {
-    it(`支持的算法 ${privateKeyType} 照常下单`, async () => {
+describe("CertApplyPlugin AWS ACM 私钥算法以 ACME 端点为准", () => {
+  for (const privateKeyType of ["rsa_2048", "ec_384", "ec_256", "rsa_4096", "rsa_2048_pkcs1"]) {
+    it(`选择 ${privateKeyType} 时不在下单前拦截，按该算法下单`, async () => {
       await withOrderSpy(async orders => {
         const { plugin } = createAwsApplyPlugin({ privateKeyType });
 
@@ -585,17 +585,15 @@ describe("CertApplyPlugin AWS ACM 私钥算法限制", () => {
     });
   }
 
-  for (const privateKeyType of ["rsa_2048_pkcs1", "ec_256", "rsa_4096"]) {
-    it(`不支持的算法 ${privateKeyType} 在下单前失败并列出支持的算法`, async () => {
-      await withOrderSpy(async orders => {
-        const { plugin, readAccessIds } = createAwsApplyPlugin({ privateKeyType });
+  it("表单切换到 AWS ACM 时只把验证方式设为预验证并清空账号，不改动已选的加密算法", () => {
+    const input = (CertApplyPlugin as any).define.input.sslProvider;
+    const config = new Function("ctx", input.mergeScript)({});
+    const form = { challengeType: "dns", privateKeyType: "rsa_4096", acmeAccountAccessId: 3 };
 
-        await assert.rejects(() => plugin.doCertApply(), assertNonRetryableMatch(/仅支持.*RSA 2048.*EC 384/));
-        assert.equal(orders.length, 0);
-        assert.deepEqual(readAccessIds, [5]);
-      });
-    });
-  }
+    config.component.on.selectedChange({ form, $event: { value: "awsacm" } });
+
+    assert.deepEqual(form, { challengeType: "pre-validated", privateKeyType: "rsa_4096", acmeAccountAccessId: null });
+  });
 });
 
 describe("CertApplyPlugin 预验证失败不重新下单", () => {

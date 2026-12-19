@@ -699,6 +699,30 @@ describe("AcmeService AWS ACM 预验证下单", () => {
     });
   });
 
+  it("提交签发被拒绝（如 IAM 显式拒绝）时，排查引导包含确认加密算法被端点允许", async () => {
+    await withStubbedProbe(async () => {
+      const { service } = await createMockedService({
+        sslProvider: "awsacm",
+        autoImpl: async () => {
+          throw new HttpError({
+            name: "AxiosError",
+            message: "Request failed with status code 403",
+            response: { status: 403, data: { type: "urn:ietf:params:acme:error:unauthorized", detail: "explicit deny in an identity-based policy" }, headers: {} },
+            config: { url: "https://acm-acme-enroll.us-east-1.api.aws/00000000-0000-0000-0000-000000000000/finalize/1", method: "post" },
+          });
+        },
+      });
+
+      await assert.rejects(
+        () => orderPreValidated(service, ["example.com"]),
+        assertWrapped(message => {
+          assert.ok(message.includes("explicit deny in an identity-based policy（HTTP 403，urn:ietf:params:acme:error:unauthorized）"), message);
+          assert.match(message, /加密算法.*端点/);
+        })
+      );
+    });
+  });
+
   it("CSR 被拒绝时给出加密算法引导，不给域名验证排查步骤", async () => {
     await withStubbedProbe(async () => {
       const { service } = await createMockedService({

@@ -26,7 +26,7 @@ AWS Certificate Manager（ACM）提供 ACME 端点，可为 AWS 之外的服务�
 1. 在流水线列表点击 **创建证书流水线**，填写已在 AWS 完成预验证的域名。
 2. **证书颁发机构** 选 **AWS ACM**。**域名验证方式** 会自动变为 **预验证（仅 AWS ACM）** 并锁定，DNS 相关输入随之隐藏。
 3. **ACME账号** 选择上一节生成的 AWS ACM 账号。AWS ACM 的任务只能搭配 AWS ACM 的账号。
-4. **加密算法** 选 RSA 2048 或 EC 384。切换到 AWS ACM 时，不受支持的算法会被改为 RSA 2048。
+4. **加密算法** 选端点允许的算法。Certd 不在本地限制算法，选了端点不允许的算法会在提交签发时被 AWS 拒绝。
 5. 保存并手动运行一次。日志中出现「全部授权已为 valid（预验证）」，随后直接提交签发，通常几十秒内拿到证书。
 
 ## 批量切换颁发机构
@@ -39,7 +39,7 @@ AWS Certificate Manager（ACM）提供 ACME 端点，可为 AWS 之外的服务�
 
 ## 限制
 
-- **私钥算法：** 只支持 RSA 2048 与 EC 384。其他算法在下单前报错。端点还可以进一步限制允许的算法，见 [Issuing certificates through ACME](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-issuance.html)。
+- **私钥算法：** 以端点允许的算法为准，Certd 不做本地限制。AWS 支持哪些算法、端点如何限制，见 [Issuing certificates through ACME](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-issuance.html)。
 - **有效期：** AWS 签发的证书有效期为 45 天。保留默认的到期更新天数即可按时续期。
 - **IP 证书：** 不支持。AWS 的域名验证只针对域名。
 - **签发耗时：** AWS 要求客户端至少等待 2 分钟。AWS ACM 下 **检查解析重试次数** 同时决定签发结果的查询次数，低于 9 时按 9 处理（约 3 分钟）。
@@ -55,7 +55,7 @@ AWS Certificate Manager（ACM）提供 ACME 端点，可为 AWS 之外的服务�
 
 如果升级前已在 **系统设置 → 流水线设置 → 自定义ACME管理** 添加过标识为 `awsacm` 的自定义颁发机构，它会被转为内置的 AWS ACM，原先填写的 Directory URL 等配置不再保留。升级前请记下这个条目的配置。
 
-- 原先指向 AWS ACM 端点的账号可以继续使用。使用 RSA 2048、EC 384 以外算法的流水线会在下单前报错，改为支持的算法即可。
+- 原先指向 AWS ACM 端点的账号可以继续使用。
 - 原先指向其他 CA 的账号会因端点地址格式不符而无法使用。请用另一个标识重新添加为自定义 ACME，重新生成账号，再修改相关流水线。
 
 ## 常见错误
@@ -65,11 +65,11 @@ AWS Certificate Manager（ACM）提供 ACME 端点，可为 AWS 之外的服务�
 | `AWS ACM 需要填写 ACME 端点 Directory URL` | 生成账号时没有填写端点地址。填写端点的 `EndpointUrl` 后重新生成。 |
 | `Directory URL 不是 AWS ACM ACME 端点地址` | 地址格式不对。原样复制 `EndpointUrl`，不要使用端点 ARN 或控制台页面地址。 |
 | `ACME账号的颁发机构…与证书颁发机构…不匹配` | 任务与账号不配套。AWS ACM 的任务选择 AWS ACM 的账号，其他颁发机构的任务不要选 AWS ACM 的账号。 |
-| `AWS ACM 仅支持以下私钥算法` | 把 **加密算法** 改为 RSA 2048 或 EC 384。 |
 | `No valid domain validation for identifiers`（HTTP 403，`rejectedIdentifier`） | 域名没有在这个端点上完成预验证，或验证范围不覆盖它。在 ACM 控制台检查域名验证状态与范围，确认账号对应的是同一个端点。 |
 | `以下域名的授权不是 valid 状态` | 同上。错误中列出的就是未通过的域名，泛域名以 `*.example.com` 列出。 |
 | 订单变为 `invalid`，原因中提到 DNS 或 CNAME | 预验证用的 CNAME 记录被删除或改动。恢复记录，等待域名验证重新变为 `VALID` 后再运行。 |
 | `badCSR`（提交签发时 HTTP 400，或订单变为 `invalid`） | 证书请求被拒，与域名验证无关。检查加密算法是否被端点允许，对照 [排障文档](https://docs.aws.amazon.com/acm/latest/userguide/troubleshooting-acme.html)。 |
+| 提交签发时被拒绝，原因提到 IAM 权限（如 explicit deny） | 加密算法不被端点允许，或 EAB 关联的 IAM 角色缺少权限。改用端点允许的算法，或检查角色策略，对照 [排障文档](https://docs.aws.amazon.com/acm/latest/userguide/troubleshooting-acme.html)。 |
 | 等待签发结果超时 | 签发仍在进行。调大 **检查解析重试次数** 后重新运行。 |
 | `提交签发被颁发机构限流（HTTP 429）` | 同一时间运行的流水线过多。稍后重新运行，或错开定时时间。 |
 | `预验证仅适用于 AWS ACM` | 非 AWS ACM 的任务上留着预验证。重新选择域名验证方式。 |

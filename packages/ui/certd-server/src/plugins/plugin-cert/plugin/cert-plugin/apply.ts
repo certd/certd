@@ -80,10 +80,8 @@ export const PRE_VALIDATED_CHALLENGE_HELPER = `7.  <b>预验证（仅 AWS ACM）
  */
 export const AWS_ACM_SSL_PROVIDER_HELPER =
   "AWS ACM：通过你在 AWS ACM 创建的 ACME 端点签发公共证书，域名需先在 AWS ACM 中完成预验证，并选择 AWS ACM 的 ACME 账号，[使用说明](https://certd.docmirror.cn/guide/use/aws-acm/)";
-export const AWS_ACM_PRIVATE_KEY_TYPE_HELPER = "AWS ACM 仅支持 RSA 2048 与 EC 384，切换到 AWS ACM 时不受支持的算法会改为 RSA 2048";
+export const AWS_ACM_PRIVATE_KEY_TYPE_HELPER = `AWS ACM：可用算法以 ACME 端点允许的为准，[端点说明](${AWS_ACM_LINKS.endpointDoc})`;
 export const AWS_ACM_CHECK_RETRY_HELPER = "AWS ACM：该值同时决定等待签发结果的查询次数，低于 9 时按 9 处理";
-
-const AWS_ACM_ALLOWED_PRIVATE_KEY_TYPES = getSslProviderFeature(AWS_ACM_SSL_PROVIDER).allowedPrivateKeyTypes;
 
 const preferredChainMergeScript = (() => {
   const configs = JSON.stringify(preferredChainConfigs);
@@ -171,7 +169,7 @@ const preferredChainMergeScript = (() => {
         privateKeyType: {
           title: "Key Algorithm",
           optionsMapping: { rsa_2048_pkcs1: "RSA 2048 PKCS#1 (Legacy)" },
-          helper: "Keep the default unless needed. RSA 2048 PKCS#1 produces a legacy RSA certificate.\nAWS ACM supports only RSA 2048 and EC 384; switching to AWS ACM changes an unsupported algorithm to RSA 2048.",
+          helper: `Keep the default unless needed. RSA 2048 PKCS#1 produces a legacy RSA certificate.\nAWS ACM: the allowed algorithms are set by the ACME endpoint. [Endpoint guide](${AWS_ACM_LINKS.endpointDoc})`,
         },
         reuseKey: { title: "Reuse Previous Private Key", helper: "Reuse the previous certificate private key on renewal to keep the public key unchanged. When enabled, renewals will not rotate the private key; disable this option and renew to rotate the key. Falls back to a new key if the old key is missing, invalid or uses a different algorithm." },
         certProfile: {
@@ -390,10 +388,6 @@ ${PRE_VALIDATED_CHALLENGE_HELPER}`,
               const sslProvider = scope.$event ? scope.$event.value : null
               if (sslProvider === '${AWS_ACM_SSL_PROVIDER}') {
                 form.challengeType = '${PRE_VALIDATED_CHALLENGE_TYPE}'
-                const allowedKeyTypes = ${JSON.stringify(AWS_ACM_ALLOWED_PRIVATE_KEY_TYPES)}
-                if (form.privateKeyType && !allowedKeyTypes.includes(form.privateKeyType)) {
-                  form.privateKeyType = 'rsa_2048'
-                }
               } else if (form.challengeType === '${PRE_VALIDATED_CHALLENGE_TYPE}') {
                 // 离开 AWS ACM 时清空验证方式，由用户重新选择，不写入 dns
                 form.challengeType = null
@@ -930,9 +924,6 @@ ${PRE_VALIDATED_CHALLENGE_HELPER}`,
       // 颁发机构与账号的配对检查放在读取任何 DNS / CNAME / HTTP 授权之前
       checkAccountMatchesSslProvider(this.sslProvider, acmeAccount.caType);
     }
-    if (sslProviderFeature) {
-      this.checkPrivateKeyTypeAllowed(sslProviderFeature);
-    }
     // 预验证不需要也不读取任何 DNS / CNAME / HTTP 授权，任务上残留的配置一并忽略
     if (!preValidated) {
       if (this.challengeType === "dns-persist") {
@@ -987,19 +978,6 @@ ${PRE_VALIDATED_CHALLENGE_HELPER}`,
       throw new NonRetryableException("预验证仅适用于 AWS ACM，请为当前颁发机构选择其他域名验证方式");
     }
     return false;
-  }
-
-  /**
-   * 颁发机构限制私钥算法时（AWS ACM），下单前校验；未填写时按 createOrderCsr 的默认算法 rsa_2048 判断
-   */
-  private checkPrivateKeyTypeAllowed(feature: SslProviderFeature) {
-    const privateKeyType = this.privateKeyType || "rsa_2048";
-    if (feature.allowedPrivateKeyTypes.includes(privateKeyType)) {
-      return;
-    }
-    const formatType = (type: string) => type.split("_").join(" ").toUpperCase();
-    const allowed = feature.allowedPrivateKeyTypes.map(formatType).join("、");
-    throw new NonRetryableException(`${feature.title} 仅支持以下私钥算法：${allowed}（当前为 ${formatType(privateKeyType)}），请修改「加密算法」后重新运行`);
   }
 
   protected async orderWithRetry(orderOptions: Parameters<AcmeService["order"]>[0]) {
