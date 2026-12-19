@@ -19,6 +19,7 @@ export type DbBackupDumpOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
   allowMysqlEngineCheckFailure?: boolean;
+  pgDumpPath?: string;
 };
 
 export function getDbBackupFileKind(type: DbBackupType) {

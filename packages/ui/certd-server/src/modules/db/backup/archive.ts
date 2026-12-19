@@ -137,11 +137,11 @@ async function createArchiveInSnapshotDir(opts: {
   snapshotDir: string;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
   const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, zipPassword, logger, snapshotDir } = opts;
-  const dumpStatBefore = await fs.promises.stat(dumpPath);
-  if (!dumpStatBefore.isFile() || dumpStatBefore.size === 0) {
+  const dumpSnapshotPath = path.join(snapshotDir, "dump_snapshot");
+  const dumpHash = await snapshotFileWithHash(dumpPath, dumpSnapshotPath);
+  if (dumpHash.size === 0) {
     throw new Error("数据库备份文件为空或不存在");
   }
-  const dumpHash = await hashFile(dumpPath);
   const manifestFiles: BackupManifestFile[] = [
     {
       name: dumpFilename,
@@ -151,7 +151,7 @@ async function createArchiveInSnapshotDir(opts: {
   ];
 
   const uploadSnapshotFiles: Array<{ snapshotPath: string; manifestName: string; size: number }> = [];
-  const aesEntries: WinZipAesEntry[] = [{ name: dumpFilename, sourcePath: dumpPath, size: dumpHash.size }];
+  const aesEntries: WinZipAesEntry[] = [{ name: dumpFilename, sourcePath: dumpSnapshotPath, size: dumpHash.size }];
   const uploadDirExists = Boolean(withUpload && uploadDir && fs.existsSync(uploadDir));
   if (uploadDirExists) {
     const entries = await collectUploadFiles(uploadDir as string, logger);
@@ -214,11 +214,6 @@ async function createArchiveInSnapshotDir(opts: {
   if (JSON.stringify(verifiedManifest) !== JSON.stringify(manifest)) {
     throw new Error("备份ZIP归档校验失败：manifest与归档内容不一致");
   }
-  const dumpStatAfter = await fs.promises.stat(dumpPath);
-  if (isFileChanged(dumpStatBefore, dumpStatAfter)) {
-    throw new Error("数据库备份文件在归档过程中发生变化");
-  }
-
   const stat = await fs.promises.stat(outputZipPath);
   if (!stat.isFile() || stat.size === 0) {
     throw new Error("数据库备份压缩文件为空");

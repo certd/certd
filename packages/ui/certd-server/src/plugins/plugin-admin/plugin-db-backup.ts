@@ -5,8 +5,9 @@ import dayjs from "dayjs";
 import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
 import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
-import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, generateBackupRsaKeyPair, getDbBackupFileKind, hashFile, verifyBackupRsaKeyPair, withTempDir } from "../../modules/db/backup/index.js";
+import { createBackupArchive, createDatabaseDump, DbBackupConfig, encryptBackupArchive, getDbBackupFileKind, hashFile, verifyBackupRsaKeyPair, withTempDir } from "../../modules/db/backup/index.js";
 import { createRequire } from "node:module";
+import crypto from "node:crypto";
 const defaultBackupDir = "certd_backup";
 const defaultFilePrefix = "Certd_db_backup";
 const require = createRequire(import.meta.url);
@@ -176,10 +177,22 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       action: "GenerateKeyPair",
       placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径，也可点击生成密钥对",
     },
-    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；备份端只保存公钥，可使用自己的公钥，并可选择性输入私钥校验公钥与私钥是否匹配。私钥仅用于本次校验，不会保存或记录；请离线管理私钥。与ZIP密码只能填写一个",
+    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；可点击生成在浏览器本地生成无口令或口令保护密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配。服务器只保存公钥，不保存或记录私钥。与ZIP密码只能填写一个",
     required: false,
   })
   backupKey = "";
+
+  @TaskInput({
+    title: "pg_dump命令路径",
+    component: {
+      name: "a-input",
+      vModel: "value",
+      placeholder: "可选，默认自动选择最高版本pg_dump",
+    },
+    helper: "备份PostgreSQL 18时需安装PostgreSQL 18客户端（postgresql-client-18）。默认自动选择/usr/lib/postgresql下最高版本pg_dump；也可指定路径，例如 /usr/lib/postgresql/18/bin/pg_dump",
+    required: false,
+  })
+  pgDumpPath = "";
 
   @TaskInput({
     title: "允许跳过MySQL一致性检查",
@@ -206,26 +219,6 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   retainDays!: number;
 
   async onInstance() {}
-
-  async onGenerateKeyPair(data: { keySize?: number; passphrase?: string } = {}) {
-    this.checkAdmin();
-    const keySize = Number(data?.keySize || 4096);
-    if (![2048, 3072, 4096].includes(keySize)) {
-      throw new Error("RSA密钥长度仅支持2048、3072或4096位");
-    }
-    const passphrase = data?.passphrase == null ? "" : String(data.passphrase);
-    if (passphrase.length > 1024) {
-      throw new Error("私钥保护口令过长");
-    }
-    const keyPair = await generateBackupRsaKeyPair(keySize, passphrase || undefined);
-    this.logger.info(`已生成RSA-${keySize}密钥对，公钥将保存到任务配置，私钥不会在服务器保存${passphrase ? "（私钥已使用口令保护）" : "（私钥未设置保护口令）"}`);
-    return {
-      publicKey: keyPair.publicKey,
-      privateKey: keyPair.privateKey,
-      keySize,
-      protected: Boolean(passphrase),
-    };
-  }
 
   async onVerifyKeyPair(data: { publicKey?: string; privateKey?: string; passphrase?: string } = {}) {
     this.checkAdmin();
@@ -269,7 +262,10 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const certdVersion = getCertdVersion();
     const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
     const dateLabel = dayjs().format("YYYYMMDD");
-    const backupBaseName = `${this.filePrefix}_${dateLabel}_${versionLabel}_${dbKind}`;
+    const timeLabel = dayjs().format("HHmmss_SSS");
+    const rawStepId = String(this.ctx?.step?.id || "").replaceAll(/[^A-Za-z0-9]/g, "");
+    const uniqueTag = rawStepId ? rawStepId.slice(-8) : crypto.randomBytes(4).toString("hex");
+    const backupBaseName = `${this.filePrefix}_${dateLabel}_${timeLabel}_${uniqueTag}_${versionLabel}_${dbKind}`;
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
     let archiveFilename = `${backupBaseName}.zip`;
     if (this.backupPassword) {
@@ -286,6 +282,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         logger: this.logger,
         signal: this.ctx?.signal,
         allowMysqlEngineCheckFailure: this.allowMysqlEngineCheckFailure,
+        pgDumpPath: this.pgDumpPath || undefined,
       });
 
       const archive = await createBackupArchive({
@@ -359,12 +356,29 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       await fs.promises.mkdir(dir, { recursive: true });
     }
     backupPath = path.resolve(backupPath);
-    await fs.promises.copyFile(dbPath, backupPath);
-    const sourceHash = await hashFile(dbPath);
-    const targetHash = await hashFile(backupPath);
-    if (sourceHash.size !== targetHash.size || sourceHash.sha256 !== targetHash.sha256) {
-      await fs.promises.rm(backupPath, { force: true }).catch(() => undefined);
-      throw new Error("本地备份文件写入后完整性校验失败");
+    const tempPath = `${backupPath}.part-${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      await fs.promises.copyFile(dbPath, tempPath);
+      const sourceHash = await hashFile(dbPath);
+      const targetHash = await hashFile(tempPath);
+      if (sourceHash.size !== targetHash.size || sourceHash.sha256 !== targetHash.sha256) {
+        throw new Error("本地备份文件写入后完整性校验失败");
+      }
+      try {
+        await fs.promises.link(tempPath, backupPath);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EEXIST") {
+          throw new Error(`本地备份文件已存在：${backupPath}`);
+        }
+        if (code === "EPERM" || code === "ENOSYS" || code === "EXDEV" || code === "EACCES") {
+          await fs.promises.copyFile(tempPath, backupPath, fs.constants.COPYFILE_EXCL);
+        } else {
+          throw e;
+        }
+      }
+    } finally {
+      await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
     }
     this.logger.info("备份文件路径：", backupPath);
 

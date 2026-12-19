@@ -11,7 +11,7 @@
     <div class="rsa-key-generator-toolbar">
       <fs-button :loading="generating" :disabled="disabled" type="primary" text="生成RSA密钥对" icon="ion:key-outline" @click="openGenerateDialog" />
       <a-button :disabled="disabled || !value" @click="openVerifyDialog">校验公私钥匹配</a-button>
-      <span class="rsa-key-generator-hint">公钥会保存到任务配置中；私钥仅在生成时显示一次，服务器不会保存或记录，请妥善离线保管</span>
+      <span class="rsa-key-generator-hint">浏览器本地生成密钥对，私钥不会发送到服务器；公钥会保存到任务配置，私钥仅在生成时显示一次，请离线妥善保管</span>
     </div>
     <a-modal v-model:open="generateVisible" title="生成RSA密钥对" :confirm-loading="generating" ok-text="生成" cancel-text="取消" @ok="handleGenerate">
       <a-form layout="vertical">
@@ -56,6 +56,7 @@ import { ComponentPropsType, doRequest } from "/@/components/plugins/lib";
 import { getInputFromForm } from "./utils";
 import { inject, ref } from "vue";
 import { notification } from "ant-design-vue";
+import forge from "node-forge";
 
 defineOptions({
   name: "RsaKeyGenerator",
@@ -157,33 +158,40 @@ async function handleVerify() {
   }
 }
 
+function generateRsaKeyPair(keySizeValue: number, protectPassphrase: string): Promise<{ publicKey: string; privateKey: string }> {
+  return new Promise((resolve, reject) => {
+    forge.pki.rsa.generateKeyPair({ bits: keySizeValue }, (err: any, keypair: any) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      try {
+        const publicKey = forge.pki.publicKeyToPem(keypair.publicKey);
+        let privateKey: string;
+        if (protectPassphrase) {
+          privateKey = forge.pki.encryptRsaPrivateKey(keypair.privateKey, protectPassphrase, { algorithm: "aes256" });
+        } else {
+          privateKey = forge.pki.privateKeyToPem(keypair.privateKey);
+        }
+        resolve({ publicKey, privateKey });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
 async function handleGenerate() {
   if (generating.value) {
     return;
   }
-  const { form } = getScope();
-  const pluginType = getPluginType();
-  const { input, record } = getInputFromForm(form, pluginType);
+  const protectPassphrase = passphrase.value || "";
   generating.value = true;
   try {
-    const res = await doRequest({
-      type: pluginType,
-      typeName: form.type,
-      action: props.action || "GenerateKeyPair",
-      data: {
-        keySize: keySize.value,
-        passphrase: passphrase.value || "",
-      },
-      input,
-      record,
-      fromType: getFromType,
-    });
-    if (!res?.publicKey || !res?.privateKey) {
-      throw new Error("生成密钥对失败：响应数据不完整");
-    }
+    const res = await generateRsaKeyPair(keySize.value, protectPassphrase);
     emit("update:value", res.publicKey);
     generatedPrivateKey.value = res.privateKey;
-    resultProtected.value = Boolean(res.protected);
+    resultProtected.value = Boolean(protectPassphrase);
     passphrase.value = "";
     generateVisible.value = false;
     resultVisible.value = true;
