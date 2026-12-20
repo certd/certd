@@ -329,7 +329,7 @@ export async function verifyBackupZip(
   database_type: string;
   certd_version?: string;
   certd_commit?: string | null;
-  backup_source?: "pipeline" | "manual" | null;
+  backup_source?: "pipeline" | "manual" | "prerestore" | null;
   created_at: string;
   database_summary?: DatabaseBackupSummary | null;
   files: Array<{ name: string; size: number; sha256: string }>;

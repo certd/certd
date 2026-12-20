@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -42,6 +43,7 @@ export type OpenBackupArchiveOptions = {
   filePath: string;
   tempDir: string;
   password?: string;
+  fallbackPassword?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
   logger: ILogger;
@@ -92,19 +94,27 @@ function isNeedZipPasswordError(error: unknown) {
   return message.includes("请提供ZIP密码") || message.includes("使用了不支持的加密格式");
 }
 
-async function verifyZipWithOptionalPassword(zipPath: string, password: string | undefined) {
+async function verifyZipWithOptionalPassword(zipPath: string, password: string | undefined, fallbackPassword?: string) {
   try {
     const manifest = await verifyBackupZip(zipPath);
-    return { needPassword: false as const, encrypted: false, manifest };
+    return { needPassword: false as const, encrypted: false, manifest, usedPassword: undefined as string | undefined };
   } catch (e) {
     if (!isNeedZipPasswordError(e)) {
       throw e;
     }
-    if (!password) {
-      return { needPassword: true as const, encrypted: true, manifest: null };
+    if (password) {
+      const manifest = await verifyBackupZip(zipPath, { password });
+      return { needPassword: false as const, encrypted: true, manifest, usedPassword: password };
     }
-    const manifest = await verifyBackupZip(zipPath, { password });
-    return { needPassword: false as const, encrypted: true, manifest };
+    if (fallbackPassword) {
+      try {
+        const manifest = await verifyBackupZip(zipPath, { password: fallbackPassword });
+        return { needPassword: false as const, encrypted: true, manifest, usedPassword: fallbackPassword };
+      } catch (fallbackError) {
+        // 非系统恢复前自动备份，继续提示用户输入密码
+      }
+    }
+    return { needPassword: true as const, encrypted: true, manifest: null, usedPassword: undefined as string | undefined };
   }
 }
 
@@ -128,25 +138,25 @@ export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise
       privateKeyPassphrase: opts.privateKeyPassphrase,
       signal: opts.signal,
     });
-    const zipResult = await verifyZipWithOptionalPassword(zipPath, opts.password);
+    const zipResult = await verifyZipWithOptionalPassword(zipPath, opts.password, opts.fallbackPassword);
     if (zipResult.needPassword) {
       return { needCredential: true, encryption: "password" };
     }
     return {
       zipPath,
-      password: opts.password,
+      password: zipResult.usedPassword,
       encryption: "key",
       manifest: zipResult.manifest,
     };
   }
 
-  const zipResult = await verifyZipWithOptionalPassword(opts.filePath, opts.password);
+  const zipResult = await verifyZipWithOptionalPassword(opts.filePath, opts.password, opts.fallbackPassword);
   if (zipResult.needPassword) {
     return { needCredential: true, encryption: "password" };
   }
   return {
     zipPath: opts.filePath,
-    password: opts.password,
+    password: zipResult.usedPassword,
     encryption: zipResult.encrypted ? "password" : "plain",
     manifest: zipResult.manifest,
   };
@@ -163,8 +173,12 @@ export function isCompatibleDatabaseType(backupType: DbBackupType, currentType: 
   return isMysqlGroup(backupType) && isMysqlGroup(currentType);
 }
 
+export function isUploadEntryName(name: string) {
+  return /^upload(?:-\d{8})?\//.test(name);
+}
+
 export function resolveDatabaseDumpFilename(manifest: BackupManifest, currentType: DbBackupType) {
-  const files = (manifest.files || []).filter(file => file.name !== "manifest.json" && !file.name.startsWith("upload/"));
+  const files = (manifest.files || []).filter(file => file.name !== "manifest.json" && !isUploadEntryName(file.name));
   const expectedExt = currentType === "sqlite" ? ".sqlite" : ".sql";
   const matched = files.find(file => file.name.toLowerCase().endsWith(expectedExt));
   if (matched) {
@@ -179,6 +193,7 @@ export function resolveDatabaseDumpFilename(manifest: BackupManifest, currentTyp
 export async function previewBackupArchive(opts: {
   filePath: string;
   password?: string;
+  fallbackPassword?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
   currentDbType: DbBackupType;
@@ -190,6 +205,7 @@ export async function previewBackupArchive(opts: {
       filePath: opts.filePath,
       tempDir,
       password: opts.password,
+      fallbackPassword: opts.fallbackPassword,
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
       logger: opts.logger,
@@ -205,6 +221,99 @@ export async function previewBackupArchive(opts: {
       databaseFile: resolveDatabaseDumpFilename(opened.manifest, opts.currentDbType),
     };
   });
+}
+
+function formatUploadDateLabel(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}${month}${day}`;
+}
+
+function getUploadFolderName(entryName: string, manifest: BackupManifest) {
+  const match = entryName.match(/^(upload(?:-\d{8})?)\//);
+  if (!match) {
+    return null;
+  }
+  if (match[1] !== "upload") {
+    return match[1];
+  }
+  const createdAt = manifest.created_at ? new Date(manifest.created_at) : new Date();
+  const date = Number.isNaN(createdAt.getTime()) ? new Date() : createdAt;
+  return `upload-${formatUploadDateLabel(date)}`;
+}
+
+function getUploadRelativePath(entryName: string) {
+  const index = entryName.indexOf("/");
+  if (index < 0) {
+    return null;
+  }
+  return entryName.slice(index + 1);
+}
+
+async function ensureSafeUploadTarget(rootDir: string, relativePath: string) {
+  const segments = relativePath.split("/");
+  const fileName = segments.pop();
+  if (!fileName || fileName === "." || fileName === ".." || segments.some(seg => !seg || seg === "." || seg === "..")) {
+    throw new Error("上传文件路径不合法");
+  }
+  const root = path.resolve(rootDir);
+  await fs.promises.mkdir(root, { recursive: true });
+  let current = root;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    let stat: fs.Stats | null = null;
+    try {
+      stat = await fs.promises.lstat(current);
+    } catch (e: any) {
+      if (e?.code !== "ENOENT") {
+        throw e;
+      }
+    }
+    if (stat) {
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error("上传文件目标目录不安全");
+      }
+    } else {
+      await fs.promises.mkdir(current);
+    }
+  }
+  const target = path.resolve(current, fileName);
+  if (!target.startsWith(root + path.sep)) {
+    throw new Error("上传文件路径不合法");
+  }
+  let targetStat: fs.Stats | null = null;
+  try {
+    targetStat = await fs.promises.lstat(target);
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") {
+      throw e;
+    }
+  }
+  if (targetStat && (targetStat.isSymbolicLink() || !targetStat.isFile())) {
+    throw new Error("上传文件目标路径不安全");
+  }
+  return target;
+}
+
+async function moveExtractedUploadFile(tempPath: string, targetPath: string) {
+  try {
+    await fs.promises.rename(tempPath, targetPath);
+    return;
+  } catch (e: any) {
+    if (e?.code !== "EXDEV") {
+      throw e;
+    }
+  }
+  const partPath = `${targetPath}.part-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    await fs.promises.copyFile(tempPath, partPath, fs.constants.COPYFILE_EXCL);
+    await fs.promises.rename(partPath, targetPath);
+    await fs.promises.rm(tempPath, { force: true });
+  } catch (e) {
+    await fs.promises.rm(partPath, { force: true }).catch(() => undefined);
+    throw e;
+  }
 }
 
 async function restoreSqliteDatabase(dumpPath: string, config: DbBackupConfig, logger: ILogger) {
@@ -350,21 +459,32 @@ async function restorePostgresDatabase(opts: {
   });
 }
 
+export type UploadRestoreResult = {
+  mode: "staging" | "overwrite";
+  dir: string;
+  fileCount: number;
+};
+
 export async function restoreDatabaseFromBackup(opts: {
   filePath: string;
   config: DbBackupConfig;
   password?: string;
+  fallbackPassword?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
   pgDumpPath?: string;
+  overwriteUploads?: boolean;
+  dataDir?: string;
+  beforeRestore?: (manifest: BackupManifest) => Promise<void>;
   logger: ILogger;
   signal?: AbortSignal;
-}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupArchiveEncryption }> {
+}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupArchiveEncryption; uploads?: UploadRestoreResult }> {
   return await withTempDir("certd_db_restore_", async tempDir => {
     const opened = await openBackupArchive({
       filePath: opts.filePath,
       tempDir,
       password: opts.password,
+      fallbackPassword: opts.fallbackPassword,
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
       logger: opts.logger,
@@ -389,6 +509,26 @@ export async function restoreDatabaseFromBackup(opts: {
     if (extracted.size !== manifestFile.size || extracted.sha256 !== manifestFile.sha256) {
       throw new Error("数据库导出文件校验失败，备份包可能已损坏或被篡改");
     }
+    const uploadEntries = opened.manifest.files.filter(file => isUploadEntryName(file.name));
+    const extractedUploads: Array<{ tempPath: string; folderName: string; relativePath: string }> = [];
+    for (let index = 0; index < uploadEntries.length; index++) {
+      const uploadEntry = uploadEntries[index];
+      const folderName = getUploadFolderName(uploadEntry.name, opened.manifest);
+      const relativePath = getUploadRelativePath(uploadEntry.name);
+      if (!folderName || !relativePath) {
+        throw new Error(`上传文件路径不合法：${uploadEntry.name}`);
+      }
+      const uploadTempPath = path.join(tempDir, `upload_entry_${index}`);
+      const extractedUpload = await extractBackupZipEntryToFile(opened.zipPath, uploadEntry.name, uploadTempPath, { password: opened.password });
+      if (extractedUpload.size !== uploadEntry.size || extractedUpload.sha256 !== uploadEntry.sha256) {
+        throw new Error(`上传文件校验失败，备份包可能已损坏或被篡改：${uploadEntry.name}`);
+      }
+      extractedUploads.push({ tempPath: uploadTempPath, folderName, relativePath });
+    }
+
+    if (opts.beforeRestore) {
+      await opts.beforeRestore(opened.manifest);
+    }
     if (opts.config.type === "sqlite") {
       await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
     } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {
@@ -405,10 +545,31 @@ export async function restoreDatabaseFromBackup(opts: {
     } else {
       throw new Error(`不支持的数据库类型：${(opts.config as any).type}`);
     }
+
+    let uploads: UploadRestoreResult | undefined;
+    if (extractedUploads.length > 0) {
+      const dataDir = path.resolve(opts.dataDir || path.resolve("data"));
+      const overwrite = opts.overwriteUploads === true;
+      const folderNames = [...new Set(extractedUploads.map(item => item.folderName))];
+      const singleFolder = !overwrite && folderNames.length === 1 ? folderNames[0] : null;
+      const targetRoot = overwrite ? path.join(dataDir, "upload") : path.join(dataDir, singleFolder || "");
+      for (const item of extractedUploads) {
+        const relativePath = overwrite || singleFolder ? item.relativePath : `${item.folderName}/${item.relativePath}`;
+        const targetPath = await ensureSafeUploadTarget(targetRoot, relativePath);
+        await moveExtractedUploadFile(item.tempPath, targetPath);
+      }
+      opts.logger.info(`[db-backup] 上传文件恢复完成 mode=${overwrite ? "overwrite" : "staging"} dir=${targetRoot} files=${extractedUploads.length}`);
+      uploads = {
+        mode: overwrite ? "overwrite" : "staging",
+        dir: targetRoot,
+        fileCount: extractedUploads.length,
+      };
+    }
     return {
       manifest: opened.manifest,
       databaseFile,
       encryption: opened.encryption,
+      uploads,
     };
   });
 }

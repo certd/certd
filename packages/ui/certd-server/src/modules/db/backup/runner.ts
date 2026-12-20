@@ -31,7 +31,7 @@ export type PrepareDatabaseBackupOptions = {
   uniqueTag?: string;
   certdVersion?: string;
   certdCommit?: string | null;
-  backupSource?: "pipeline" | "manual";
+  backupSource?: "pipeline" | "manual" | "prerestore";
   uploadDir?: string;
   logger: ILogger;
   signal?: AbortSignal;

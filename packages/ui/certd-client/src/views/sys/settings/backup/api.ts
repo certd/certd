@@ -78,7 +78,7 @@ export async function PreviewDbBackup(data: DbBackupCredential): Promise<DbBacku
   });
 }
 
-export async function RestoreDbBackup(data: DbBackupCredential & { verifyToken: string; pgDumpPath?: string }): Promise<any> {
+export async function RestoreDbBackup(data: DbBackupCredential & { verifyToken: string; pgDumpPath?: string; overwriteUploads?: boolean }): Promise<any> {
   return await request({
     url: `${apiPrefix}/restore`,
     method: "post",

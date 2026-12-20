@@ -320,6 +320,7 @@ export default {
     backupSource: "Backup Source",
     sourcePipeline: "Pipeline",
     sourceManual: "Manual",
+    sourcePrerestore: "Automatic Pre-restore Backup",
     encryption: "Encryption",
     databaseFile: "Database File",
     summaryTitle: "Database Summary at Backup Time",
@@ -336,6 +337,12 @@ export default {
     certRevoked: "Revoked",
     certExpiring30d: "Certificates Expiring Within 30 Days",
     archiveFiles: "Files in Archive",
+    uploadRestoreTitle: "Upload Files Restore Mode",
+    overwriteUploads: "Overwrite existing uploaded files (restore into data/upload)",
+    uploadRestoreHelper:
+      "Off: extract upload-yyyymmdd from the backup to data/upload-yyyymmdd for manual copying without overwriting data/upload; On: restore directly into data/upload and overwrite files with the same names.",
+    uploadRestoreStaged: "Upload files extracted to a dated directory for manual copying",
+    uploadRestoreOverwritten: "Upload files restored with overwrite",
     restoreWarningTitle: "Restoring Database Is a High-Risk Operation",
     restoreWarningDesc:
       "Restore will overwrite the current database (upload files are not restored automatically) and requires fresh 2FA/Passkey verification. Restart Certd after restoring to reload database connections and caches.",

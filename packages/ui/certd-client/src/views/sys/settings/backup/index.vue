@@ -179,6 +179,12 @@
               </template>
             </a-table>
 
+            <div class="db-backup-upload-option">
+              <div class="db-backup-upload-option-title">{{ t("certd.sys.settings.dbBackup.uploadRestoreTitle") }}</div>
+              <a-switch v-model:checked="overwriteUploads" />
+              <span class="db-backup-upload-option-label">{{ t("certd.sys.settings.dbBackup.overwriteUploads") }}</span>
+              <div class="helper">{{ t("certd.sys.settings.dbBackup.uploadRestoreHelper") }}</div>
+            </div>
             <a-alert class="mt-4" type="error" show-icon :message="t('certd.sys.settings.dbBackup.restoreWarningTitle')" :description="t('certd.sys.settings.dbBackup.restoreWarningDesc')" />
             <div class="db-backup-restore-actions">
               <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
@@ -369,6 +375,7 @@ const restoreCreds = reactive({
   privateKey: "",
   privateKeyPassphrase: "",
 });
+const overwriteUploads = ref(false);
 
 const manifest = computed(() => restorePreview.value?.manifest || null);
 const summary = computed(() => manifest.value?.database_summary || null);
@@ -403,6 +410,9 @@ const backupSourceLabel = computed(() => {
   }
   if (source === "manual") {
     return t("certd.sys.settings.dbBackup.sourceManual");
+  }
+  if (source === "prerestore") {
+    return t("certd.sys.settings.dbBackup.sourcePrerestore");
   }
   return "-";
 });
@@ -450,6 +460,7 @@ function resetRestoreState() {
   restoreCreds.password = "";
   restoreCreds.privateKey = "";
   restoreCreds.privateKeyPassphrase = "";
+  overwriteUploads.value = false;
 }
 
 function closeRestoreModal() {
@@ -509,6 +520,7 @@ async function confirmRestore() {
         password: restoreCreds.password || undefined,
         privateKey: restoreCreds.privateKey || undefined,
         privateKeyPassphrase: restoreCreds.privateKeyPassphrase || undefined,
+        overwriteUploads: overwriteUploads.value,
         verifyToken,
       });
       notification.success({
@@ -773,6 +785,23 @@ onMounted(async () => {
     width: 100%;
   }
 
+  .db-backup-upload-option {
+    margin-top: 16px;
+    padding: 12px 14px;
+    border: 1px solid #e8edf3;
+    border-radius: 8px;
+    background: #fafcff;
+
+    .db-backup-upload-option-title {
+      margin-bottom: 8px;
+      font-weight: 600;
+    }
+
+    .db-backup-upload-option-label {
+      margin-left: 8px;
+    }
+  }
+
   .db-backup-restore-actions {
     display: flex;
     justify-content: flex-end;
@@ -841,6 +870,11 @@ onMounted(async () => {
 .dark .db-backup-restore-content {
   .db-backup-restore-loading {
     color: rgba(255, 255, 255, 0.45);
+  }
+
+  .db-backup-upload-option {
+    border-color: rgba(148, 163, 184, 0.24);
+    background: rgba(31, 41, 55, 0.72);
   }
 }
 </style>

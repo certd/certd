@@ -14,6 +14,7 @@ describe("SysDbBackupController 恢复2FA校验", () => {
           manifest: { database_type: "sqlite" },
           databaseFile: "dump.sqlite",
           encryption: "none",
+          preRestoreBackup: { filename: "Certd_db_backup_prerestore_test-encrypt.zip", path: "/tmp/pre.zip", encryption: "password" },
         };
       },
       async runBackup(req: any) {
@@ -64,6 +65,8 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       verifyToken: "fresh-token",
     });
     assert.equal(res.data.databaseType, "sqlite");
+    assert.equal(res.data.preRestoreBackupFilename, "Certd_db_backup_prerestore_test-encrypt.zip");
+    assert.match(res.data.message, /恢复前已自动生成加密备份/);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].filename, "backup.zip");
     assert.equal(calls[0].password, "zip-pass");

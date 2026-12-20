@@ -71,13 +71,33 @@ export class SysDbBackupController extends BaseController {
       privateKey: body?.privateKey,
       privateKeyPassphrase: body?.privateKeyPassphrase,
       pgDumpPath: body?.pgDumpPath,
+      overwriteUploads: body?.overwriteUploads === true,
     });
-    await this.auditLog({ content: `从备份恢复数据库：${body?.filename}（类型:${res.manifest.database_type}，加密:${res.encryption}）` });
+    const preRestoreFilename = res.preRestoreBackup?.filename;
+    await this.auditLog({
+      content: `从备份恢复数据库：${body?.filename}（类型:${res.manifest.database_type}，加密:${res.encryption}${preRestoreFilename ? `，恢复前自动备份:${preRestoreFilename}` : ""}）`,
+    });
+    const uploads = res.uploads;
+    let uploadMessage = "";
+    if (uploads) {
+      if (uploads.mode === "overwrite") {
+        uploadMessage = `上传文件已覆盖恢复到 ${uploads.dir}（${uploads.fileCount}个文件）。`;
+      } else {
+        uploadMessage = `上传文件已解压到 ${uploads.dir}（${uploads.fileCount}个文件），请手动复制覆盖需要的文件。`;
+      }
+    }
+    let message = "数据库已恢复，请重启Certd服务以确保数据库连接和缓存生效。";
+    if (preRestoreFilename) {
+      message = `数据库已恢复；恢复前已自动生成加密备份：${preRestoreFilename}。请重启Certd服务以确保数据库连接和缓存生效。`;
+    }
+    message += uploadMessage;
     return this.ok({
       filename: body?.filename,
       databaseType: res.manifest.database_type,
       encryption: res.encryption,
-      message: "数据库已恢复，请重启Certd服务以确保数据库连接和缓存生效",
+      preRestoreBackupFilename: preRestoreFilename,
+      uploads,
+      message,
     });
   }
 

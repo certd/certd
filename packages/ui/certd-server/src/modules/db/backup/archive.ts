@@ -24,7 +24,7 @@ export type BackupManifest = {
   database_type: DbBackupType;
   certd_version?: string;
   certd_commit?: string | null;
-  backup_source?: "pipeline" | "manual" | null;
+  backup_source?: "pipeline" | "manual" | "prerestore" | null;
   created_at: string;
   database_summary?: DatabaseBackupSummary | null;
   files: BackupManifestFile[];
@@ -36,7 +36,14 @@ type UploadFileEntry = {
   relativePath: string;
 };
 
-async function collectUploadFiles(uploadDir: string, logger: ILogger): Promise<UploadFileEntry[]> {
+function formatLocalDateLabel(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}${month}${day}`;
+}
+
+async function collectUploadFiles(uploadDir: string, uploadFolderName: string, logger: ILogger): Promise<UploadFileEntry[]> {
   const files: UploadFileEntry[] = [];
   async function walk(dir: string, relativeDir: string) {
     const entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -58,7 +65,7 @@ async function collectUploadFiles(uploadDir: string, logger: ILogger): Promise<U
       files.push({
         fullPath,
         relativePath,
-        manifestName: `upload/${relativePath}`,
+        manifestName: `${uploadFolderName}/${relativePath}`,
       });
     }
   }
@@ -141,7 +148,7 @@ async function createArchiveInSnapshotDir(opts: {
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
   certdCommit?: string | null;
-  backupSource?: "pipeline" | "manual" | null;
+  backupSource?: "pipeline" | "manual" | "prerestore" | null;
   logger: ILogger;
   snapshotDir: string;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
@@ -162,8 +169,9 @@ async function createArchiveInSnapshotDir(opts: {
   const uploadSnapshotFiles: Array<{ snapshotPath: string; manifestName: string; size: number }> = [];
   const aesEntries: WinZipAesEntry[] = [{ name: dumpFilename, sourcePath: dumpSnapshotPath, size: dumpHash.size }];
   const uploadDirExists = Boolean(withUpload && uploadDir && fs.existsSync(uploadDir));
+  const uploadFolderName = `upload-${formatLocalDateLabel(new Date())}`;
   if (uploadDirExists) {
-    const entries = await collectUploadFiles(uploadDir as string, logger);
+    const entries = await collectUploadFiles(uploadDir as string, uploadFolderName, logger);
     let index = 0;
     for (const entry of entries) {
       const manifestName = normalizeZipEntryName(entry.manifestName);
@@ -209,7 +217,7 @@ async function createArchiveInSnapshotDir(opts: {
     const zip = new JSZip();
     zip.file(dumpFilename, fs.createReadStream(dumpSnapshotPath), { binary: true, compression: "DEFLATE" });
     if (uploadDirExists) {
-      zip.folder("upload");
+      zip.folder(uploadFolderName);
       for (const entry of uploadSnapshotFiles) {
         zip.file(entry.manifestName, fs.createReadStream(entry.snapshotPath), { binary: true, compression: "DEFLATE" });
       }
@@ -251,7 +259,7 @@ export async function createBackupArchive(opts: {
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
   certdCommit?: string | null;
-  backupSource?: "pipeline" | "manual" | null;
+  backupSource?: "pipeline" | "manual" | "prerestore" | null;
   logger: ILogger;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
   try {

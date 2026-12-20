@@ -24,8 +24,8 @@ function hasSqlite3Cli() {
   }
 }
 
-function createSqliteDb(dbPath: string) {
-  execFileSync("sqlite3", [dbPath, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'original'), (2, 'keep');"]);
+function createSqliteDb(dbPath: string, value = "original") {
+  execFileSync("sqlite3", [dbPath, `CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, '${value}'), (2, 'keep');`]);
 }
 
 function querySqlite(dbPath: string, sql: string) {
@@ -312,6 +312,67 @@ done
       const restoredSql = await fs.promises.readFile(copiedDump, "utf8");
       assert.ok(restoredSql.startsWith("DROP SCHEMA IF EXISTS public CASCADE;\nCREATE SCHEMA public;\n"));
       assert.ok(restoredSql.endsWith(dumpContent));
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("恢复时上传文件默认解压到 upload-yyyymmdd，支持覆盖恢复 data/upload", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-admin-upload-restore-test-"));
+    try {
+      const sourceDb = path.join(tempDir, "source.sqlite");
+      const targetDb = path.join(tempDir, "target.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      const uploadSrc = path.join(tempDir, "source-upload");
+      const dataDir = path.join(tempDir, "data");
+      createSqliteDb(sourceDb, "backup-db");
+      execFileSync("sqlite3", [targetDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'old-db');"]);
+      await fs.promises.mkdir(path.join(uploadSrc, "private"), { recursive: true });
+      await fs.promises.writeFile(path.join(uploadSrc, "private", "a.txt"), "upload-file-a");
+      await fs.promises.writeFile(path.join(uploadSrc, "root.txt"), "upload-root");
+      const existingUploadDir = path.join(dataDir, "upload");
+      await fs.promises.mkdir(path.join(existingUploadDir, "private"), { recursive: true });
+      await fs.promises.writeFile(path.join(existingUploadDir, "private", "a.txt"), "old-upload-a");
+      await fs.promises.writeFile(path.join(existingUploadDir, "root.txt"), "old-root");
+
+      const backup = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: sourceDb },
+        backupDir,
+        uploadDir: uploadSrc,
+        withUpload: true,
+        logger,
+      });
+      const uploadEntry = backup.filename;
+      assert.ok(uploadEntry);
+
+      const stagedResult: any = await restoreDatabaseFromBackup({
+        filePath: backup.path,
+        config: { type: "sqlite", database: targetDb },
+        dataDir,
+        overwriteUploads: false,
+        logger,
+      });
+      assert.equal(stagedResult.uploads.mode, "staging");
+      assert.equal(stagedResult.uploads.fileCount, 2);
+      const stagedFolderName = path.basename(stagedResult.uploads.dir);
+      assert.match(stagedFolderName, /^upload-\d{8}$/);
+      assert.equal(await fs.promises.readFile(path.join(stagedResult.uploads.dir, "private", "a.txt"), "utf8"), "upload-file-a");
+      assert.equal(await fs.promises.readFile(path.join(stagedResult.uploads.dir, "root.txt"), "utf8"), "upload-root");
+      assert.equal(await fs.promises.readFile(path.join(existingUploadDir, "private", "a.txt"), "utf8"), "old-upload-a");
+      assert.equal(await fs.promises.readFile(path.join(existingUploadDir, "root.txt"), "utf8"), "old-root");
+      assert.equal(querySqlite(targetDb, "SELECT val FROM sample WHERE id=1"), "backup-db");
+
+      const overwriteResult: any = await restoreDatabaseFromBackup({
+        filePath: backup.path,
+        config: { type: "sqlite", database: targetDb },
+        dataDir,
+        overwriteUploads: true,
+        logger,
+      });
+      assert.equal(overwriteResult.uploads.mode, "overwrite");
+      assert.equal(overwriteResult.uploads.dir, existingUploadDir);
+      assert.equal(await fs.promises.readFile(path.join(existingUploadDir, "private", "a.txt"), "utf8"), "upload-file-a");
+      assert.equal(await fs.promises.readFile(path.join(existingUploadDir, "root.txt"), "utf8"), "upload-root");
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
