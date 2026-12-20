@@ -381,10 +381,17 @@ export default {
     restoreStepUpTitle: "Verify Before Restoring Database",
     restoreStepUpDesc: "Restoring the database is a high-risk operation and will overwrite current data. Complete 2FA or Passkey verification.",
     restoreStepUpMismatchDesc:
-      "Restoring the database is a high-risk operation, and this backup was signed by a different instance key. The automatic pre-restore backup may become undecryptable because the current instance key will be replaced. Confirm you understand the risk, then complete 2FA or Passkey verification.",
-    instanceKeyMismatchTitle: "Backup Instance Key Differs From Current Instance",
-    instanceKeyMismatchDesc:
-      "This backup was signed by another instance or a different key. Restoring will overwrite the current database and replace the current instance signing key; the automatic encrypted pre-restore backup may become undecryptable. Ensure necessary data is safely preserved before continuing.",
+      "Restoring the database is a high-risk operation, and the backup instance identity/key differs from the current instance or cannot be confirmed. The current instance's original system encryption key may be overwritten, and the pre-restore backup may no longer be decryptable with the restored database's key. Confirm you have saved the current instance's complete database, system encryption key, and required key material offline, then complete 2FA or Passkey verification.",
+    instanceCheckDifferentTitle: "Backup Is From Another Certd Instance",
+    instanceCheckDifferentDesc:
+      "This backup's instance_id differs from the current instance. The current instance's original system encryption key may be overwritten by the source instance database. After a successful restore, the pre-restore backup created in this operation may no longer be decryptable with the restored database's key. If you may need to roll back, save the current instance's complete database, system encryption key, and required key material offline first.",
+    instanceCheckKeyChangedTitle: "Same Instance but Signing Key Changed",
+    instanceCheckKeyChangedDesc:
+      "The backup's instance_id matches the current instance, but the signing key fingerprint differs. The current instance's original system encryption key may be overwritten by the backup database. After a successful restore, the pre-restore backup created in this operation may no longer be decryptable with the restored database's key. If you may need to roll back, save the current instance's complete database, system encryption key, and required key material offline first.",
+    instanceCheckUnknownTitle: "Backup Source or Current Instance Identity Cannot Be Confirmed",
+    instanceCheckUnknownDesc:
+      "The current instance has no signing key yet, or this old backup lacks instance_id/key_id information, so consistency cannot be confirmed. The current instance's original system encryption key may be overwritten by the backup database, and the pre-restore backup may no longer be decryptable with the restored database's key. If you may need to roll back, save the current instance's complete database, system encryption key, and required key material offline first.",
+    acceptInstanceMismatchRisk: "I understand the instance mismatch/unknown identity risk and still want to restore",
     encryptionKey: "RSA Key Encryption",
     encryptionPassword: "ZIP Password Encryption",
     encryptionPlain: "Not Encrypted",
