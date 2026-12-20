@@ -136,7 +136,7 @@
 
           <template v-else-if="restorePreview">
             <div class="db-backup-preview-header">
-              <a-tag color="blue">{{ encryptionLabel }}</a-tag>
+              <a-tag :color="encryptionColor">{{ encryptionLabel }}</a-tag>
               <span class="file-name">{{ restoreFile?.name }}</span>
             </div>
             <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
@@ -287,13 +287,13 @@ function getFileEncryptionLabel(file: api.DbBackupFileItem) {
 function getFileEncryptionColor(file: api.DbBackupFileItem) {
   const encryption = getFileEncryption(file);
   if (encryption === "key") {
-    return "purple";
+    return "green";
   }
   if (encryption === "password") {
-    return "orange";
+    return "purple";
   }
   if (encryption === "none") {
-    return "green";
+    return "orange";
   }
   return "default";
 }
@@ -413,6 +413,17 @@ const encryptionLabel = computed(() => {
     return t("certd.sys.settings.dbBackup.encryptionPassword");
   }
   return t("certd.sys.settings.dbBackup.encryptionPlain");
+});
+
+const encryptionColor = computed(() => {
+  const encryption = restorePreview.value?.encryption;
+  if (encryption === "key") {
+    return "green";
+  }
+  if (encryption === "password") {
+    return "purple";
+  }
+  return "orange";
 });
 
 const adminModeLabel = computed(() => {
@@ -633,18 +644,23 @@ onMounted(async () => {
     align-items: center;
     justify-content: center;
     border-radius: 10px;
-    color: #1677ff;
-    background: rgba(22, 119, 255, 0.08);
+    color: #8c8c8c;
+    background: rgba(140, 140, 140, 0.12);
     font-size: 20px;
 
-    &.is-password {
+    &.is-none {
       color: #d48806;
       background: rgba(250, 173, 20, 0.14);
     }
 
-    &.is-key {
+    &.is-password {
       color: #722ed1;
       background: rgba(114, 46, 209, 0.1);
+    }
+
+    &.is-key {
+      color: #389e0d;
+      background: rgba(82, 196, 26, 0.12);
     }
 
     &.is-unknown {
