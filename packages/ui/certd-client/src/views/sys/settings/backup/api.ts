@@ -46,6 +46,9 @@ export type DbBackupRunResult = {
   size: number;
   sha256: string;
   encryption: "none" | "password" | "key";
+  encryptionRequested?: "none" | "password" | "key";
+  encryptionDowngraded?: boolean;
+  encryptionFallbackReason?: string;
   createdAt: string;
   summary?: any;
 };

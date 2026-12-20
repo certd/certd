@@ -361,6 +361,7 @@ export default {
     listFailed: "获取备份文件列表失败",
     backupSuccess: "备份完成：{filename}",
     backupSuccessWithMode: "备份完成：{filename}（加密方式：{mode}）",
+    backupDowngradedWithMode: "备份已完成，但RSA公钥加密失败，实际已降级为{mode}：{filename}。原因：{reason}",
     backupStepUpTitle: "手动备份数据库验证",
     backupStepUpDesc: "手动备份可能导出数据库敏感数据，请完成 2FA 或 Passkey 验证",
     plaintextConfirmTitle: "确认生成未加密备份？",

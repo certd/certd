@@ -7,6 +7,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSettingService } from "./db-backup-setting-service.js";
+import { leaveRestoreMaintenance, restoreMaintenance } from "./backup/maintenance.js";
 import {
   DbBackupSigningService,
   buildBackupSigningKeyFromPrivate,
@@ -878,6 +879,48 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       await service.deleteBackupFile({ dir: configuredDir, filename: "valid-backup.zip" });
       assert.equal(fs.existsSync(validBackupPath), false);
     } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("DbBackupSettingService 恢复严重故障保护", () => {
+  it("恢复进入严重故障状态时保持写入保护并持久化标记，保护状态下重试成功后清除标记", async () => {
+    leaveRestoreMaintenance();
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-critical-service-test-"));
+    const dataDir = path.join(tempDir, "data");
+    const markerPath = path.join(dataDir, ".db-restore-critical.json");
+    try {
+      const service = new DbBackupSettingService();
+      service.dataDir = dataDir;
+      (service as any).restoreBackupInternal = async () => {
+        const err: any = new Error("MySQL自动回滚失败");
+        err.restoreCriticalFailure = true;
+        throw err;
+      };
+      await assert.rejects(() => service.restoreBackup({ filename: "failed.zip" }), /MySQL自动回滚失败.*写入保护状态/);
+      assert.equal(restoreMaintenance.isActive(), true);
+      assert.match(restoreMaintenance.getCriticalReason() || "", /MySQL自动回滚失败/);
+      assert.ok(fs.existsSync(markerPath));
+      const marker = JSON.parse(await fs.promises.readFile(markerPath, "utf8"));
+      assert.match(marker.reason, /MySQL自动回滚失败/);
+
+      (service as any).restoreBackupInternal = async () => {
+        throw new Error("重试再次失败");
+      };
+      await assert.rejects(() => service.restoreBackup({ filename: "retry.zip" }), /重试再次失败.*写入保护状态/);
+      assert.equal(restoreMaintenance.isActive(), true);
+      assert.match(restoreMaintenance.getCriticalReason() || "", /故障保护状态下重试恢复失败/);
+
+      (service as any).restoreBackupInternal = async () => ({ ok: true });
+      const result: any = await service.restoreBackup({ filename: "success.zip" });
+      assert.equal(result.ok, true);
+      assert.equal(restoreMaintenance.isActive(), false);
+      assert.equal(restoreMaintenance.getCriticalReason(), null);
+      assert.equal(fs.existsSync(markerPath), false);
+    } finally {
+      restoreMaintenance.clearCriticalFailure(markerPath);
+      leaveRestoreMaintenance();
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });

@@ -49,6 +49,9 @@ export type PreparedDatabaseBackup = {
   certdVersion?: string;
   certdCommit: string | null;
   encryption: BackupEncryptionMode;
+  encryptionRequested?: BackupEncryptionMode;
+  encryptionDowngraded?: boolean;
+  encryptionFallbackReason?: string;
   createdAt: string;
 };
 
@@ -257,7 +260,11 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   let finalPath: string;
   let finalSha256: string;
   let encryption: BackupEncryptionMode;
+  let encryptionRequested: BackupEncryptionMode = "none";
+  let encryptionDowngraded = false;
+  let encryptionFallbackReason: string | undefined;
   if (backupKey) {
+    encryptionRequested = "key";
     const plainArchivePath = path.resolve(tempDir, plainArchiveFilename);
     await buildArchive(plainArchivePath);
     const encryptedPath = path.resolve(tempDir, keyArchiveFilename);
@@ -287,7 +294,9 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
       if (!backupPassword) {
         throw e;
       }
-      logger.warn(`数据库备份RSA公钥加密失败，已降级使用ZIP密码加密：${e?.message || e}`);
+      encryptionDowngraded = true;
+      encryptionFallbackReason = String(e?.message || e);
+      logger.warn(`数据库备份RSA公钥加密失败，已降级使用ZIP密码加密：${encryptionFallbackReason}`);
       const passwordArchivePath = path.resolve(tempDir, passwordArchiveFilename);
       const archive = await buildArchive(passwordArchivePath, backupPassword);
       finalFilename = passwordArchiveFilename;
@@ -296,6 +305,7 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
       encryption = "password";
     }
   } else if (backupPassword) {
+    encryptionRequested = "password";
     const passwordArchivePath = path.resolve(tempDir, passwordArchiveFilename);
     const archive = await buildArchive(passwordArchivePath, backupPassword);
     finalFilename = passwordArchiveFilename;
@@ -314,6 +324,10 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   if (!stat.isFile() || stat.size === 0) {
     throw new Error("数据库备份压缩文件为空");
   }
+  const actualEncryption = await detectLocalBackupEncryption(finalPath);
+  if (actualEncryption !== encryption) {
+    throw new Error(`备份文件实际加密方式(${actualEncryption})与预期(${encryption})不一致，已中止保存`);
+  }
   return {
     filename: finalFilename,
     path: finalPath,
@@ -323,6 +337,9 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
     certdCommit,
     encryption,
+    encryptionRequested,
+    encryptionDowngraded,
+    encryptionFallbackReason,
     createdAt: new Date().toISOString(),
   };
 }

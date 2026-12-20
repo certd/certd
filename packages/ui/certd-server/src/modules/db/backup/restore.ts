@@ -14,6 +14,12 @@ import { withTempDir } from "./temp.js";
 import { extractBackupZipEntryToFile, verifyBackupZip, type BackupZipLimits } from "./zip-verify.js";
 import { isStandardBackupFileName, type BackupManifest } from "./archive.js";
 import { checkBackupInstanceIdentity, verifyBackupManifestSignature, type BackupInstanceCheck, type BackupSignatureState } from "./signing.js";
+import {
+  clearRestoreJournal,
+  createRestoreJournal,
+  updateRestoreJournalState,
+  writeRestoreJournal,
+} from "./restore-journal.js";
 
 const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
 const SQLITE_FILE_MAGIC = Buffer.from("SQLite format 3\u0000", "ascii");
@@ -1359,7 +1365,20 @@ export async function restoreDatabaseFromBackup(opts: {
     let uploadStagingDir: string | null = null;
     let uploadTargetRoot: string | null = null;
     let uploadTargetCommitted = false;
-    const cleanupUploadWorkspace = async () => {
+    let preserveUploadWorkspace = false;
+    const uploadMode = extractedUploads.length > 0 ? (overwriteUploads ? "overwrite" : "staging") : "none";
+    await fs.promises.mkdir(dataDir, { recursive: true });
+    const restoreJournal = createRestoreJournal({
+      dataDir,
+      dbType: opts.config.type,
+      overwriteUploads,
+      uploadMode,
+    });
+    await writeRestoreJournal(dataDir, restoreJournal);
+    const cleanupUploadWorkspace = async (force = false) => {
+      if (preserveUploadWorkspace && !force) {
+        return;
+      }
       if (uploadTempRoot) {
         const tempRoot = uploadTempRoot;
         uploadTempRoot = null;
@@ -1385,6 +1404,11 @@ export async function restoreDatabaseFromBackup(opts: {
           await fs.promises.chmod(uploadTempRoot, 0o700);
           uploadStagingDir = path.join(uploadTempRoot, "upload");
           const currentUploadDir = path.join(dataDir, "upload");
+          restoreJournal.uploadTempRoot = uploadTempRoot;
+          restoreJournal.uploadStagingDir = uploadStagingDir;
+          restoreJournal.uploadDir = currentUploadDir;
+          restoreJournal.uploadBackupDir = path.join(uploadTempRoot, "upload-original");
+          await writeRestoreJournal(dataDir, restoreJournal);
           await copyUploadDirectoryForStaging(currentUploadDir, uploadStagingDir);
           for (const item of extractedUploads) {
             const target = await openSafeUploadTarget(uploadStagingDir, item.relativePath);
@@ -1398,6 +1422,8 @@ export async function restoreDatabaseFromBackup(opts: {
           const folderNames = [...new Set(extractedUploads.map(item => item.folderName))];
           const singleFolder = folderNames.length === 1 ? folderNames[0] : null;
           uploadTargetRoot = singleFolder ? await createUniqueUploadStagingDir(dataDir, singleFolder) : await createUniqueUploadStagingDir(dataDir, "upload-restore");
+          restoreJournal.uploadTargetRoot = uploadTargetRoot;
+          await writeRestoreJournal(dataDir, restoreJournal);
           for (const item of extractedUploads) {
             const relativePath = singleFolder ? item.relativePath : `${item.folderName}/${item.relativePath}`;
             const target = await openSafeUploadTarget(uploadTargetRoot, relativePath);
@@ -1413,6 +1439,8 @@ export async function restoreDatabaseFromBackup(opts: {
       if (opts.beforeRestore) {
         await opts.beforeRestore(opened.manifest);
       }
+      restoreJournal.dbRestoreStarted = true;
+      await writeRestoreJournal(dataDir, restoreJournal);
       if (opts.config.type === "sqlite") {
         await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
       } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {
@@ -1430,6 +1458,7 @@ export async function restoreDatabaseFromBackup(opts: {
       } else {
         throw new Error(`不支持的数据库类型：${(opts.config as any).type}`);
       }
+      await updateRestoreJournalState(dataDir, restoreJournal, "DB_RESTORED");
 
       if (extractedUploads.length > 0) {
         if (overwriteUploads) {
@@ -1456,7 +1485,13 @@ export async function restoreDatabaseFromBackup(opts: {
               try {
                 await fs.promises.rename(originalUploadBackupDir, uploadDir);
               } catch (rollbackError: any) {
-                throw new Error(`上传文件目录发布失败（${e?.message || e}），且上传目录回滚失败：${rollbackError?.message || rollbackError}`);
+                preserveUploadWorkspace = true;
+                restoreJournal.state = "CRITICAL";
+                restoreJournal.lastError = `上传文件目录发布失败（${e?.message || e}），且上传目录回滚失败：${rollbackError?.message || rollbackError}`;
+                await writeRestoreJournal(dataDir, restoreJournal).catch(() => undefined);
+                const criticalError: any = new Error(restoreJournal.lastError);
+                criticalError.restoreCriticalFailure = true;
+                throw criticalError;
               }
             }
             throw e;
@@ -1469,6 +1504,10 @@ export async function restoreDatabaseFromBackup(opts: {
           opts.logger.info(`[db-backup] 上传文件恢复完成 mode=staging dir=${uploadTargetRoot} files=${extractedUploads.length}`);
         }
       }
+      await updateRestoreJournalState(dataDir, restoreJournal, "UPLOAD_COMMITTED");
+      await updateRestoreJournalState(dataDir, restoreJournal, "COMPLETED");
+      await cleanupUploadWorkspace();
+      await clearRestoreJournal(dataDir);
       return {
         manifest: opened.manifest,
         databaseFile,
@@ -1477,6 +1516,18 @@ export async function restoreDatabaseFromBackup(opts: {
         instanceCheck,
         uploads,
       };
+    } catch (e: any) {
+      if (e?.restoreCriticalFailure) {
+        preserveUploadWorkspace = true;
+        if (restoreJournal.state !== "CRITICAL") {
+          restoreJournal.state = "CRITICAL";
+          restoreJournal.lastError = String(e?.message || e);
+          await writeRestoreJournal(dataDir, restoreJournal).catch(() => undefined);
+        }
+      } else if (restoreJournal.dbRestoreStarted !== true && restoreJournal.state === "PREPARING") {
+        await clearRestoreJournal(dataDir).catch(() => undefined);
+      }
+      throw e;
     } finally {
       await cleanupUploadWorkspace();
     }

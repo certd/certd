@@ -4,7 +4,7 @@ import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { cache, logger } from "@certd/basic";
 import { BaseSettings, EncryptService, SysSettingsService } from "@certd/lib-server";
 import { DbAdapter } from "./index.js";
-import { enterRestoreMaintenance, leaveRestoreMaintenance } from "./backup/maintenance.js";
+import { enterRestoreMaintenance, leaveRestoreMaintenance, restoreMaintenance } from "./backup/maintenance.js";
 import {
   DEFAULT_BACKUP_DIR,
   DEFAULT_FILE_PREFIX,
@@ -395,11 +395,30 @@ export class DbBackupSettingService {
   }
 
   async restoreBackup(req: DbBackupRestoreRequest) {
+    const markerPath = path.join(path.resolve(this.dataDir), ".db-restore-critical.json");
+    const wasCritical = Boolean(restoreMaintenance.getCriticalReason());
     await enterRestoreMaintenance();
+    let keepMaintenance = false;
     try {
-      return await this.restoreBackupInternal(req);
+      const result = await this.restoreBackupInternal(req);
+      restoreMaintenance.clearCriticalFailure(markerPath);
+      return result;
+    } catch (e: any) {
+      const criticalFailure = e?.restoreCriticalFailure === true;
+      if (criticalFailure || wasCritical) {
+        keepMaintenance = true;
+        let reason = String(e?.message || e);
+        if (wasCritical && !criticalFailure) {
+          reason = `故障保护状态下重试恢复失败：${reason}`;
+        }
+        restoreMaintenance.enterCriticalFailure(reason, markerPath);
+        e.message = `${reason}；系统已进入写入保护状态，需人工检查数据库和上传目录并手动处理`;
+      }
+      throw e;
     } finally {
-      leaveRestoreMaintenance();
+      if (!keepMaintenance) {
+        leaveRestoreMaintenance();
+      }
     }
   }
 
@@ -453,7 +472,8 @@ export class DbBackupSettingService {
             signManifest: manifest => this.signingService.signManifest(manifest),
             logger,
           });
-          if (backup.encryption !== "key" || !backup.filename.endsWith("-encrypt.zip.enc")) {
+          const actualPreRestoreEncryption = await detectLocalBackupEncryption(backup.path);
+          if (backup.encryption !== "key" || actualPreRestoreEncryption !== "key" || !backup.filename.endsWith("-encrypt.zip.enc")) {
             await fs.promises.rm(backup.path, { force: true }).catch(() => undefined);
             throw new Error("恢复前自动备份未按要求使用实例密钥加密，已取消恢复");
           }
@@ -480,6 +500,10 @@ export class DbBackupSettingService {
         logger,
       });
     } catch (e: any) {
+      if (e?.restoreCriticalFailure === true) {
+        logger.error(`[db-backup] 数据库恢复进入严重故障状态，保留恢复材料和恢复前自动备份供人工处理：${preRestoreBackup?.filename || "无"}`);
+        throw e;
+      }
       if (preRestoreBackup && preRestorePrivateKey) {
         logger.warn(`[db-backup] 数据库恢复失败，开始使用恢复前自动备份回滚：${preRestoreBackup.filename}`);
         try {
@@ -498,7 +522,11 @@ export class DbBackupSettingService {
           logger.info(`[db-backup] 已从恢复前自动备份回滚：${preRestoreBackup.filename}`);
         } catch (rollbackError: any) {
           logger.error(`[db-backup] 恢复前自动备份回滚失败，请手动使用 ${preRestoreBackup.filename} 恢复：${rollbackError?.message || rollbackError}`);
-          throw new Error(`${e?.message || e}；自动回滚失败，请使用恢复前备份 ${preRestoreBackup.filename} 手动恢复`);
+          const criticalError: any = new Error(
+            `${e?.message || e}；自动回滚失败（${rollbackError?.message || rollbackError}），请使用恢复前备份 ${preRestoreBackup.filename} 手动恢复，数据库或上传目录可能处于部分恢复状态`
+          );
+          criticalError.restoreCriticalFailure = true;
+          throw criticalError;
         }
       }
       throw e;

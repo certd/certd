@@ -152,6 +152,45 @@ async function openCentralEntries(
       });
       offset = entryEnd;
     }
+    const eocdPosition = fileSize - tailSize + eocdIndex;
+    if (centralDirOffset + centralDirSize > eocdPosition) {
+      throw new Error("备份ZIP文件损坏：中央目录与目录结束记录重叠");
+    }
+    const seenNames = new Set<string>();
+    for (const entry of entries) {
+      if (seenNames.has(entry.name)) {
+        if (entry.name === "manifest.json") {
+          throw new Error("备份ZIP必须且只能包含一个manifest.json");
+        }
+        throw new Error(`备份ZIP包含重复条目：${entry.name}`);
+      }
+      seenNames.add(entry.name);
+    }
+    const sortedEntries = [...entries].sort((a, b) => a.localOffset - b.localOffset);
+    let previousEnd = 0;
+    for (const entry of sortedEntries) {
+      if (entry.localOffset < previousEnd) {
+        throw new Error(`备份ZIP条目数据区重叠：${entry.name}`);
+      }
+      if (entry.localOffset + 30 > centralDirOffset) {
+        throw new Error(`备份ZIP本地文件头侵入中央目录区域：${entry.name}`);
+      }
+      const localHeader = Buffer.alloc(30);
+      await readExact(handle, localHeader, 30, entry.localOffset);
+      if (localHeader.readUInt32LE(0) !== 0x04034b50) {
+        throw new Error(`备份ZIP文件损坏：条目本地头无效（${entry.name}）`);
+      }
+      const localFlags = localHeader.readUInt16LE(6);
+      const nameLength = localHeader.readUInt16LE(26);
+      const extraLength = localHeader.readUInt16LE(28);
+      const dataStart = entry.localOffset + 30 + nameLength + extraLength;
+      const descriptorBytes = (localFlags & 0x0008) !== 0 ? 12 : 0;
+      const dataEnd = dataStart + entry.compressedSize + descriptorBytes;
+      if (dataStart < entry.localOffset || dataEnd > centralDirOffset) {
+        throw new Error(`备份ZIP本地文件数据区侵入中央目录区域：${entry.name}`);
+      }
+      previousEnd = dataEnd;
+    }
     return { handle, entries, fileSize };
   } catch (e) {
     await handle.close().catch(() => undefined);

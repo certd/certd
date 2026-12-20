@@ -5,6 +5,9 @@ import crypto from "crypto";
 import { nanoid } from "nanoid";
 import { UserService } from "../sys/authority/service/user-service.js";
 import { SafeService } from "../sys/settings/safe-service.js";
+import path from "node:path";
+import { recoverInterruptedRestoreJournal } from "../db/backup/restore-journal.js";
+import { restoreMaintenance } from "../db/backup/maintenance.js";
 
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
@@ -27,6 +30,14 @@ export class AutoInitSite {
 
   async init() {
     logger.info("初始化站点开始");
+    const restoreDataDir = path.resolve("data");
+    const journalRecovery = await recoverInterruptedRestoreJournal(restoreDataDir, logger);
+    if (journalRecovery.critical) {
+      restoreMaintenance.enterCriticalFailure(
+        journalRecovery.reason || "检测到未完成的数据库恢复任务，系统已进入写入保护状态",
+        path.join(restoreDataDir, ".db-restore-critical.json")
+      );
+    }
     await this.startOptimizeDb();
     //安装信息
     const installInfo: SysInstallInfo = await this.sysSettingsService.getSetting(SysInstallInfo);

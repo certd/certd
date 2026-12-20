@@ -446,6 +446,16 @@ exit 0
       ["set-local-quoted-standard-strings-off", "SET LOCAL \"standard_conforming_strings\" TO 'off';\n", /不安全的SQL内容/],
       ["set-session-quoted-standard-strings-off", "SET SESSION \"standard_conforming_strings\" = off;\n", /不安全的SQL内容/],
       ["set-default-standard-strings", "SET standard_conforming_strings = DEFAULT;\n", /不安全的SQL内容/],
+      ["restrict-extra-arg", "\\restrict oldkey extra\n", /不安全的psql元命令/],
+      ["restrict-inline", "SELECT 1 \\restrict oldkey\n", /不安全的psql元命令/],
+      ["unrestrict-inline", "SELECT 1; \\unrestrict oldkey\n", /不安全的psql元命令/],
+      ["restrict-combined-meta", "\\restrict oldkey; \\! id\n", /不安全的psql元命令/],
+      ["copy-to-file", "COPY sample TO '/tmp/pwned';\n", /不安全的SQL内容/],
+      ["copy-from-program-newline", "COPY sample FROM\nPROGRAM 'touch /tmp/pwned';\n", /不安全的SQL内容/],
+      ["copy-end-then-meta", "COPY sample FROM stdin;\n1\n\\.\n\\! id\n", /不安全的psql元命令/],
+      ["copy-end-spaces-then-sql", "COPY sample FROM stdin;\n1\n \\.\nCOPY sample FROM PROGRAM 'id';\n", /不安全的SQL内容/],
+      ["create-procedure", "CREATE PROCEDURE evil() AS $$ SELECT 1 $$ LANGUAGE sql;\n", /不安全的SQL内容/],
+      ["create-or-replace-procedure", "CREATE OR REPLACE PROCEDURE evil() AS $$ SELECT 1 $$ LANGUAGE sql;\n", /不安全的SQL内容/],
     ] as const) {
       const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `db-backup-admin-pg-${label}-`));
       try {
@@ -483,6 +493,8 @@ exit 0
         "INSERT INTO sample VALUES (1, 'SELECT pg_read_file(''/etc/passwd'')');",
         "COPY sample (id, val) FROM stdin;",
         "2\tCOPY sample FROM PROGRAM 'touch /tmp/pwned'; pg_read_file('/etc/passwd'); DO $$ EXECUTE 'x'; $$;",
+        "3\t\\restrict oldkey",
+        "4\t\\unrestrict oldkey",
         "\\.",
         "SELECT 'semicolon; inside string', $$CREATE FUNCTION evil()$$;",
         "",
@@ -497,6 +509,126 @@ exit 0
         logger,
       });
       assert.equal(fs.existsSync(restoreCalled), true, "合法SQL应正常交给psql执行");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("PostgreSQL恢复统一重写旧restrict/unrestrict并保留COPY数据中的元命令文本", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-admin-pg-restrict-rewrite-"));
+    try {
+      const binDir = path.join(tempDir, "bin");
+      await fs.promises.mkdir(binDir);
+      const copiedDump = path.join(tempDir, "psql-input.sql");
+      const pgDumpPath = path.join(binDir, "pg_dump");
+      await fs.promises.writeFile(pgDumpPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const psqlScript = `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "psql (PostgreSQL) 18.7)"
+  exit 0
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --file=*) cp "\${arg#--file=}" "${copiedDump}" ;;
+  esac
+done
+`;
+      await fs.promises.writeFile(path.join(binDir, "psql"), psqlScript, { mode: 0o755 });
+      const dumpPath = path.join(tempDir, "source.sql");
+      const dumpContent = [
+        "\\restrict oldkey-oldkey",
+        "SET statement_timeout = 0;",
+        "CREATE TABLE sample(id INT, val TEXT);",
+        "COPY sample (id, val) FROM stdin;",
+        "1\t\\restrict not-a-psql-command-in-data",
+        "2\t\\unrestrict also-data",
+        "\\.",
+        "\\unrestrict oldkey-oldkey",
+        "",
+      ].join("\n");
+      await fs.promises.writeFile(dumpPath, dumpContent);
+      const zipPath = path.join(tempDir, "backup.zip");
+      const signingKey = await createTestSigningKey(tempDir);
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "Certd_db_backup_PostgreSQL.sql",
+        dbType: "postgres",
+        outputZipPath: zipPath,
+        withUpload: false,
+        signingKey,
+        logger,
+      });
+      await restoreDatabaseFromBackup({
+        acceptInstanceMismatchRisk: true,
+        filePath: zipPath,
+        config: { type: "postgres", host: "pg.local", port: 5432, username: "backup", password: "secret", database: "certd" },
+        pgDumpPath,
+        trustedSigningPublicKeys: [signingKey.publicKeyPem],
+        logger,
+      });
+      const restoredSql = await fs.promises.readFile(copiedDump, "utf8");
+      const restrictLines = restoredSql.split("\n").filter(line => /^\\restrict\b|^\\unrestrict\b/.test(line));
+      assert.equal(restrictLines.length, 2);
+      const key = restrictLines[0].replace(/^\\restrict\s+/, "").trim();
+      assert.ok(key.length >= 16);
+      assert.equal(restrictLines[1], `\\unrestrict ${key}`);
+      assert.equal(restoredSql.includes("oldkey-oldkey"), false);
+      assert.ok(restoredSql.includes("1\t\\restrict not-a-psql-command-in-data"));
+      assert.ok(restoredSql.includes("2\t\\unrestrict also-data"));
+      assert.ok(restoredSql.includes("SET standard_conforming_strings = on;\n"));
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("RSA公钥加密失败降级时返回实际加密方式与降级标记，恢复前自动备份不允许降级", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-rsa-downgrade-test-"));
+    try {
+      const dbPath = path.join(tempDir, "source.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      const signingKey = await createTestSigningKey(tempDir);
+      createSqliteDb(dbPath);
+      const fallback = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: dbPath },
+        backupDir,
+        withUpload: false,
+        backupKey: "not-a-valid-public-key",
+        backupPassword: "fallback-password",
+        signingKey,
+        logger,
+      });
+      assert.equal(fallback.encryption, "password");
+      assert.equal(fallback.encryptionRequested, "key");
+      assert.equal(fallback.encryptionDowngraded, true);
+      assert.ok(fallback.encryptionFallbackReason);
+      assert.match(fallback.filename, /-encrypt\.zip$/);
+      const listed = await listLocalBackupFiles({ backupDir });
+      assert.equal(listed.files.find(file => file.name === fallback.filename)?.encryption, "password");
+
+      await assert.rejects(
+        () =>
+          runLocalDatabaseBackup({
+            config: { type: "sqlite", database: dbPath },
+            backupDir,
+            withUpload: false,
+            backupKey: "not-a-valid-public-key",
+            signingKey,
+            logger,
+          }),
+        /公钥|RSA|key/i
+      );
+      const keyPair = generateBackupRsaKeyPair(2048);
+      const normalKey = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: dbPath },
+        backupDir,
+        withUpload: false,
+        backupKey: (await keyPair).publicKey,
+        signingKey,
+        logger,
+      });
+      assert.equal(normalKey.encryption, "key");
+      assert.equal(normalKey.encryptionRequested, "key");
+      assert.equal(normalKey.encryptionDowngraded, false);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

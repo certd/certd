@@ -369,6 +369,7 @@ export default {
     listFailed: "Failed to load backup files",
     backupSuccess: "Backup completed: {filename}",
     backupSuccessWithMode: "Backup completed: {filename} (Encryption: {mode})",
+    backupDowngradedWithMode: "Backup completed, but RSA public-key encryption failed and was downgraded to {mode}: {filename}. Reason: {reason}",
     backupStepUpTitle: "Verify Manual Database Backup",
     backupStepUpDesc: "Manual backup may export sensitive database data. Complete 2FA or Passkey verification.",
     plaintextConfirmTitle: "Create an Unencrypted Backup?",

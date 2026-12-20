@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { RestoreMaintenanceMiddleware } from "./restore-maintenance.js";
-import { enterRestoreMaintenance, leaveRestoreMaintenance } from "../modules/db/backup/maintenance.js";
+import { enterRestoreMaintenance, leaveRestoreMaintenance, restoreMaintenance } from "../modules/db/backup/maintenance.js";
 
 describe("RestoreMaintenanceMiddleware", () => {
   function createCtx(path: string, method = "POST") {
@@ -55,5 +55,33 @@ describe("RestoreMaintenanceMiddleware", () => {
     await entering;
     assert.equal(entered, true);
     leaveRestoreMaintenance();
+  });
+
+  it("严重故障保护状态下仅放行登录、基础接口和数据库备份恢复接口", async () => {
+    leaveRestoreMaintenance();
+    const middleware = new RestoreMaintenanceMiddleware();
+    const handler = middleware.resolve();
+    restoreMaintenance.enterCriticalFailure("自动回滚失败");
+    try {
+      const blockedCtx = createCtx("/api/pi/pipeline/save");
+      await handler(blockedCtx, async () => {
+        throw new Error("不应继续执行");
+      });
+      assert.equal(blockedCtx.status, 503);
+      assert.match(blockedCtx.body.message, /写入保护状态/);
+
+      let allowedCalls = 0;
+      for (const allowedPath of ["/api/login", "/api/basic/file/upload", "/api/sys/settings/db-backup/restore"]) {
+        const ctx = createCtx(allowedPath);
+        await handler(ctx, async () => {
+          allowedCalls++;
+        });
+        assert.equal(ctx.status, 200, `${allowedPath} 应被放行`);
+      }
+      assert.equal(allowedCalls, 3);
+    } finally {
+      restoreMaintenance.clearCriticalFailure();
+      leaveRestoreMaintenance();
+    }
   });
 });

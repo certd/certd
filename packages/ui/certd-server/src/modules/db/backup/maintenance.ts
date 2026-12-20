@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { logger } from "@certd/basic";
 
 class RestoreMaintenanceState {
@@ -6,9 +8,70 @@ class RestoreMaintenanceState {
   private activeBackgroundTasks = 0;
   private waiters: Array<() => void> = [];
   private leaveListeners = new Set<() => void>();
+  private criticalReason: string | null = null;
+  private criticalMarkerPath: string | null = null;
 
   isActive() {
     return this.active;
+  }
+
+  getCriticalReason() {
+    return this.criticalReason;
+  }
+
+  enterCriticalFailure(reason: string, markerPath?: string) {
+    this.active = true;
+    this.criticalReason = reason;
+    if (markerPath) {
+      this.criticalMarkerPath = markerPath;
+      try {
+        fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+        fs.writeFileSync(markerPath, JSON.stringify({ reason, updatedAt: new Date().toISOString() }), { mode: 0o600 });
+      } catch (e) {
+        logger.error(`[db-backup] 写入恢复故障保护标记失败：${markerPath}`, e);
+      }
+    }
+    logger.error(`[db-backup] 数据库恢复进入故障保护状态：${reason}`);
+  }
+
+  clearCriticalFailure(markerPath?: string) {
+    const target = markerPath || this.criticalMarkerPath;
+    this.criticalReason = null;
+    this.criticalMarkerPath = null;
+    if (target) {
+      try {
+        fs.rmSync(target, { force: true });
+      } catch (e) {
+        logger.warn(`[db-backup] 清理恢复故障保护标记失败：${target}`, e);
+      }
+    }
+  }
+
+  loadPersistedCriticalFailure(markerPath: string) {
+    if (this.criticalReason) {
+      return;
+    }
+    try {
+      if (!fs.existsSync(markerPath)) {
+        return;
+      }
+      const raw = fs.readFileSync(markerPath, "utf8");
+      let reason = "检测到未完成的数据库恢复保护标记，需要人工检查数据库和上传目录后处理";
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.reason) {
+          reason = String(parsed.reason);
+        }
+      } catch (e) {
+        // use default reason
+      }
+      this.active = true;
+      this.criticalReason = reason;
+      this.criticalMarkerPath = markerPath;
+      logger.error(`[db-backup] 已恢复数据库恢复故障保护状态：${reason}`);
+    } catch (e) {
+      logger.error(`[db-backup] 读取恢复故障保护标记失败：${markerPath}`, e);
+    }
   }
 
   getActiveCounts() {
@@ -53,6 +116,7 @@ class RestoreMaintenanceState {
       return;
     }
     this.active = false;
+    this.criticalReason = null;
     this.notifyWaiters();
     for (const listener of Array.from(this.leaveListeners)) {
       try {
@@ -65,16 +129,23 @@ class RestoreMaintenanceState {
   }
 
   async enterRestore(timeoutMs = 30 * 1000) {
+    let criticalRetry = false;
     if (this.active) {
-      throw new Error("已有数据库恢复任务正在执行");
+      if (!this.criticalReason) {
+        throw new Error("已有数据库恢复任务正在执行");
+      }
+      criticalRetry = true;
+    } else {
+      this.active = true;
     }
-    this.active = true;
     const deadline = Date.now() + timeoutMs;
     while (this.activeHttpWrites > 0 || this.activeBackgroundTasks > 0) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         const counts = this.getActiveCounts();
-        this.exitRestoreState();
+        if (!criticalRetry) {
+          this.exitRestoreState();
+        }
         throw new Error(
           `仍有业务写请求或后台任务正在执行（请求:${counts.httpWrites}，后台任务:${counts.backgroundTasks}），请等待任务结束后再执行数据库恢复`
         );
@@ -95,7 +166,7 @@ class RestoreMaintenanceState {
         });
       });
     }
-    logger.info("[db-backup] 已进入数据库恢复维护态");
+    logger.info(criticalRetry ? "[db-backup] 正在故障保护状态下重试数据库恢复" : "[db-backup] 已进入数据库恢复维护态");
   }
 
   onLeaveRestore(listener: () => void) {

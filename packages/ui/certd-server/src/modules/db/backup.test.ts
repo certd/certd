@@ -23,6 +23,8 @@ import {
   createBackupSigningKey,
   normalizeDbBackupConfig,
   readBackupZipManifest,
+  restoreDatabaseFromBackup,
+  isCompatibleDatabaseType,
   runProcess,
   resolveSslConfig,
   verifyBackupZip,
@@ -55,6 +57,7 @@ function buildStoredZip(
     centralUncompressedSize?: number;
     localExtra?: Buffer;
     centralExtra?: Buffer;
+    centralLocalOffset?: number;
     dataDescriptor?: {
       crc32?: number;
       compressedSize?: number;
@@ -125,7 +128,7 @@ function buildStoredZip(
     central.writeUInt32LE(centralUncompressedSize, 24);
     central.writeUInt16LE(centralName.length, 28);
     central.writeUInt16LE(centralExtra.length, 30);
-    central.writeUInt32LE(localOffset, 42);
+    central.writeUInt32LE(entry.centralLocalOffset ?? localOffset, 42);
     centralParts.push(central, centralName, centralExtra);
     localOffset += 30 + localName.length + localExtra.length + data.length + descriptorLength;
   }
@@ -1307,6 +1310,27 @@ describe("database backup config and commands", () => {
       );
       await assert.rejects(() => readBackupZipManifest(aesMismatchPath), /AES加密扩展信息不一致/);
 
+      const duplicateEntryPath = path.join(tempDir, "duplicate-entry.zip");
+      await fs.promises.writeFile(
+        duplicateEntryPath,
+        buildStoredZip([
+          { name: "manifest.json", data: manifest },
+          { name: "dump.sqlite", data: "a" },
+          { name: "dump.sqlite", data: "b" },
+        ])
+      );
+      await assert.rejects(() => readBackupZipManifest(duplicateEntryPath), /包含重复条目/);
+
+      const overlapEntryPath = path.join(tempDir, "overlap-entry.zip");
+      await fs.promises.writeFile(
+        overlapEntryPath,
+        buildStoredZip([
+          { name: "manifest.json", data: manifest },
+          { name: "dump.sqlite", data: "b", centralLocalOffset: 0 },
+        ])
+      );
+      await assert.rejects(() => readBackupZipManifest(overlapEntryPath), /数据区重叠/);
+
       const aesMissingLocalExtraPath = path.join(tempDir, "aes-extra-missing-local.zip");
       await fs.promises.writeFile(
         aesMissingLocalExtraPath,
@@ -1321,6 +1345,70 @@ describe("database backup config and commands", () => {
         ])
       );
       await assert.rejects(() => readBackupZipManifest(aesMissingLocalExtraPath), /AES加密扩展信息不一致/);
+
+      const centralOverlapPath = path.join(tempDir, "central-overlap-eocd.zip");
+      const validCentralZip = buildStoredZip([{ name: "manifest.json", data: manifest }]);
+      const patchedCentralOverlap = Buffer.from(validCentralZip);
+      const eocdOffset = patchedCentralOverlap.length - 22;
+      patchedCentralOverlap.writeUInt32LE(patchedCentralOverlap.readUInt32LE(eocdOffset + 12) + 8, eocdOffset + 12);
+      await fs.promises.writeFile(centralOverlapPath, patchedCentralOverlap);
+      await assert.rejects(() => readBackupZipManifest(centralOverlapPath), /中央目录与目录结束记录重叠/);
+
+      const localIntrudesCentralPath = path.join(tempDir, "local-intrudes-central.zip");
+      await fs.promises.writeFile(
+        localIntrudesCentralPath,
+        buildStoredZip([
+          { name: "manifest.json", data: manifest },
+          { name: "dump.sqlite", data: "b", centralCompressedSize: 999999 },
+        ])
+      );
+      await assert.rejects(() => readBackupZipManifest(localIntrudesCentralPath), /本地文件数据区侵入中央目录区域/);
+
+      const localHeaderIntrudesCentralPath = path.join(tempDir, "local-header-intrudes-central.zip");
+      const validForHeader = buildStoredZip([{ name: "manifest.json", data: manifest }]);
+      const centralOffset = validForHeader.readUInt32LE(validForHeader.length - 22 + 16);
+      const patchedHeader = Buffer.from(validForHeader);
+      patchedHeader.writeUInt32LE(centralOffset - 20, patchedHeader.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 42);
+      await fs.promises.writeFile(localHeaderIntrudesCentralPath, patchedHeader);
+      await assert.rejects(() => readBackupZipManifest(localHeaderIntrudesCentralPath), /本地文件头侵入中央目录区域/);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("数据库类型兼容校验仅允许mysql/mariadb互认，拒绝交叉数据库恢复", async () => {
+    assert.equal(isCompatibleDatabaseType("mysql", "mariadb"), true);
+    assert.equal(isCompatibleDatabaseType("mariadb", "mysql"), true);
+    assert.equal(isCompatibleDatabaseType("mysql", "postgres"), false);
+    assert.equal(isCompatibleDatabaseType("postgres", "mysql"), false);
+    assert.equal(isCompatibleDatabaseType("sqlite", "mysql"), false);
+    assert.equal(isCompatibleDatabaseType("postgres", "sqlite"), false);
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-cross-db-test-"));
+    try {
+      const dumpPath = path.join(tempDir, "backup.sql");
+      await fs.promises.writeFile(dumpPath, "-- mysql dump\nSELECT 1;\n");
+      const zipPath = path.join(tempDir, "mysql-backup.zip");
+      const signingKey = createBackupSigningKey();
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "Certd_db_backup_MySQL.sql",
+        dbType: "mysql",
+        outputZipPath: zipPath,
+        withUpload: false,
+        signingKey,
+        logger,
+      });
+      await assert.rejects(
+        () =>
+          restoreDatabaseFromBackup({
+            acceptInstanceMismatchRisk: true,
+            filePath: zipPath,
+            config: { type: "postgres", host: "pg.local", port: 5432, username: "postgres", password: "secret", database: "certd" },
+            trustedSigningPublicKeys: [signingKey.publicKeyPem],
+            logger,
+          }),
+        /备份数据库类型\(mysql\)与当前数据库类型\(postgres\)不一致，无法恢复/
+      );
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

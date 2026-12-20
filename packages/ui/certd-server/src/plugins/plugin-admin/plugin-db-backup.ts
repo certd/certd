@@ -11,6 +11,7 @@ import {
   createBackupArchive,
   createDatabaseDump,
   DbBackupConfig,
+  detectLocalBackupEncryption,
   encryptBackupArchive,
   formatDatabaseBackupSummary,
   getBackupProgramCommit,
@@ -396,7 +397,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
           if (!backupPassword) {
             throw e;
           }
-          this.logger.warn(`数据库备份RSA公钥加密失败，已降级使用ZIP密码加密：${e?.message || e}`);
+          this.logger.warn(`数据库备份RSA公钥加密失败，已降级使用ZIP密码加密（实际加密方式：password）：${e?.message || e}`);
           const passwordArchivePath = path.resolve(tempDir, passwordArchiveFilename);
           await buildArchive(passwordArchivePath, backupPassword);
           backupLocalPath = passwordArchivePath;
@@ -414,7 +415,19 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
         backupFilename = plainArchiveFilename;
       }
 
-      this.logger.info("开始备份，当前备份方式：", this.backupMode);
+      const actualEncryption = await detectLocalBackupEncryption(backupLocalPath);
+      let expectedEncryption: "none" | "password" | "key";
+      if (backupFilename.endsWith(".zip.enc")) {
+        expectedEncryption = "key";
+      } else if (backupFilename.endsWith("-encrypt.zip")) {
+        expectedEncryption = "password";
+      } else {
+        expectedEncryption = "none";
+      }
+      if (actualEncryption !== expectedEncryption) {
+        throw new Error(`备份文件实际加密方式(${actualEncryption})与文件名/配置预期(${expectedEncryption})不一致，已拒绝写入存储`);
+      }
+      this.logger.info("开始备份，当前备份方式：", this.backupMode, "实际加密方式：", actualEncryption);
       const backupDir = this.backupDir || defaultBackupDir;
       const backupFilePath = `${backupDir}/${backupFilename}`;
 

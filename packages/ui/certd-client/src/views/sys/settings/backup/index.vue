@@ -637,13 +637,24 @@ async function executeBackup(allowPlaintext: boolean) {
       options.pgDumpPath = backupForm.pgDumpPath.trim() || undefined;
     }
     const res = await api.RunDbBackup(options);
-    notification.success({
-      message: t("certd.sys.settings.dbBackup.backupSuccessWithMode", {
-        filename: res.filename,
-        mode: getEncryptionModeLabel(res.encryption),
-      }),
-      duration: 6,
-    });
+    if (res.encryptionDowngraded) {
+      notification.warning({
+        message: t("certd.sys.settings.dbBackup.backupDowngradedWithMode", {
+          filename: res.filename,
+          mode: getEncryptionModeLabel(res.encryption),
+          reason: res.encryptionFallbackReason || "-",
+        }),
+        duration: 10,
+      });
+    } else {
+      notification.success({
+        message: t("certd.sys.settings.dbBackup.backupSuccessWithMode", {
+          filename: res.filename,
+          mode: getEncryptionModeLabel(res.encryption),
+        }),
+        duration: 6,
+      });
+    }
     backupModalOpen.value = false;
     backupForm.backupPassword = "";
     await loadFiles();
