@@ -79,6 +79,7 @@ export class DbBackupSettingService {
     const fallbackPassword = (await readPrerestoreBackupPassword(this.dataDir)) || undefined;
     return await previewBackupArchive({
       filePath: file.filePath,
+      filename: file.filename,
       password: req.password,
       fallbackPassword,
       privateKey: req.privateKey,

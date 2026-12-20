@@ -13,7 +13,7 @@ import { resolveLocalBackupDir } from "./runner.js";
 import { resolveSslConfig } from "./ssl.js";
 import { withTempDir } from "./temp.js";
 import { extractBackupZipEntryToFile, verifyBackupZip } from "./zip-verify.js";
-import type { BackupManifest } from "./archive.js";
+import { isStandardBackupFileName, type BackupManifest } from "./archive.js";
 
 const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
 const SQLITE_FILE_MAGIC = Buffer.from("SQLite format 3\u0000", "ascii");
@@ -37,6 +37,7 @@ export type BackupPreviewResult = {
   encryption: BackupArchiveEncryption;
   manifest: BackupManifest;
   databaseFile: string | null;
+  filenameModified: boolean;
 };
 
 export type OpenBackupArchiveOptions = {
@@ -192,6 +193,7 @@ export function resolveDatabaseDumpFilename(manifest: BackupManifest, currentTyp
 
 export async function previewBackupArchive(opts: {
   filePath: string;
+  filename?: string;
   password?: string;
   fallbackPassword?: string;
   privateKey?: string;
@@ -214,11 +216,13 @@ export async function previewBackupArchive(opts: {
     if ("needCredential" in opened) {
       return opened;
     }
+    const filename = opts.filename || path.basename(opts.filePath);
     return {
       needCredential: false,
       encryption: opened.encryption,
       manifest: opened.manifest,
       databaseFile: resolveDatabaseDumpFilename(opened.manifest, opts.currentDbType),
+      filenameModified: !isStandardBackupFileName(filename),
     };
   });
 }

@@ -7,6 +7,7 @@ export type DbBackupFileItem = {
   size: number;
   mtime: string;
   encryption?: "none" | "password" | "key" | "unknown";
+  filenameModified?: boolean;
 };
 
 export type DbBackupListResult = {
@@ -50,6 +51,7 @@ export type DbBackupPreviewResult = {
   encryption?: "plain" | "password" | "key";
   manifest?: any;
   databaseFile?: string | null;
+  filenameModified?: boolean;
 };
 
 export async function ListDbBackupFiles(dir: string): Promise<DbBackupListResult> {

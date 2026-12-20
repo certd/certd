@@ -65,6 +65,7 @@ describe("database backup admin runner and restore", () => {
       assert.equal((preview as any).encryption, "plain");
       assert.equal((preview as any).manifest.database_type, "sqlite");
       assert.equal((preview as any).manifest.backup_source, "manual");
+      assert.equal((preview as any).filenameModified, false);
       assert.ok((preview as any).databaseFile.endsWith(".sqlite"));
 
       execFileSync("sqlite3", [dbPath, "UPDATE sample SET val='modified' WHERE id=1; INSERT INTO sample VALUES (3,'extra');"]);
@@ -96,10 +97,13 @@ describe("database backup admin runner and restore", () => {
         logger,
       });
       assert.equal(result.encryption, "password");
-      const renamedPath = path.join(backupDir, "misleading-name.zip.enc");
+      const renamedPath = path.join(backupDir, "misleading-name.bak");
       await fs.promises.rename(result.path, renamedPath);
       const listedAfterRename = await listLocalBackupFiles({ backupDir });
-      assert.equal(listedAfterRename.files.find(file => file.name === "misleading-name.zip.enc")?.encryption, "password");
+      const renamedItem = listedAfterRename.files.find(file => file.name === "misleading-name.bak");
+      assert.ok(renamedItem, "改名后的备份文件内容可识别，应继续展示");
+      assert.equal(renamedItem.encryption, "password");
+      assert.equal(renamedItem.filenameModified, true);
 
       const initialPreview = await previewBackupArchive({
         filePath: renamedPath,
@@ -124,6 +128,7 @@ describe("database backup admin runner and restore", () => {
         logger,
       } as any);
       assert.equal((preview as any).encryption, "password");
+      assert.equal((preview as any).filenameModified, true);
       assert.equal((preview as any).manifest.database_type, "sqlite");
 
       execFileSync("sqlite3", [dbPath, "DELETE FROM sample WHERE id=2;"]);

@@ -6,7 +6,7 @@ import type { ILogger } from "@certd/basic";
 import type { DbBackupConfig } from "./config.js";
 import { createDatabaseDump } from "./database-dump.js";
 import { collectDatabaseSummary, formatDatabaseBackupSummary, type DatabaseBackupSummary } from "./summary.js";
-import { createBackupArchive } from "./archive.js";
+import { createBackupArchive, isStandardBackupFileName } from "./archive.js";
 import { encryptBackupArchive } from "./encryption.js";
 import { getBackupProgramCommit, getCertdVersion } from "./program-info.js";
 import { getDbBackupFileKind } from "./config.js";
@@ -68,6 +68,7 @@ export type DatabaseBackupFileItem = {
   size: number;
   mtime: string;
   encryption: BackupEncryptionMode | "unknown";
+  filenameModified: boolean;
 };
 
 export function normalizeBackupFilePrefix(value?: string) {
@@ -142,7 +143,7 @@ export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
   const files: DatabaseBackupFileItem[] = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !isBackupFileName(entry.name)) {
+    if (!entry.isFile()) {
       continue;
     }
     const filePath = path.join(dir, entry.name);
@@ -155,11 +156,17 @@ export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
     if (!fileStat.isFile()) {
       continue;
     }
+    const encryption = await detectLocalBackupEncryption(filePath);
+    // 标准后缀文件始终展示；改名/无后缀文件只要内容能被识别为备份归档也展示，交给用户预览与恢复
+    if (!isBackupFileName(entry.name) && encryption === "unknown") {
+      continue;
+    }
     files.push({
       name: entry.name,
       size: fileStat.size,
       mtime: fileStat.mtime.toISOString(),
-      encryption: await detectLocalBackupEncryption(filePath),
+      encryption,
+      filenameModified: !isStandardBackupFileName(entry.name),
     });
   }
   files.sort((a, b) => Date.parse(b.mtime) - Date.parse(a.mtime));

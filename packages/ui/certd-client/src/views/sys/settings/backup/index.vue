@@ -34,6 +34,10 @@
             <div class="db-backup-card-title" :title="file.name">{{ file.name }}</div>
             <a-tag class="db-backup-card-tag" :color="getFileEncryptionColor(file)">{{ getFileEncryptionLabel(file) }}</a-tag>
           </div>
+          <div v-if="file.filenameModified" class="db-backup-card-warning">
+            <fs-icon icon="ion:warning-outline" />
+            <span>{{ t("certd.sys.settings.dbBackup.filenameModifiedHint") }}</span>
+          </div>
           <div class="db-backup-card-meta">
             <div class="db-backup-card-meta-row">
               <span class="meta-label">{{ t("certd.sys.settings.dbBackup.fileSize") }}</span>
@@ -135,6 +139,14 @@
           </template>
 
           <template v-else-if="restorePreview">
+            <a-alert
+              v-if="restorePreview.filenameModified"
+              class="mb-4"
+              type="warning"
+              show-icon
+              :message="t('certd.sys.settings.dbBackup.filenameModifiedTitle')"
+              :description="t('certd.sys.settings.dbBackup.filenameModifiedDesc')"
+            />
             <div class="db-backup-preview-header">
               <a-tag :color="encryptionColor">{{ encryptionLabel }}</a-tag>
               <span class="file-name">{{ restoreFile?.name }}</span>
@@ -704,6 +716,18 @@ onMounted(async () => {
     border-radius: 6px;
   }
 
+  .db-backup-card-warning {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    color: #ad6800;
+    background: #fff7e6;
+    font-size: 12px;
+    line-height: 18px;
+  }
+
   .db-backup-card-meta {
     display: flex;
     flex-direction: column;
@@ -856,6 +880,11 @@ onMounted(async () => {
   .db-backup-card-tip,
   .db-backup-card-meta-row .meta-label {
     color: rgba(255, 255, 255, 0.45);
+  }
+
+  .db-backup-card-warning {
+    color: #ffd591;
+    background: rgba(250, 173, 20, 0.16);
   }
 
   .db-backup-card-meta {

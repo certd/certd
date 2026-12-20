@@ -13,6 +13,11 @@ import { createWinZipAes256Zip, type WinZipAesEntry } from "./zip-aes.js";
 import { normalizeZipEntryName } from "./zip-path.js";
 import type { DatabaseBackupSummary } from "./summary.js";
 
+export function isStandardBackupFileName(filename: string) {
+  const lower = String(filename || "").toLowerCase();
+  return lower.endsWith(".zip") || lower.endsWith(".zip.enc");
+}
+
 export type BackupManifestFile = {
   name: string;
   size: number;
