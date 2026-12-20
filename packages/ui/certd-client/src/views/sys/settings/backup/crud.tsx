@@ -50,35 +50,43 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
       actionbar: { show: false },
       search: { show: true },
       pagination: { show: true, pageSize: 20, pageSizeOptions: ["10", "20", "50", "100"] },
-      table: { rowKey: "name", size: "middle", scroll: { x: 1150 } },
+      table: { rowKey: "name", size: "middle" },
       rowHandle: {
         title: t("certd.sys.settings.dbBackup.fileAction"),
-        width: 220,
-        fixed: "right",
+        width: 100,
         buttons: {
           view: { show: false },
           edit: { show: false },
           remove: { show: false },
           copy: { show: false },
           preview: {
+            order: 1,
             type: "link",
-            text: t("certd.sys.settings.dbBackup.openPreview"),
+            text: null,
+            icon: "ion:eye-outline",
+            tooltip: { title: t("certd.sys.settings.dbBackup.openPreview") },
             click: async ({ row }: any) => {
               await context.openRestore(row);
             },
           },
           exportFile: {
+            order: 2,
             type: "link",
-            text: t("certd.sys.settings.dbBackup.exportEncrypted"),
+            text: null,
+            icon: "ion:download-outline",
+            tooltip: { title: t("certd.sys.settings.dbBackup.exportEncrypted") },
             show: compute(({ row }: any) => canExportBackup(row)),
             click: async ({ row }: any) => {
               await context.exportFile(row);
             },
           },
           removeFile: {
+            order: 3,
             type: "link",
             danger: true,
-            text: t("certd.sys.settings.dbBackup.deleteFile"),
+            text: null,
+            icon: "ion:trash-outline",
+            tooltip: { title: t("certd.sys.settings.dbBackup.deleteFile") },
             click: async ({ row }: any) => {
               await context.deleteFile(row);
             },
@@ -92,7 +100,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
           form: { show: false },
           search: {
             show: true,
-            col: { span: 8 },
+            col: { span: 6 },
             component: { placeholder: t("certd.sys.settings.dbBackup.fileName") },
           },
           column: { show: false },
@@ -102,7 +110,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
           type: "text",
           search: { show: false },
           column: {
-            width: 330,
+            width: 220,
             ellipsis: true,
             cellRender({ row }: any) {
               return (
@@ -129,9 +137,9 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
               { label: t("certd.sys.settings.dbBackup.encryptionUnknown"), value: "unknown", color: "default" },
             ],
           }),
-          search: { show: true, col: { span: 8 } },
+          search: { show: true, col: { span: 6 } },
           column: {
-            width: 125,
+            width: 105,
             cellRender({ row }: any) {
               const encryption = row.encryption || "unknown";
               return <Tag color={getEncryptionColor(encryption)}>{getEncryptionLabel(t, encryption)}</Tag>;
@@ -149,9 +157,9 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
               { label: t("certd.sys.settings.dbBackup.sourceUnknown"), value: "unknown", color: "default" },
             ],
           }),
-          search: { show: true, col: { span: 8 } },
+          search: { show: true, col: { span: 6 } },
           column: {
-            width: 115,
+            width: 90,
             cellRender({ row }: any) {
               const source = row.backupSource || "unknown";
               return <Tag color={getBackupSourceColor(source)}>{getBackupSourceLabel(t, source)}</Tag>;
@@ -168,9 +176,9 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
               { label: t("certd.sys.settings.dbBackup.sourceUnknown"), value: "unknown", color: "default" },
             ],
           }),
-          search: { show: true, col: { span: 8 } },
+          search: { show: true, col: { span: 6 } },
           column: {
-            width: 105,
+            width: 75,
             cellRender({ row }: any) {
               const source = row.source || "unknown";
               return <Tag color={getSignatureSourceColor(source)}>{getSignatureSourceLabel(t, source)}</Tag>;
@@ -182,7 +190,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
           type: "text",
           search: { show: false },
           column: {
-            width: 105,
+            width: 75,
             cellRender({ row }: any) {
               return <span>{formatSize(row.size)}</span>;
             },
@@ -193,7 +201,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
           type: "text",
           search: { show: false },
           column: {
-            width: 175,
+            width: 135,
             cellRender({ row }: any) {
               return <span>{formatTime(row.mtime)}</span>;
             },

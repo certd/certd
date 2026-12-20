@@ -36,6 +36,11 @@ export function createImportedSigningSubject(keyId: string) {
   return `${SIGNING_SUBJECT} ${suffix}`;
 }
 
+export function createEncryptionPublicKeySubject(keyId: string) {
+  const suffix = String(keyId || "").slice(0, 8).toUpperCase();
+  return `${SIGNING_SUBJECT} Encryption ${suffix}`;
+}
+
 export type BackupSigningKey = {
   privateKeyPem: string;
   publicKeyPem: string;
@@ -63,6 +68,8 @@ export type BackupSigningKeyInfo = {
   source: "local" | "imported";
   remark?: string;
   instanceId?: string;
+  usage?: "signature" | "encryption";
+  createTime?: string;
 };
 
 export type BackupManifestSigner = (manifest: BackupManifest) => BackupManifestSignature | Promise<BackupManifestSignature>;

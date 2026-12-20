@@ -28,6 +28,9 @@ export class DbBackupSigningKeyEntity {
   @Column({ comment: "签名者(CN=Certd Backup + 随机编号)", length: 100, default: "CN=Certd Backup" })
   signer: string;
 
+  @Column({ name: "key_usage", comment: "公钥用途：signature=签名校验，encryption=备份加密", length: 20, default: "signature" })
+  keyUsage: string;
+
   @Column({ comment: "备注", length: 500, default: "" })
   remark: string;
 

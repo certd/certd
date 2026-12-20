@@ -35,7 +35,16 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       },
       async getSigningKeys() {
         calls.push({ method: "getSigningKeys" });
-        return { local: { keyId: "local-key", signer: "CN=Certd", publicKeyPem: "PUB", source: "local" }, imported: [] };
+        return { local: { keyId: "local-key", signer: "CN=Certd", publicKeyPem: "PUB", source: "local" }, imported: [], encryption: [] };
+      },
+      async recordEncryptionPublicKey(req: any) {
+        calls.push({ method: "recordEncryptionPublicKey", req });
+        return {
+          recordedKey: { keyId: "enc-key", signer: "CN=Certd Backup Encryption ENCKEY01", publicKeyPem: "ENC-PUB", source: "local", usage: "encryption", remark: req.remark },
+          local: null,
+          imported: [],
+          encryption: [{ keyId: "enc-key", signer: "CN=Certd Backup Encryption ENCKEY01", publicKeyPem: "ENC-PUB", source: "local", usage: "encryption", remark: req.remark }],
+        };
       },
       async importTrustedSigningKey(req: any) {
         calls.push({ method: "importTrustedSigningKey", req });
@@ -108,6 +117,19 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       /请重新完成 2FA 或 Passkey 验证/
     );
     assert.equal(calls.length, 1);
+  });
+
+  it("记录前端生成的备份加密公钥并记录审计", async () => {
+    const { controller, calls } = createController();
+    const audit: any[] = [];
+    controller.auditLog = async (bean: any) => audit.push(bean);
+    const res = await controller.recordEncryptionKey({ publicKey: "ENC-PUB", remark: "生成时间：2026-12-20 12:00:00" });
+    assert.equal(res.data.recordedKey.keyId, "enc-key");
+    assert.equal(res.data.encryption.length, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "recordEncryptionPublicKey");
+    assert.equal(calls[0].req.publicKey, "ENC-PUB");
+    assert.match(audit[0].content, /记录前端生成的备份加密公钥/);
   });
 
   it("手动备份接口无需2FA并透传白名单参数、记录审计", async () => {

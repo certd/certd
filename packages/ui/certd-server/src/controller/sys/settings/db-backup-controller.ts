@@ -139,6 +139,13 @@ export class SysDbBackupController extends BaseController {
     return this.ok(await this.service.getSigningKeys());
   }
 
+  @Post("/signingKey/recordEncryption", { description: "sys:settings:edit", summary: "记录前端生成的备份加密公钥" })
+  async recordEncryptionKey(@Body(ALL) body: any) {
+    const res = await this.service.recordEncryptionPublicKey({ publicKey: body?.publicKey, remark: body?.remark });
+    await this.auditLog({ content: `记录前端生成的备份加密公钥（指纹:${res.recordedKey?.keyId || ""}）` });
+    return this.ok(res);
+  }
+
   @Post("/signingKey/import", { description: "sys:settings:edit", summary: "导入数据库备份签名信任公钥" })
   async importSigningKey(@Body(ALL) body: any) {
     this.assertStepUp(body?.verifyToken, "导入数据库备份签名信任公钥");

@@ -13,9 +13,11 @@ import {
   normalizeLocalSigningSubject,
   normalizeSigningInstanceId,
   createImportedSigningSubject,
+  createEncryptionPublicKeySubject,
   type BackupSigningKey,
   type BackupSigningKeyInfo,
 } from "./signing.js";
+import { loadBackupPublicKey } from "./encryption.js";
 
 const TRUSTED_KEY_REMARK_MAX_LENGTH = 200;
 
@@ -41,9 +43,18 @@ export class DbBackupSigningService {
     return rows.find(item => item.localSlot === 1) || rows.find(item => item.localSlot == null && Boolean(item?.encryptedPrivateKey)) || null;
   }
 
+  private isEncryptionRow(row: DbBackupSigningKeyEntity | null | undefined) {
+    return row?.keyUsage === "encryption";
+  }
+
   private async loadTrustedRows() {
     const rows = await this.repository.find();
-    return rows.filter(item => !item?.encryptedPrivateKey && item.localSlot !== 1);
+    return rows.filter(item => !item?.encryptedPrivateKey && item.localSlot !== 1 && !this.isEncryptionRow(item));
+  }
+
+  private async loadEncryptionRows() {
+    const rows = await this.repository.find();
+    return rows.filter(item => this.isEncryptionRow(item) && !item?.encryptedPrivateKey && item.localSlot !== 1);
   }
 
   async loadExistingSigningKey(): Promise<BackupSigningKey | null> {
@@ -147,6 +158,29 @@ export class DbBackupSigningService {
     }
   }
 
+  private toEncryptionKeyInfo(row: DbBackupSigningKeyEntity): BackupSigningKeyInfo | null {
+    if (!row?.publicKeyPem) {
+      return null;
+    }
+    try {
+      const key = loadBackupPublicKey(row.publicKeyPem);
+      const publicKeyPem = key.export({ type: "spki", format: "pem" }).toString();
+      const keyId = getSigningPublicKeyId(publicKeyPem);
+      const createTime = row.createTime instanceof Date ? row.createTime.toISOString() : row.createTime;
+      return {
+        keyId,
+        signer: row.signer || createEncryptionPublicKeySubject(keyId),
+        publicKeyPem,
+        source: "local",
+        remark: row.remark || "",
+        usage: "encryption",
+        createTime: createTime ? String(createTime) : undefined,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
   async getTrustedPublicKeys(): Promise<string[]> {
     const localRow = await this.loadLocalRow();
     const keys: string[] = [];
@@ -200,7 +234,60 @@ export class DbBackupSigningService {
       importedMap.set(info.keyId, info);
     }
     const imported = Array.from(importedMap.values()).sort((a, b) => a.keyId.localeCompare(b.keyId));
-    return { local, imported };
+    const encryptionRows = await this.loadEncryptionRows();
+    const encryptionMap = new Map<string, BackupSigningKeyInfo>();
+    for (const row of encryptionRows) {
+      const info = this.toEncryptionKeyInfo(row);
+      if (!info) {
+        continue;
+      }
+      encryptionMap.set(info.keyId, info);
+    }
+    const encryption = Array.from(encryptionMap.values()).sort((a, b) => a.keyId.localeCompare(b.keyId));
+    return { local, imported, encryption };
+  }
+
+  async recordEncryptionPublicKey(req: { publicKey?: string; remark?: string }) {
+    const rawPublicKey = String(req?.publicKey || "");
+    if (rawPublicKey.includes("PRIVATE KEY")) {
+      throw new Error("只能记录备份加密公钥，不能上传或记录私钥");
+    }
+    const key = loadBackupPublicKey(rawPublicKey);
+    const normalizedPem = key.export({ type: "spki", format: "pem" }).toString();
+    const keyId = getSigningPublicKeyId(normalizedPem);
+    let normalizedRemark = this.normalizeRemark(req?.remark);
+    if (!normalizedRemark) {
+      normalizedRemark = `生成时间：${new Date().toISOString()}`;
+    }
+    const signingKey = await this.loadExistingSigningKey();
+    if (signingKey && signingKey.keyId === keyId) {
+      throw new Error("该公钥已作为当前实例签名公钥，无需记录为加密公钥");
+    }
+    const rows = await this.repository.find();
+    let entity = rows.find(item => item.keyId === keyId) || null;
+    const now = new Date();
+    if (entity) {
+      if (!this.isEncryptionRow(entity)) {
+        throw new Error("该公钥已在签名公钥管理中使用，不能重复记录为加密公钥");
+      }
+      entity.publicKeyPem = normalizedPem;
+      entity.remark = normalizedRemark;
+      entity.updateTime = now;
+    } else {
+      entity = new DbBackupSigningKeyEntity();
+      entity.localSlot = null;
+      entity.instanceId = null as any;
+      entity.encryptedPrivateKey = null as any;
+      entity.publicKeyPem = normalizedPem;
+      entity.keyId = keyId;
+      entity.signer = createEncryptionPublicKeySubject(keyId);
+      entity.remark = normalizedRemark;
+      entity.keyUsage = "encryption";
+      entity.createTime = now;
+      entity.updateTime = now;
+    }
+    await this.repository.save(entity);
+    return this.toEncryptionKeyInfo(entity);
   }
 
   async importTrustedSigningKey(publicKeyPem: string, remark?: string) {
@@ -210,6 +297,10 @@ export class DbBackupSigningService {
     const signingKey = await this.loadExistingSigningKey();
     if (signingKey && keyId === signingKey.keyId) {
       throw new Error("该公钥为当前实例签名公钥，无需重复导入");
+    }
+    const encryptionRows = await this.loadEncryptionRows();
+    if (encryptionRows.some(item => item.keyId === keyId)) {
+      throw new Error("该公钥已作为加密公钥记录，不能重复导入为签名公钥");
     }
     const trustedRows = await this.loadTrustedRows();
     let entity = trustedRows.find(item => item.keyId === keyId) || null;
@@ -248,14 +339,21 @@ export class DbBackupSigningService {
       throw new Error("签名公钥指纹格式无效");
     }
     const normalizedRemark = this.normalizeRemark(remark);
-    const trustedRows = await this.loadTrustedRows();
-    const entity = trustedRows.find(item => item.keyId === normalizedKeyId);
+    const rows = await this.repository.find();
+    const entity = rows.find(item => item.keyId === normalizedKeyId && !item.encryptedPrivateKey && item.localSlot !== 1);
     if (!entity) {
       throw new Error("信任的签名公钥不存在");
     }
     entity.remark = normalizedRemark;
     entity.updateTime = new Date();
     await this.repository.save(entity);
+    if (this.isEncryptionRow(entity)) {
+      const info = this.toEncryptionKeyInfo(entity);
+      if (!info) {
+        throw new Error("加密公钥格式无效");
+      }
+      return info;
+    }
     return {
       keyId: entity.keyId,
       signer: entity.signer || createImportedSigningSubject(entity.keyId),
@@ -270,8 +368,8 @@ export class DbBackupSigningService {
     if (!/^[0-9a-f]{64}$/.test(normalizedKeyId)) {
       throw new Error("签名公钥指纹格式无效");
     }
-    const trustedRows = await this.loadTrustedRows();
-    const entity = trustedRows.find(item => item.keyId === normalizedKeyId);
+    const rows = await this.repository.find();
+    const entity = rows.find(item => item.keyId === normalizedKeyId && !item.encryptedPrivateKey && item.localSlot !== 1);
     if (!entity) {
       return false;
     }

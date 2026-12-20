@@ -138,6 +138,59 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(after.imported.length, 0);
     assert.equal(rows.filter(row => Boolean(row.encryptedPrivateKey)).length, 1, "删除信任公钥不影响本地签名密钥");
   });
+  it("前端生成的加密公钥记录到公钥管理并标记本机，不参与签名校验", async () => {
+    const { service, rows } = createSigningServiceFixture();
+    const local = await service.ensureSigningKey();
+    const encryptionPair = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+
+    await assert.rejects(() => service.recordEncryptionPublicKey({ publicKey: local.publicKeyPem }), /当前实例签名公钥/);
+    await assert.rejects(() => service.recordEncryptionPublicKey({ publicKey: encryptionPair.privateKey }), /不能上传或记录私钥/);
+
+    const recorded = await service.recordEncryptionPublicKey({
+      publicKey: encryptionPair.publicKey,
+      remark: " 生成时间：2026-12-20 12:00:00 ",
+    });
+    assert.ok(recorded);
+    assert.equal(recorded.usage, "encryption");
+    assert.equal(recorded.source, "local");
+    assert.equal(recorded.remark, "生成时间：2026-12-20 12:00:00");
+    assert.match(recorded.signer, /^CN=Certd Backup Encryption [0-9A-F]{8}$/);
+    const stored = rows.find(row => row.keyId === recorded.keyId);
+    assert.equal(stored.keyUsage, "encryption");
+    assert.equal(stored.localSlot, null);
+    assert.equal(Boolean(stored.encryptedPrivateKey), false);
+
+    const list = await service.listSigningKeys();
+    assert.equal(list.local?.keyId, local.keyId);
+    assert.equal(list.imported.length, 0);
+    assert.equal(list.encryption.length, 1);
+    assert.equal(list.encryption[0].keyId, recorded.keyId);
+    assert.equal(list.encryption[0].remark, "生成时间：2026-12-20 12:00:00");
+
+    const trusted = await service.getTrustedPublicKeys();
+    assert.equal(trusted.includes(recorded.publicKeyPem), false, "加密公钥不能作为签名信任公钥参与校验");
+    assert.equal(trusted.includes(local.publicKeyPem), true);
+
+    const recordedAgain = await service.recordEncryptionPublicKey({ publicKey: encryptionPair.publicKey, remark: "生成时间：2026-12-20 12:05:00" });
+    assert.equal(recordedAgain.keyId, recorded.keyId);
+    assert.equal(recordedAgain.remark, "生成时间：2026-12-20 12:05:00");
+    assert.equal((await service.listSigningKeys()).encryption.length, 1);
+
+    const updated = await service.updateTrustedSigningKeyRemark(recorded.keyId, "备用加密公钥");
+    assert.equal((updated as any).remark, "备用加密公钥");
+    assert.equal((await service.listSigningKeys()).encryption[0].remark, "备用加密公钥");
+
+    const removed = await service.removeTrustedSigningKey(recorded.keyId);
+    assert.equal(removed, true);
+    const afterRemove = await service.listSigningKeys();
+    assert.equal(afterRemove.encryption.length, 0);
+    assert.equal(afterRemove.local?.keyId, local.keyId);
+  });
+
   it("两个独立服务实例并发首次生成时数据库层只保留一个本机密钥且都复用同一key_id", async () => {
     const rows: any[] = [];
     let nextId = 1;

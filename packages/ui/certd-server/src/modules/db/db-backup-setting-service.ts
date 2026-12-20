@@ -356,6 +356,14 @@ export class DbBackupSettingService {
     return await this.signingService.listSigningKeys();
   }
 
+  async recordEncryptionPublicKey(req: { publicKey?: string; remark?: string }) {
+    const recordedKey = await this.signingService.recordEncryptionPublicKey(req);
+    return {
+      recordedKey,
+      ...(await this.signingService.listSigningKeys()),
+    };
+  }
+
   async importTrustedSigningKey(req: { publicKey?: string; remark?: string }) {
     const importedKey = await this.signingService.importTrustedSigningKey(String(req?.publicKey || ""), req?.remark);
     const keys = await this.signingService.listSigningKeys();

@@ -79,11 +79,14 @@ export type DbBackupSigningKeyInfo = {
   publicKeyPem: string;
   source: "local" | "imported";
   remark?: string;
+  usage?: "signature" | "encryption";
+  createTime?: string;
 };
 
 export type DbBackupSigningKeysResult = {
   local: DbBackupSigningKeyInfo | null;
   imported: DbBackupSigningKeyInfo[];
+  encryption: DbBackupSigningKeyInfo[];
 };
 
 export async function GetDbBackupInfo(): Promise<DbBackupInfo> {
@@ -139,6 +142,15 @@ export async function GetDbBackupSigningKeys(): Promise<DbBackupSigningKeysResul
     url: `${apiPrefix}/signingKey/get`,
     method: "post",
     data: {},
+    showErrorNotify: false,
+  });
+}
+
+export async function RecordDbBackupEncryptionKey(data: { publicKey: string; remark?: string }): Promise<DbBackupSigningKeysResult & { recordedKey: DbBackupSigningKeyInfo }> {
+  return await request({
+    url: `${apiPrefix}/signingKey/recordEncryption`,
+    method: "post",
+    data,
     showErrorNotify: false,
   });
 }

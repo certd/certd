@@ -4,7 +4,6 @@
     <div class="rsa-key-generator-toolbar">
       <fs-button :loading="generating" :disabled="disabled" type="primary" text="生成加密用RSA密钥对" icon="ion:key-outline" @click="openGenerateDialog" />
       <a-button :disabled="disabled || !value" @click="openVerifyDialog">校验加密公私钥匹配</a-button>
-      <span class="rsa-key-generator-hint">仅用于加密/解密备份文件，不是签名校验密钥。浏览器本地生成密钥对，私钥不会发送到服务器；公钥会保存到任务配置，私钥仅在生成时显示一次，请离线妥善保管</span>
     </div>
     <a-modal v-model:open="generateVisible" title="生成备份加密RSA密钥对" :confirm-loading="generating" ok-text="生成" cancel-text="取消" @ok="handleGenerate">
       <a-form layout="vertical">
@@ -47,6 +46,7 @@ import { getInputFromForm } from "./utils";
 import { inject, ref } from "vue";
 import { notification } from "ant-design-vue";
 import forge from "node-forge";
+import dayjs from "dayjs";
 
 defineOptions({
   name: "RsaKeyGenerator",
@@ -57,6 +57,7 @@ type RsaKeyGeneratorProps = {
   placeholder?: string;
   disabled?: boolean;
   verifyUrl?: string;
+  recordUrl?: string;
 };
 
 const props = defineProps<RsaKeyGeneratorProps>();
@@ -193,6 +194,21 @@ async function handleGenerate() {
   try {
     const res = await generateRsaKeyPair(keySize.value, protectPassphrase);
     emit("update:value", res.publicKey);
+    if (props.recordUrl) {
+      try {
+        await request({
+          url: props.recordUrl,
+          method: "post",
+          data: {
+            publicKey: res.publicKey,
+            remark: `生成时间：${dayjs().format("YYYY-MM-DD HH:mm:ss")}`,
+          },
+          showErrorNotify: false,
+        });
+      } catch (e: any) {
+        notification.warning({ message: `公钥记录到公钥管理失败：${e?.message || e}` });
+      }
+    }
     generatedPrivateKey.value = res.privateKey;
     resultProtected.value = Boolean(protectPassphrase);
     passphrase.value = "";
