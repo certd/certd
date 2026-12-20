@@ -8,6 +8,7 @@ export type DbBackupFileItem = {
   mtime: string;
   encryption?: "none" | "password" | "key" | "unknown";
   filenameModified?: boolean;
+  source?: "local" | "trusted" | "unknown";
 };
 
 export type DbBackupListResult = {
@@ -63,6 +64,7 @@ export type DbBackupPreviewResult = {
   databaseFile?: string | null;
   filenameModified?: boolean;
   signature?: DbBackupSignatureState;
+  signatureSource?: "local" | "trusted" | "unknown";
 };
 
 export type DbBackupSigningKeyInfo = {
@@ -74,7 +76,7 @@ export type DbBackupSigningKeyInfo = {
 };
 
 export type DbBackupSigningKeysResult = {
-  local: DbBackupSigningKeyInfo;
+  local: DbBackupSigningKeyInfo | null;
   imported: DbBackupSigningKeyInfo[];
 };
 

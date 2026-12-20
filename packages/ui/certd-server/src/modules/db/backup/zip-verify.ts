@@ -390,6 +390,53 @@ async function processEntry(
   }
 }
 
+export async function readBackupZipManifest(
+  zipPath: string,
+  opts: { password?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
+): Promise<any> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
+  const { entries, fileSize } = await readCentralEntries(zipPath, limits);
+  for (const entry of entries) {
+    normalizeZipEntryName(entry.name, { allowDirectory: true });
+  }
+  const fileEntries = entries.filter(entry => !entry.name.endsWith("/"));
+  if (fileEntries.length > limits.maxEntries) {
+    throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
+  }
+  const manifestEntry = fileEntries.find(entry => entry.name === "manifest.json");
+  if (!manifestEntry) {
+    throw new Error("备份ZIP缺少manifest.json");
+  }
+  const handle = await fs.promises.open(zipPath, "r");
+  try {
+    const manifestResult = await processEntry(zipPath, handle, manifestEntry, fileSize, {
+      password: opts.password,
+      maxBytes: 1024 * 1024,
+      limits,
+      deadline,
+    });
+    let manifest: any;
+    try {
+      manifest = JSON.parse((manifestResult.data as Buffer).toString("utf8"));
+    } catch (e) {
+      throw new Error("备份ZIP中的manifest.json格式损坏");
+    }
+    if (manifest?.format_version !== 1 || !Array.isArray(manifest?.files)) {
+      throw new Error("备份ZIP中的manifest.json版本或结构无效");
+    }
+    for (const file of manifest.files) {
+      if (!file || typeof file.name !== "string" || file.name === "manifest.json") {
+        throw new Error("备份ZIP中的manifest.json文件列表无效");
+      }
+      normalizeZipEntryName(file.name);
+    }
+    return manifest;
+  } finally {
+    await handle.close();
+  }
+}
+
 export async function verifyBackupZip(
   zipPath: string,
   opts: { password?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}

@@ -17,6 +17,5 @@ export * from "./program-info.js";
 export * from "./database-dump.js";
 export * from "./runner.js";
 export * from "./restore.js";
-export * from "./prerestore-password.js";
 export * from "./signing.js";
 export * from "./signing-service.js";

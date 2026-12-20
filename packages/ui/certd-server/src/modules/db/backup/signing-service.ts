@@ -44,20 +44,28 @@ export class DbBackupSigningService {
     return rows.filter(item => !item?.encryptedPrivateKey);
   }
 
-  private async loadOrCreateSigningKey(): Promise<BackupSigningKey> {
+  async loadExistingSigningKey(): Promise<BackupSigningKey | null> {
     const row = await this.loadLocalRow();
-    if (row) {
-      await this.ensureEncryptorReady();
-      const privateKeyPem = this.encryptService.decrypt(row.encryptedPrivateKey);
-      const key = buildBackupSigningKeyFromPrivate(privateKeyPem);
-      if (key.keyId !== row.keyId || key.publicKeyPem !== row.publicKeyPem || (row.signer || SIGNING_SUBJECT) !== SIGNING_SUBJECT) {
-        row.publicKeyPem = key.publicKeyPem;
-        row.keyId = key.keyId;
-        row.signer = SIGNING_SUBJECT;
-        row.updateTime = new Date();
-        await this.repository.save(row);
-      }
-      return key;
+    if (!row?.encryptedPrivateKey) {
+      return null;
+    }
+    await this.ensureEncryptorReady();
+    const privateKeyPem = this.encryptService.decrypt(row.encryptedPrivateKey);
+    const key = buildBackupSigningKeyFromPrivate(privateKeyPem);
+    if (key.keyId !== row.keyId || key.publicKeyPem !== row.publicKeyPem || (row.signer || SIGNING_SUBJECT) !== SIGNING_SUBJECT) {
+      row.publicKeyPem = key.publicKeyPem;
+      row.keyId = key.keyId;
+      row.signer = SIGNING_SUBJECT;
+      row.updateTime = new Date();
+      await this.repository.save(row);
+    }
+    return key;
+  }
+
+  private async loadOrCreateSigningKey(): Promise<BackupSigningKey> {
+    const existingKey = await this.loadExistingSigningKey();
+    if (existingKey) {
+      return existingKey;
     }
 
     const key = createBackupSigningKey();
@@ -157,18 +165,21 @@ export class DbBackupSigningService {
   }
 
   async listSigningKeys() {
-    const signingKey = await this.ensureSigningKey();
-    const local: BackupSigningKeyInfo = {
-      keyId: signingKey.keyId,
-      signer: SIGNING_SUBJECT,
-      publicKeyPem: signingKey.publicKeyPem,
-      source: "local",
-    };
+    const signingKey = await this.loadExistingSigningKey();
+    let local: BackupSigningKeyInfo | null = null;
+    if (signingKey) {
+      local = {
+        keyId: signingKey.keyId,
+        signer: SIGNING_SUBJECT,
+        publicKeyPem: signingKey.publicKeyPem,
+        source: "local",
+      };
+    }
     const trustedRows = await this.loadTrustedRows();
     const importedMap = new Map<string, BackupSigningKeyInfo>();
     for (const row of trustedRows) {
       const info = this.toTrustedKeyInfo(row);
-      if (!info || info.keyId === local.keyId) {
+      if (!info || (local && info.keyId === local.keyId)) {
         continue;
       }
       importedMap.set(info.keyId, info);
@@ -181,8 +192,8 @@ export class DbBackupSigningService {
     const normalizedPem = normalizeSigningPublicKeyPem(publicKeyPem);
     const keyId = getSigningPublicKeyId(normalizedPem);
     const normalizedRemark = this.normalizeRemark(remark);
-    const signingKey = await this.ensureSigningKey();
-    if (keyId === signingKey.keyId) {
+    const signingKey = await this.loadExistingSigningKey();
+    if (signingKey && keyId === signingKey.keyId) {
       throw new Error("该公钥为当前实例签名公钥，无需重复导入");
     }
     const trustedRows = await this.loadTrustedRows();

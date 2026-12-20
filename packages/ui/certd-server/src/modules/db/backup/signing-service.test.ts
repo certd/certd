@@ -50,8 +50,11 @@ function createManifest(): BackupManifest {
 }
 
 describe("DbBackupSigningService 数据库加密签名密钥", () => {
-  it("首次使用时生成密钥并以密文保存到数据库独立表，后续复用同一密钥且不返回私钥", async () => {
+  it("首次备份前不生成密钥，首次签名时生成并以密文保存到数据库独立表，后续复用同一密钥且不返回私钥", async () => {
     const { service, rows } = createSigningServiceFixture();
+    const beforeKeys = await service.listSigningKeys();
+    assert.equal(beforeKeys.local, null);
+    assert.equal(rows.length, 0);
     const key = await service.ensureSigningKey();
     assert.equal(key.privateKeyPem.includes("BEGIN PRIVATE KEY"), true);
     const stored = rows.find(row => Boolean(row.encryptedPrivateKey));
@@ -67,6 +70,7 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(reloaded.privateKeyPem, key.privateKeyPem);
 
     const keyInfo = await service.listSigningKeys();
+    assert.ok(keyInfo.local);
     assert.equal(keyInfo.local.keyId, key.keyId);
     assert.equal(keyInfo.local.publicKeyPem, key.publicKeyPem);
     assert.equal((keyInfo.local as any).privateKeyPem, undefined);

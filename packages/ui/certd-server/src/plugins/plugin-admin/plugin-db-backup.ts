@@ -183,13 +183,13 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
   backupPassword = "";
 
   @TaskInput({
-    title: "RSA公钥加密（高等级，公钥加密/私钥解密）",
+    title: "RSA公钥加密（仅用于备份文件加密，公钥加密/私钥解密）",
     component: {
       name: "rsa-key-generator",
       vModel: "value",
       placeholder: "粘贴RSA公钥/证书PEM，或填写公钥文件路径，也可点击生成密钥对",
     },
-    helper: "使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc；可点击生成在浏览器本地生成无口令或口令保护密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配。服务器只保存公钥，不保存或记录私钥。与ZIP密码同时填写时优先使用RSA公钥加密，RSA加密失败且已填写ZIP密码时自动降级为ZIP密码加密",
+    helper: "该公钥仅用于加密备份文件，不是签名校验密钥；使用RSA公钥（至少2048位）加密数据密钥并以AES-256-GCM认证加密整份ZIP，输出 -encrypt.zip.enc。可点击生成在浏览器本地生成加密密钥对（私钥不发送服务器），也可填自己的公钥并选择性输入私钥校验匹配；服务器只保存公钥，不保存或记录私钥。与ZIP密码同时填写时优先使用RSA公钥加密，RSA加密失败且已填写ZIP密码时自动降级为ZIP密码加密。所有备份都会额外使用Certd实例签名密钥签名，与这里填写的加密公钥无关",
     required: false,
   })
   backupKey = "";

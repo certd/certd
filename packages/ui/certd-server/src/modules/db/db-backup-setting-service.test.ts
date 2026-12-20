@@ -8,7 +8,6 @@ import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSettingService } from "./db-backup-setting-service.js";
 import {
   DbBackupSigningService,
-  getPrerestoreBackupPassword,
   listLocalBackupFiles,
   restoreDatabaseFromBackup,
   runLocalDatabaseBackup,
@@ -73,7 +72,7 @@ function createTestSigningService() {
 describe("DbBackupSettingService 恢复前自动加密备份", () => {
   const sqliteIt = hasSqlite3Cli() ? it : it.skip;
 
-  sqliteIt("恢复前自动生成内部密码加密备份，且该备份可通过内部密码自动预览和恢复", async () => {
+  sqliteIt("恢复前自动使用实例密钥对加密备份，无需生成密码且可通过内部密钥自动预览和恢复", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-service-test-"));
     try {
       const currentDb = path.join(tempDir, "current.sqlite");
@@ -107,22 +106,24 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
 
       const result: any = await service.restoreBackup({ dir: backupDir, filename: targetBackup.filename });
       assert.ok(result.preRestoreBackup);
-      assert.match(result.preRestoreBackup.filename, /^Certd_db_backup_prerestore_.*-encrypt\.zip$/);
-      assert.equal(result.preRestoreBackup.encryption, "password");
+      assert.match(result.preRestoreBackup.filename, /^Certd_db_backup_prerestore_.*-encrypt\.zip\.enc$/);
+      assert.equal(result.preRestoreBackup.encryption, "key");
       assert.equal(result.signature.status, "valid");
       assert.ok(fs.existsSync(result.preRestoreBackup.path));
+      assert.equal(fs.existsSync(path.join(dataDir, ".db-backup-prerestore-password")), false, "不应再生成恢复前备份随机密码文件");
       assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "target-backup");
 
-      const password = await getPrerestoreBackupPassword(dataDir);
-      assert.equal(await getPrerestoreBackupPassword(dataDir), password, "已存在时应继续复用旧密码");
       const listed = await listLocalBackupFiles({ backupDir });
       const preItem = listed.files.find(file => file.name === result.preRestoreBackup.filename);
       assert.ok(preItem);
-      assert.equal(preItem.encryption, "password");
+      assert.equal(preItem.encryption, "key");
+      const serviceListed: any = await service.listFiles({ dir: backupDir });
+      assert.equal(serviceListed.files.find((file: any) => file.name === result.preRestoreBackup.filename).source, "local");
+      assert.equal(serviceListed.files.find((file: any) => file.name === targetBackup.filename).source, "local");
 
       const preview: any = await service.previewBackup({ dir: backupDir, filename: result.preRestoreBackup.filename });
       assert.equal(preview.needCredential, false);
-      assert.equal(preview.encryption, "password");
+      assert.equal(preview.encryption, "key");
       assert.equal(preview.manifest.backup_source, "prerestore");
       assert.equal(preview.signature.status, "valid");
       assert.equal(preview.manifest.database_summary.admin_mode, "saas");
@@ -134,7 +135,7 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       await restoreDatabaseFromBackup({
         filePath: result.preRestoreBackup.path,
         config: { type: "sqlite", database: checkDb },
-        fallbackPassword: password,
+        privateKey: signingKey.privateKeyPem,
         trustedSigningPublicKeys,
         logger,
       });
@@ -174,6 +175,8 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       service.dataDir = dataDir;
       const preview: any = await service.previewBackup({ dir: backupDir, filename: "unsigned_legacy.zip" });
       assert.equal(preview.signature.status, "unsigned");
+      const unsignedListed: any = await service.listFiles({ dir: backupDir });
+      assert.equal(unsignedListed.files.find((file: any) => file.name === "unsigned_legacy.zip").source, "unknown");
       await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "unsigned_legacy.zip" }), /缺少数字签名/);
       await service.restoreBackup({ dir: backupDir, filename: "unsigned_legacy.zip", acceptSignatureRisk: true });
       assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "backup");
@@ -208,12 +211,13 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       (serviceB as any).signingService = signingServiceB;
       serviceB.dataDir = targetDataDir;
       const initialKeys = await serviceB.getSigningKeys();
-      assert.equal(initialKeys.local.source, "local");
-      assert.notEqual(initialKeys.local.keyId, signingKeyA.keyId);
+      assert.equal(initialKeys.local, null, "首次备份前不生成实例签名密钥");
       assert.equal(initialKeys.imported.length, 0);
 
       const untrustedPreview: any = await serviceB.previewBackup({ dir: backupDir, filename: sourceBackup.filename });
       assert.equal(untrustedPreview.signature.status, "untrusted");
+      const untrustedListed: any = await serviceB.listFiles({ dir: backupDir });
+      assert.equal(untrustedListed.files.find((file: any) => file.name === sourceBackup.filename).source, "unknown");
       await assert.rejects(() => serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename }), /公钥不受信任/);
 
       await assert.rejects(() => serviceB.importTrustedSigningKey({ publicKey: signingKeyA.privateKeyPem }), /不能导入私钥/);
@@ -222,13 +226,15 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       assert.equal(imported.importedKey.keyId, signingKeyA.keyId);
       assert.equal(imported.importedKey.remark, "实例A");
       assert.equal(imported.imported.some((item: any) => item.keyId === signingKeyA.keyId && item.remark === "实例A"), true);
-      assert.equal(imported.local.source, "local");
+      assert.equal(imported.local, null);
       const updatedKeys = await serviceB.updateTrustedSigningKeyRemark({ keyId: signingKeyA.keyId, remark: "实例A-生产" });
       assert.equal(updatedKeys.updatedKey.remark, "实例A-生产");
       assert.equal(updatedKeys.imported.some((item: any) => item.keyId === signingKeyA.keyId && item.remark === "实例A-生产"), true);
 
       const trustedPreview: any = await serviceB.previewBackup({ dir: backupDir, filename: sourceBackup.filename });
       assert.equal(trustedPreview.signature.status, "valid");
+      const trustedListed: any = await serviceB.listFiles({ dir: backupDir });
+      assert.equal(trustedListed.files.find((file: any) => file.name === sourceBackup.filename).source, "trusted");
       const restored: any = await serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename });
       assert.equal(restored.signature.status, "valid");
       assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "from-instance-a");

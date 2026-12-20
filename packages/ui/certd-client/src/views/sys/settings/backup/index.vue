@@ -52,6 +52,10 @@
               <span class="meta-label">{{ t("certd.sys.settings.dbBackup.encryption") }}</span>
               <span class="meta-value">{{ getFileEncryptionLabel(file) }}</span>
             </div>
+            <div class="db-backup-card-meta-row">
+              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.signatureSource") }}</span>
+              <a-tag class="db-backup-source-tag" :color="getFileSourceColor(file)">{{ getFileSourceLabel(file) }}</a-tag>
+            </div>
           </div>
           <div class="db-backup-card-footer">
             <span class="db-backup-card-tip">{{ t("certd.sys.settings.dbBackup.clickCardTip") }}</span>
@@ -122,6 +126,7 @@
             </div>
             <div class="helper db-backup-signing-helper">{{ t("certd.sys.settings.dbBackup.localSigningKeyHelper") }}</div>
           </template>
+          <a-alert v-else class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.localSigningKeyNotGenerated')" />
 
           <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.trustedSigningKeys") }} ({{ signingKeys.imported.length }})</div>
           <div v-if="signingKeys.imported.length" class="db-backup-trusted-key-list">
@@ -212,10 +217,6 @@
               :message="t('certd.sys.settings.dbBackup.filenameModifiedTitle')"
               :description="t('certd.sys.settings.dbBackup.filenameModifiedDesc')"
             />
-            <a-alert v-if="signatureState && !signatureState.verified" class="mb-4" type="warning" show-icon :message="signatureAlertTitle" :description="signatureAlertDesc" />
-            <div v-if="signatureState && !signatureState.verified" class="db-backup-risk-accept">
-              <a-checkbox v-model:checked="acceptSignatureRisk">{{ t("certd.sys.settings.dbBackup.acceptSignatureRisk") }}</a-checkbox>
-            </div>
             <div class="db-backup-preview-header">
               <a-tag :color="encryptionColor">{{ encryptionLabel }}</a-tag>
               <span class="file-name">{{ restoreFile?.name }}</span>
@@ -227,7 +228,6 @@
               <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdCommit')">{{ manifest?.certd_commit || "-" }}</a-descriptions-item>
               <a-descriptions-item :label="t('certd.sys.settings.dbBackup.backupSource')">{{ backupSourceLabel }}</a-descriptions-item>
               <a-descriptions-item :label="t('certd.sys.settings.dbBackup.encryption')">{{ encryptionLabel }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signature')">{{ signatureLabel }}</a-descriptions-item>
               <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseFile')">{{ restorePreview.databaseFile || "-" }}</a-descriptions-item>
             </a-descriptions>
 
@@ -270,9 +270,7 @@
             <a-alert class="mt-4" type="error" show-icon :message="t('certd.sys.settings.dbBackup.restoreWarningTitle')" :description="t('certd.sys.settings.dbBackup.restoreWarningDesc')" />
             <div class="db-backup-restore-actions">
               <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-              <a-button type="primary" danger :loading="restoreRunning" :disabled="signatureRiskRequired && !acceptSignatureRisk" @click="confirmRestore">
-                {{ t("certd.sys.settings.dbBackup.confirmRestore") }}
-              </a-button>
+              <a-button type="primary" danger :loading="restoreRunning" @click="confirmRestore">{{ t("certd.sys.settings.dbBackup.confirmRestore") }}</a-button>
             </div>
           </template>
 
@@ -405,6 +403,32 @@ function getFileEncryptionIcon(file: api.DbBackupFileItem) {
   return "ion:alert-circle-outline";
 }
 
+function getFileSource(file: api.DbBackupFileItem) {
+  return file.source || "unknown";
+}
+
+function getFileSourceLabel(file: api.DbBackupFileItem) {
+  const source = getFileSource(file);
+  if (source === "local") {
+    return t("certd.sys.settings.dbBackup.sourceLocal");
+  }
+  if (source === "trusted") {
+    return t("certd.sys.settings.dbBackup.sourceTrusted");
+  }
+  return t("certd.sys.settings.dbBackup.sourceUnknown");
+}
+
+function getFileSourceColor(file: api.DbBackupFileItem) {
+  const source = getFileSource(file);
+  if (source === "local") {
+    return "green";
+  }
+  if (source === "trusted") {
+    return "blue";
+  }
+  return "default";
+}
+
 const backupModalOpen = ref(false);
 const backupRunning = ref(false);
 const backupForm = reactive({
@@ -500,45 +524,8 @@ const restoreCreds = reactive({
   privateKeyPassphrase: "",
 });
 const overwriteUploads = ref(false);
-const acceptSignatureRisk = ref(false);
 
 const manifest = computed(() => restorePreview.value?.manifest || null);
-const signatureState = computed(() => restorePreview.value?.signature || null);
-const signatureRiskRequired = computed(() => Boolean(signatureState.value && !signatureState.value.verified));
-const signatureLabel = computed(() => {
-  const signature = signatureState.value;
-  if (!signature) {
-    return "-";
-  }
-  if (signature.status === "valid") {
-    return t("certd.sys.settings.dbBackup.signatureValid", { signer: signature.signer || "CN=Certd" });
-  }
-  if (signature.status === "untrusted") {
-    return t("certd.sys.settings.dbBackup.signatureUntrusted");
-  }
-  if (signature.status === "unsigned") {
-    return t("certd.sys.settings.dbBackup.signatureUnsigned");
-  }
-  return t("certd.sys.settings.dbBackup.signatureInvalid");
-});
-const signatureAlertTitle = computed(() => {
-  if (signatureState.value?.status === "unsigned") {
-    return t("certd.sys.settings.dbBackup.signatureUnsignedTitle");
-  }
-  if (signatureState.value?.status === "untrusted") {
-    return t("certd.sys.settings.dbBackup.signatureUntrustedTitle");
-  }
-  return t("certd.sys.settings.dbBackup.signatureInvalidTitle");
-});
-const signatureAlertDesc = computed(() => {
-  if (signatureState.value?.status === "unsigned") {
-    return t("certd.sys.settings.dbBackup.signatureUnsignedDesc");
-  }
-  if (signatureState.value?.status === "untrusted") {
-    return t("certd.sys.settings.dbBackup.signatureUntrustedDesc");
-  }
-  return t("certd.sys.settings.dbBackup.signatureInvalidDesc");
-});
 const summary = computed(() => manifest.value?.database_summary || null);
 const previewFiles = computed(() => manifest.value?.files || []);
 
@@ -622,7 +609,6 @@ function resetRestoreState() {
   restoreCreds.privateKey = "";
   restoreCreds.privateKeyPassphrase = "";
   overwriteUploads.value = false;
-  acceptSignatureRisk.value = false;
 }
 
 function closeRestoreModal() {
@@ -660,6 +646,13 @@ async function runPreview() {
     }
     restoreNeedEncryption.value = null;
     restorePreview.value = res;
+    if (res.signatureSource && restoreFile.value) {
+      restoreFile.value.source = res.signatureSource;
+      const target = files.value.find(item => item.name === restoreFile.value?.name);
+      if (target) {
+        target.source = res.signatureSource;
+      }
+    }
   } catch (e: any) {
     notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.previewFailed") });
   } finally {
@@ -669,10 +662,6 @@ async function runPreview() {
 
 async function confirmRestore() {
   if (!restoreFile.value || !restorePreview.value) {
-    return;
-  }
-  if (signatureRiskRequired.value && !acceptSignatureRisk.value) {
-    notification.warning({ message: t("certd.sys.settings.dbBackup.acceptSignatureRiskRequired") });
     return;
   }
   const filename = restoreFile.value.name;
@@ -687,7 +676,6 @@ async function confirmRestore() {
         privateKey: restoreCreds.privateKey || undefined,
         privateKeyPassphrase: restoreCreds.privateKeyPassphrase || undefined,
         overwriteUploads: overwriteUploads.value,
-        acceptSignatureRisk: signatureRiskRequired.value && acceptSignatureRisk.value,
         verifyToken,
       });
       notification.success({
@@ -1245,6 +1233,11 @@ onMounted(async () => {
 
   .db-backup-list-title,
   .db-backup-card-title,
+  .db-backup-source-tag {
+    margin: 0;
+    border-radius: 6px;
+  }
+
   .db-backup-card-meta-row .meta-value {
     color: rgba(255, 255, 255, 0.88);
   }

@@ -2,11 +2,11 @@
   <div class="rsa-key-generator">
     <a-textarea :value="value" :rows="4" :placeholder="placeholder" :allow-clear="!disabled" :disabled="disabled" @update:value="handleValueChange" />
     <div class="rsa-key-generator-toolbar">
-      <fs-button :loading="generating" :disabled="disabled" type="primary" text="生成RSA密钥对" icon="ion:key-outline" @click="openGenerateDialog" />
-      <a-button :disabled="disabled || !value" @click="openVerifyDialog">校验公私钥匹配</a-button>
-      <span class="rsa-key-generator-hint">浏览器本地生成密钥对，私钥不会发送到服务器；公钥会保存到任务配置，私钥仅在生成时显示一次，请离线妥善保管</span>
+      <fs-button :loading="generating" :disabled="disabled" type="primary" text="生成加密用RSA密钥对" icon="ion:key-outline" @click="openGenerateDialog" />
+      <a-button :disabled="disabled || !value" @click="openVerifyDialog">校验加密公私钥匹配</a-button>
+      <span class="rsa-key-generator-hint">仅用于加密/解密备份文件，不是签名校验密钥。浏览器本地生成密钥对，私钥不会发送到服务器；公钥会保存到任务配置，私钥仅在生成时显示一次，请离线妥善保管</span>
     </div>
-    <a-modal v-model:open="generateVisible" title="生成RSA密钥对" :confirm-loading="generating" ok-text="生成" cancel-text="取消" @ok="handleGenerate">
+    <a-modal v-model:open="generateVisible" title="生成备份加密RSA密钥对" :confirm-loading="generating" ok-text="生成" cancel-text="取消" @ok="handleGenerate">
       <a-form layout="vertical">
         <a-form-item label="密钥长度">
           <a-select v-model:value="keySize" :options="keySizeOptions" />
@@ -17,8 +17,8 @@
         </a-form-item>
       </a-form>
     </a-modal>
-    <a-modal v-model:open="resultVisible" title="密钥对已生成，请立即保存私钥" width="760px" :footer="null">
-      <a-alert type="warning" show-icon message="私钥仅显示一次，服务器不会保存。关闭页面后将无法再次查看，请立即下载并离线妥善保管。" />
+    <a-modal v-model:open="resultVisible" title="加密密钥对已生成，请立即保存私钥" width="760px" :footer="null">
+      <a-alert type="warning" show-icon message="该密钥对仅用于加密/解密备份文件，不用于签名校验。私钥仅显示一次，服务器不会保存；关闭页面后将无法再次查看，请立即下载并离线妥善保管。" />
       <div v-if="resultProtected" class="rsa-key-generator-result-tip">该私钥已使用你设置的口令保护，恢复备份时需要同时提供该口令。</div>
       <a-textarea class="rsa-key-generator-private" :value="generatedPrivateKey" :rows="16" readonly spellcheck="false" />
       <div class="rsa-key-generator-toolbar">
@@ -29,7 +29,7 @@
     </a-modal>
     <a-modal v-model:open="verifyVisible" title="校验公钥与私钥是否匹配" :confirm-loading="verifying" ok-text="校验" cancel-text="取消" @ok="handleVerify">
       <a-form layout="vertical">
-        <a-form-item label="私钥（仅用于本次校验，不会保存或记录）">
+        <a-form-item label="加密私钥（仅用于本次公私钥匹配校验，不会保存或记录）">
           <a-textarea v-model:value="verifyPrivateKey" :rows="8" placeholder="粘贴RSA私钥PEM" spellcheck="false" />
         </a-form-item>
         <a-form-item label="私钥保护口令（可选）">

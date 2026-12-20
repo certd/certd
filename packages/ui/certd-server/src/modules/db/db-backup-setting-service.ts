@@ -6,14 +6,13 @@ import { DbAdapter } from "./index.js";
 import {
   DEFAULT_BACKUP_DIR,
   DbBackupSigningService,
-  getPrerestoreBackupPassword,
-  inspectBackupZipEncryption,
   listLocalBackupFiles,
   previewBackupArchive,
-  readPrerestoreBackupPassword,
+  readBackupZipManifest,
   resolveBackupFile,
   restoreDatabaseFromBackup,
   runLocalDatabaseBackup,
+  verifyBackupManifestSignature,
   verifyBackupRsaKeyPair,
 } from "./backup/index.js";
 
@@ -119,9 +118,60 @@ export class DbBackupSettingService {
     return resolved;
   }
 
+  private getSignatureSource(signature: { verified: boolean; keyId?: string }, localKeyId?: string | null): "local" | "trusted" | "unknown" {
+    if (!signature.verified) {
+      return "unknown";
+    }
+    if (localKeyId && signature.keyId === localKeyId) {
+      return "local";
+    }
+    return "trusted";
+  }
+
+  private async inspectFileSignatureSource(filePath: string, encryption: string, localKeyId?: string | null, trustedSigningPublicKeys?: string[]) {
+    try {
+      if (encryption === "none") {
+        const manifest = await readBackupZipManifest(filePath);
+        const signature = verifyBackupManifestSignature(manifest, trustedSigningPublicKeys || []);
+        return this.getSignatureSource(signature, localKeyId);
+      }
+      if (encryption === "key") {
+        const config = this.getDbBackupConfig();
+        const internalSigningKey = await this.signingService.loadExistingSigningKey();
+        if (!internalSigningKey) {
+          return "unknown";
+        }
+        const preview = await previewBackupArchive({
+          filePath,
+          filename: path.basename(filePath),
+          fallbackPrivateKey: internalSigningKey.privateKeyPem,
+          currentDbType: config.type,
+          trustedSigningPublicKeys,
+          logger,
+        });
+        if (preview.needCredential || !("signature" in preview)) {
+          return "unknown";
+        }
+        return this.getSignatureSource(preview.signature, localKeyId);
+      }
+    } catch (e) {
+      return "unknown";
+    }
+    return "unknown";
+  }
+
   async listFiles(req: { dir?: string } = {}) {
     const backupDir = await this.validateBackupDir(req.dir);
-    return await listLocalBackupFiles({ backupDir });
+    const listed = await listLocalBackupFiles({ backupDir });
+    const localKeyId = (await this.signingService.loadExistingSigningKey())?.keyId;
+    const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
+    const files = [];
+    for (const file of listed.files) {
+      const filePath = path.join(listed.dir, file.name);
+      const source = await this.inspectFileSignatureSource(filePath, file.encryption, localKeyId, trustedSigningPublicKeys);
+      files.push({ ...file, source });
+    }
+    return { ...listed, files };
   }
 
   async runBackup(req: DbBackupRunRequest) {
@@ -147,87 +197,105 @@ export class DbBackupSettingService {
     const config = this.getDbBackupConfig();
     const backupDir = await this.validateBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
-    const fallbackPassword = (await readPrerestoreBackupPassword(this.dataDir)) || undefined;
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
-    return await previewBackupArchive({
+    const internalSigningKey = await this.signingService.loadExistingSigningKey();
+    const preview = await previewBackupArchive({
       filePath: file.filePath,
       filename: file.filename,
       password: req.password,
-      fallbackPassword,
       privateKey: req.privateKey,
       privateKeyPassphrase: req.privateKeyPassphrase,
+      fallbackPrivateKey: internalSigningKey?.privateKeyPem,
       currentDbType: config.type,
       trustedSigningPublicKeys,
       logger,
     });
+    if (preview.needCredential || !("signature" in preview)) {
+      return preview;
+    }
+    return {
+      ...preview,
+      signatureSource: this.getSignatureSource(preview.signature, internalSigningKey?.keyId),
+    };
   }
 
   async restoreBackup(req: DbBackupRestoreRequest) {
     const config = this.getDbBackupConfig();
     const backupDir = await this.validateBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
-    const fallbackPassword = (await readPrerestoreBackupPassword(this.dataDir)) || undefined;
+    // 恢复前自动备份使用实例签名密钥对加密，首次使用时生成，已存在则复用
+    const existingSigningKey = await this.signingService.loadExistingSigningKey();
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
+    let rollbackTrustedSigningPublicKeys = trustedSigningPublicKeys;
     let preRestoreBackup: { filename: string; path: string; encryption: string } | null = null;
-    let preRestorePassword: string | null = null;
+    let preRestorePrivateKey: string | null = null;
     let result: Awaited<ReturnType<typeof restoreDatabaseFromBackup>>;
     try {
       result = await restoreDatabaseFromBackup({
         filePath: file.filePath,
         config,
         password: req.password,
-        fallbackPassword,
         privateKey: req.privateKey,
         privateKeyPassphrase: req.privateKeyPassphrase,
+        fallbackPrivateKey: existingSigningKey?.privateKeyPem,
         pgDumpPath: req.pgDumpPath,
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
         trustedSigningPublicKeys,
         acceptSignatureRisk: req.acceptSignatureRisk === true,
         beforeRestore: async () => {
-          const prerestorePassword = await getPrerestoreBackupPassword(this.dataDir);
-          if (!prerestorePassword) {
-            throw new Error("恢复前自动备份随机密码不可用，已取消恢复");
-          }
-          logger.info(`[db-backup] 恢复前自动备份使用内部随机密码（保存在数据目录 .db-backup-prerestore-password，权限0600）`);
+          logger.info("[db-backup] 恢复前自动备份使用实例签名密钥对的RSA公钥加密");
+          const signingKey = await this.signingService.ensureSigningKey();
+          rollbackTrustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
           const backup = await runLocalDatabaseBackup({
             config,
             backupDir,
             filePrefix: "Certd_db_backup_prerestore",
             withUpload: true,
             uploadDir: path.join(this.dataDir, "upload"),
-            backupPassword: prerestorePassword,
+            backupKey: signingKey.publicKeyPem,
             retainDays: 0,
             backupSource: "prerestore",
             signManifest: manifest => this.signingService.signManifest(manifest),
             logger,
           });
-          const zipEncryption = await inspectBackupZipEncryption(backup.path).catch(() => null);
-          if (backup.encryption !== "password" || !backup.filename.endsWith("-encrypt.zip") || zipEncryption !== "password") {
+          if (backup.encryption !== "key" || !backup.filename.endsWith("-encrypt.zip.enc")) {
             await fs.promises.rm(backup.path, { force: true }).catch(() => undefined);
-            throw new Error("恢复前自动备份未按要求加密，已取消恢复");
+            throw new Error("恢复前自动备份未按要求使用实例密钥加密，已取消恢复");
+          }
+          const preview = await previewBackupArchive({
+            filePath: backup.path,
+            filename: backup.filename,
+            privateKey: signingKey.privateKeyPem,
+            currentDbType: config.type,
+            trustedSigningPublicKeys: rollbackTrustedSigningPublicKeys,
+            logger,
+          });
+          if (preview.needCredential || !("signature" in preview) || !preview.signature?.verified) {
+            await fs.promises.rm(backup.path, { force: true }).catch(() => undefined);
+            throw new Error("恢复前自动备份校验失败，已取消恢复");
           }
           preRestoreBackup = {
             filename: backup.filename,
             path: backup.path,
             encryption: backup.encryption,
           };
-          preRestorePassword = prerestorePassword;
+          preRestorePrivateKey = signingKey.privateKeyPem;
           logger.info(`[db-backup] 恢复前自动加密备份完成：${backup.path}`);
         },
         logger,
       });
     } catch (e: any) {
-      if (preRestoreBackup && preRestorePassword) {
+      if (preRestoreBackup && preRestorePrivateKey) {
         logger.warn(`[db-backup] 数据库恢复失败，开始使用恢复前自动备份回滚：${preRestoreBackup.filename}`);
         try {
           await restoreDatabaseFromBackup({
             filePath: preRestoreBackup.path,
             config,
-            fallbackPassword: preRestorePassword,
+            privateKey: preRestorePrivateKey,
             overwriteUploads: req.overwriteUploads === true,
             dataDir: this.dataDir,
-            trustedSigningPublicKeys,
+            trustedSigningPublicKeys: rollbackTrustedSigningPublicKeys,
             logger,
           });
           logger.info(`[db-backup] 已从恢复前自动备份回滚：${preRestoreBackup.filename}`);

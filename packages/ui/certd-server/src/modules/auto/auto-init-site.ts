@@ -5,7 +5,6 @@ import crypto from "crypto";
 import { nanoid } from "nanoid";
 import { UserService } from "../sys/authority/service/user-service.js";
 import { SafeService } from "../sys/settings/safe-service.js";
-import { DbBackupSigningService } from "../db/backup/signing-service.js";
 
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
@@ -25,9 +24,6 @@ export class AutoInitSite {
 
   @Inject()
   encryptService: EncryptService;
-
-  @Inject()
-  dbBackupSigningService: DbBackupSigningService;
 
   async init() {
     logger.info("初始化站点开始");
@@ -61,14 +57,6 @@ export class AutoInitSite {
 
     //初始化加密服务
     await this.encryptService.doInit();
-
-    // 首次启动自动生成数据库备份实例签名密钥（加密后保存到数据库）
-    try {
-      const signingKey = await this.dbBackupSigningService.ensureSigningKey();
-      logger.info(`数据库备份签名密钥已就绪，公钥指纹：${signingKey.keyId}`);
-    } catch (e: any) {
-      logger.warn(`初始化数据库备份签名密钥失败：${e?.message || e}`);
-    }
 
     // 授权许可
     try {

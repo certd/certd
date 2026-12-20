@@ -48,6 +48,8 @@ export type OpenBackupArchiveOptions = {
   fallbackPassword?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
+  fallbackPrivateKey?: string;
+  fallbackPrivateKeyPassphrase?: string;
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
   logger: ILogger;
@@ -137,17 +139,34 @@ async function verifyZipWithOptionalPassword(
 export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise<BackupArchiveAccess | BackupArchiveNeedCredential> {
   const keyEncrypted = await isKeyEncryptedArchive(opts.filePath);
   if (keyEncrypted) {
-    if (!opts.privateKey || !opts.privateKey.trim()) {
-      return { needCredential: true, encryption: "key" };
-    }
     const zipPath = path.join(opts.tempDir, "decrypted_backup.zip");
-    await decryptBackupArchive({
-      inputPath: opts.filePath,
-      outputPath: zipPath,
-      privateKey: opts.privateKey,
-      privateKeyPassphrase: opts.privateKeyPassphrase,
-      signal: opts.signal,
-    });
+    let privateKey = opts.privateKey?.trim();
+    let privateKeyPassphrase = opts.privateKeyPassphrase;
+    let usedFallbackKey = false;
+    if (!privateKey) {
+      const fallbackPrivateKey = opts.fallbackPrivateKey?.trim();
+      if (!fallbackPrivateKey) {
+        return { needCredential: true, encryption: "key" };
+      }
+      privateKey = fallbackPrivateKey;
+      privateKeyPassphrase = opts.fallbackPrivateKeyPassphrase;
+      usedFallbackKey = true;
+    }
+    try {
+      await decryptBackupArchive({
+        inputPath: opts.filePath,
+        outputPath: zipPath,
+        privateKey,
+        privateKeyPassphrase,
+        signal: opts.signal,
+      });
+    } catch (e) {
+      if (usedFallbackKey) {
+        // 自动尝试本实例内部密钥失败时，继续提示用户输入对应私钥
+        return { needCredential: true, encryption: "key" };
+      }
+      throw e;
+    }
     const zipResult = await verifyZipWithOptionalPassword(zipPath, opts.password, opts.fallbackPassword, opts.zipLimits, opts.timeoutMs);
     if (zipResult.needPassword) {
       return { needCredential: true, encryption: "password" };
@@ -207,6 +226,8 @@ export async function previewBackupArchive(opts: {
   fallbackPassword?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
+  fallbackPrivateKey?: string;
+  fallbackPrivateKeyPassphrase?: string;
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
   currentDbType: DbBackupType;
@@ -222,6 +243,8 @@ export async function previewBackupArchive(opts: {
       fallbackPassword: opts.fallbackPassword,
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
+      fallbackPrivateKey: opts.fallbackPrivateKey,
+      fallbackPrivateKeyPassphrase: opts.fallbackPrivateKeyPassphrase,
       zipLimits: opts.zipLimits,
       timeoutMs: opts.timeoutMs,
       logger: opts.logger,
@@ -1029,6 +1052,8 @@ export async function restoreDatabaseFromBackup(opts: {
   fallbackPassword?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
+  fallbackPrivateKey?: string;
+  fallbackPrivateKeyPassphrase?: string;
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   dataDir?: string;
@@ -1057,6 +1082,8 @@ export async function restoreDatabaseFromBackup(opts: {
       fallbackPassword: opts.fallbackPassword,
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
+      fallbackPrivateKey: opts.fallbackPrivateKey,
+      fallbackPrivateKeyPassphrase: opts.fallbackPrivateKeyPassphrase,
       zipLimits: opts.zipLimits,
       timeoutMs: remainingTimeoutMs(),
       logger: opts.logger,
@@ -1068,12 +1095,12 @@ export async function restoreDatabaseFromBackup(opts: {
     const signature = verifyBackupManifestSignature(opened.manifest, opts.trustedSigningPublicKeys || []);
     if (!signature.verified && opts.acceptSignatureRisk !== true) {
       if (signature.status === "unsigned") {
-        throw new Error("备份缺少数字签名，如确认接受风险，请勾选接受风险后继续恢复");
+        throw new Error("备份缺少数字签名，无法验证备份来源，已拒绝恢复");
       }
       if (signature.status === "untrusted") {
-        throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先导入源实例签名公钥，或勾选接受风险后继续恢复`);
+        throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先在系统设置->备份与恢复->实例签名密钥中导入源实例的签名公钥`);
       }
-      throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），如确认接受风险，请勾选接受风险后继续恢复`);
+      throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），内容可能已被篡改，已拒绝恢复`);
     }
     if (!isCompatibleDatabaseType(opened.manifest.database_type, opts.config.type)) {
       throw new Error(`备份数据库类型(${opened.manifest.database_type})与当前数据库类型(${opts.config.type})不一致，无法恢复`);
