@@ -145,7 +145,7 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
     }
   });
 
-  sqliteIt("未签名旧版备份需勾选接受风险后才能恢复", async () => {
+  sqliteIt("未签名旧版备份禁止恢复", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-unsigned-test-"));
     try {
       const currentDb = path.join(tempDir, "current.sqlite");
@@ -178,8 +178,7 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       const unsignedListed: any = await service.listFiles({ dir: backupDir });
       assert.equal(unsignedListed.files.find((file: any) => file.name === "unsigned_legacy.zip").source, "unknown");
       await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "unsigned_legacy.zip" }), /缺少数字签名/);
-      await service.restoreBackup({ dir: backupDir, filename: "unsigned_legacy.zip", acceptSignatureRisk: true });
-      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "backup");
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "before");
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

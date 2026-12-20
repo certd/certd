@@ -10,7 +10,9 @@ import {
   createBackupSigningKey,
   getSigningPublicKeyId,
   normalizeSigningPublicKeyPem,
-  SIGNING_SUBJECT,
+  normalizeLocalSigningSubject,
+  normalizeSigningInstanceId,
+  createImportedSigningSubject,
   type BackupSigningKey,
   type BackupSigningKeyInfo,
 } from "./signing.js";
@@ -36,12 +38,12 @@ export class DbBackupSigningService {
 
   private async loadLocalRow() {
     const rows = await this.repository.find();
-    return rows.find(item => Boolean(item?.encryptedPrivateKey)) || null;
+    return rows.find(item => item.localSlot === 1) || rows.find(item => item.localSlot == null && Boolean(item?.encryptedPrivateKey)) || null;
   }
 
   private async loadTrustedRows() {
     const rows = await this.repository.find();
-    return rows.filter(item => !item?.encryptedPrivateKey);
+    return rows.filter(item => !item?.encryptedPrivateKey && item.localSlot !== 1);
   }
 
   async loadExistingSigningKey(): Promise<BackupSigningKey | null> {
@@ -51,11 +53,21 @@ export class DbBackupSigningService {
     }
     await this.ensureEncryptorReady();
     const privateKeyPem = this.encryptService.decrypt(row.encryptedPrivateKey);
-    const key = buildBackupSigningKeyFromPrivate(privateKeyPem);
-    if (key.keyId !== row.keyId || key.publicKeyPem !== row.publicKeyPem || (row.signer || SIGNING_SUBJECT) !== SIGNING_SUBJECT) {
+    const instanceId = normalizeSigningInstanceId(row.instanceId);
+    const signer = normalizeLocalSigningSubject(row.signer, instanceId);
+    const key = buildBackupSigningKeyFromPrivate(privateKeyPem, signer, instanceId);
+    if (
+      key.keyId !== row.keyId ||
+      key.publicKeyPem !== row.publicKeyPem ||
+      row.signer !== key.signer ||
+      row.instanceId !== key.instanceId ||
+      row.localSlot !== 1
+    ) {
       row.publicKeyPem = key.publicKeyPem;
       row.keyId = key.keyId;
-      row.signer = SIGNING_SUBJECT;
+      row.signer = key.signer;
+      row.instanceId = key.instanceId;
+      row.localSlot = 1;
       row.updateTime = new Date();
       await this.repository.save(row);
     }
@@ -72,10 +84,12 @@ export class DbBackupSigningService {
     await this.ensureEncryptorReady();
     const now = new Date();
     const entity = new DbBackupSigningKeyEntity();
+    entity.localSlot = 1;
+    entity.instanceId = key.instanceId;
     entity.encryptedPrivateKey = this.encryptService.encrypt(key.privateKeyPem);
     entity.publicKeyPem = key.publicKeyPem;
     entity.keyId = key.keyId;
-    entity.signer = SIGNING_SUBJECT;
+    entity.signer = key.signer;
     entity.remark = "";
     entity.createTime = now;
     entity.updateTime = now;
@@ -123,7 +137,7 @@ export class DbBackupSigningService {
       const keyId = getSigningPublicKeyId(publicKeyPem);
       return {
         keyId,
-        signer: row.signer || SIGNING_SUBJECT,
+        signer: row.signer || createImportedSigningSubject(keyId),
         publicKeyPem,
         source: "imported",
         remark: row.remark || "",
@@ -170,9 +184,10 @@ export class DbBackupSigningService {
     if (signingKey) {
       local = {
         keyId: signingKey.keyId,
-        signer: SIGNING_SUBJECT,
+        signer: signingKey.signer,
         publicKeyPem: signingKey.publicKeyPem,
         source: "local",
+        instanceId: signingKey.instanceId,
       };
     }
     const trustedRows = await this.loadTrustedRows();
@@ -199,17 +214,20 @@ export class DbBackupSigningService {
     const trustedRows = await this.loadTrustedRows();
     let entity = trustedRows.find(item => item.keyId === keyId) || null;
     const now = new Date();
+    const signer = createImportedSigningSubject(keyId);
     if (entity) {
       entity.publicKeyPem = normalizedPem;
-      entity.signer = SIGNING_SUBJECT;
+      entity.signer = signer;
       entity.remark = normalizedRemark;
       entity.updateTime = now;
     } else {
       entity = new DbBackupSigningKeyEntity();
+      entity.localSlot = null;
+      entity.instanceId = null as any;
       entity.encryptedPrivateKey = null as any;
       entity.publicKeyPem = normalizedPem;
       entity.keyId = keyId;
-      entity.signer = SIGNING_SUBJECT;
+      entity.signer = signer;
       entity.remark = normalizedRemark;
       entity.createTime = now;
       entity.updateTime = now;
@@ -217,7 +235,7 @@ export class DbBackupSigningService {
     await this.repository.save(entity);
     return {
       keyId,
-      signer: SIGNING_SUBJECT,
+      signer,
       publicKeyPem: normalizedPem,
       source: "imported" as const,
       remark: normalizedRemark,
@@ -240,7 +258,7 @@ export class DbBackupSigningService {
     await this.repository.save(entity);
     return {
       keyId: entity.keyId,
-      signer: entity.signer || SIGNING_SUBJECT,
+      signer: entity.signer || createImportedSigningSubject(entity.keyId),
       publicKeyPem: entity.publicKeyPem,
       source: "imported" as const,
       remark: entity.remark,

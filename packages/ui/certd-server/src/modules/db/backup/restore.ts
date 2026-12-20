@@ -1058,7 +1058,6 @@ export async function restoreDatabaseFromBackup(opts: {
   overwriteUploads?: boolean;
   dataDir?: string;
   trustedSigningPublicKeys?: string[];
-  acceptSignatureRisk?: boolean;
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
   beforeRestore?: (manifest: BackupManifest) => Promise<void>;
@@ -1093,14 +1092,14 @@ export async function restoreDatabaseFromBackup(opts: {
       throw new Error(opened.encryption === "key" ? "备份文件需要RSA私钥解密" : "备份文件需要ZIP密码解密");
     }
     const signature = verifyBackupManifestSignature(opened.manifest, opts.trustedSigningPublicKeys || []);
-    if (!signature.verified && opts.acceptSignatureRisk !== true) {
-      if (signature.status === "unsigned") {
-        throw new Error("备份缺少数字签名，无法验证备份来源，已拒绝恢复");
-      }
-      if (signature.status === "untrusted") {
-        throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先在系统设置->备份与恢复->实例签名密钥中导入源实例的签名公钥`);
-      }
-      throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），内容可能已被篡改，已拒绝恢复`);
+    if (signature.status === "invalid") {
+      throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），内容可能已被篡改，禁止恢复`);
+    }
+    if (signature.status === "untrusted") {
+      throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先在系统设置->备份与恢复->签名公钥管理中导入源实例的签名公钥`);
+    }
+    if (signature.status === "unsigned") {
+      throw new Error("备份缺少数字签名，无法验证备份来源，禁止恢复");
     }
     if (!isCompatibleDatabaseType(opened.manifest.database_type, opts.config.type)) {
       throw new Error(`备份数据库类型(${opened.manifest.database_type})与当前数据库类型(${opts.config.type})不一致，无法恢复`);

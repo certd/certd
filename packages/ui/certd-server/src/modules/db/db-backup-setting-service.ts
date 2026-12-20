@@ -38,7 +38,6 @@ export type DbBackupPreviewRequest = {
 export type DbBackupRestoreRequest = DbBackupPreviewRequest & {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
-  acceptSignatureRisk?: boolean;
 };
 
 @Provide()
@@ -242,7 +241,6 @@ export class DbBackupSettingService {
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
         trustedSigningPublicKeys,
-        acceptSignatureRisk: req.acceptSignatureRisk === true,
         beforeRestore: async () => {
           logger.info("[db-backup] 恢复前自动备份使用实例签名密钥对的RSA公钥加密");
           const signingKey = await this.signingService.ensureSigningKey();

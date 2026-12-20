@@ -10,6 +10,12 @@ export class DbBackupSigningKeyEntity {
   @PrimaryGeneratedColumn()
   id: number;
 
+  @Column({ name: "local_slot", comment: "本机签名密钥唯一槽位固定为1，其他实例公钥为NULL", type: "integer", nullable: true })
+  localSlot: number | null;
+
+  @Column({ name: "instance_id", comment: "实例标识，密钥轮换时保持不变", length: 64, nullable: true })
+  instanceId: string;
+
   @Column({ name: "encrypted_private_key", comment: "签名私钥密文，为空表示其他实例公钥", type: "text", nullable: true })
   encryptedPrivateKey: string;
 
@@ -19,7 +25,7 @@ export class DbBackupSigningKeyEntity {
   @Column({ name: "key_id", comment: "签名公钥指纹", length: 64 })
   keyId: string;
 
-  @Column({ comment: "签名者", length: 100, default: "CN=Certd" })
+  @Column({ comment: "签名者(CN=Certd Backup + 随机编号)", length: 100, default: "CN=Certd Backup" })
   signer: string;
 
   @Column({ comment: "备注", length: 500, default: "" })

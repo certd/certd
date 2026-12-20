@@ -78,7 +78,6 @@ export class SysDbBackupController extends BaseController {
       privateKeyPassphrase: body?.privateKeyPassphrase,
       pgDumpPath: body?.pgDumpPath,
       overwriteUploads: body?.overwriteUploads === true,
-      acceptSignatureRisk: body?.acceptSignatureRisk === true,
     });
     const preRestoreFilename = res.preRestoreBackup?.filename;
     await this.auditLog({

@@ -79,7 +79,6 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       dir: "certd_backup",
       filename: "backup.zip",
       password: "zip-pass",
-      acceptSignatureRisk: true,
       verifyToken: "fresh-token",
     });
     assert.equal(res.data.databaseType, "sqlite");
@@ -88,7 +87,7 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].filename, "backup.zip");
     assert.equal(calls[0].password, "zip-pass");
-    assert.equal(calls[0].acceptSignatureRisk, true);
+    assert.equal("acceptSignatureRisk" in calls[0], false);
     assert.equal(securityCache.get("secret_access_2fa:fresh-token"), undefined);
     assert.equal(securityCache.get("secret_access_2fa_ts:fresh-token"), undefined);
     await assert.rejects(

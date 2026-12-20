@@ -491,7 +491,7 @@ exit 0
     }
   });
 
-  sqliteIt("实例签名保护签名元数据，未信任公钥需接受风险后恢复", async () => {
+  sqliteIt("实例签名保护签名元数据，篡改、未信任公钥和未签名备份均禁止恢复", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-admin-signature-test-"));
     try {
       const signingKey = createBackupSigningKey();
@@ -520,9 +520,9 @@ exit 0
       });
       assert.equal(signedPreview.signature.status, "valid");
       assert.equal(signedPreview.signature.verified, true);
-      assert.equal(signedPreview.signature.signer, "CN=Certd");
+      assert.match(signedPreview.signature.signer, /^CN=Certd Backup [0-9A-F]{8}$/);
       assert.equal(signedPreview.manifest.signature.algorithm, "RSA-SHA256");
-      assert.equal(signedPreview.manifest.signature.signer, "CN=Certd");
+      assert.equal(signedPreview.manifest.signature.signer, signedPreview.signature.signer);
       assert.equal(signedPreview.manifest.signature.key_id, signingKey.keyId);
       assert.ok(signedPreview.manifest.signature.signed_at);
 
@@ -605,15 +605,7 @@ exit 0
           }),
         /数字签名校验失败/
       );
-      const afterRejectValue = querySqlite(targetDb, "SELECT val FROM sample WHERE id=1");
-      await restoreDatabaseFromBackup({
-        filePath: tamperedPath,
-        config: { type: "sqlite", database: targetDb },
-        trustedSigningPublicKeys: [signingKey.publicKeyPem],
-        acceptSignatureRisk: true,
-        logger,
-      });
-      assert.equal(querySqlite(targetDb, "SELECT val FROM sample WHERE id=1"), afterRejectValue);
+      assert.equal(querySqlite(targetDb, "SELECT val FROM sample WHERE id=1"), "signed-db");
 
       const unsignedArchive = await JSZip.loadAsync(await fs.promises.readFile(signed.path));
       const unsignedManifest = JSON.parse(await unsignedArchive.file("manifest.json")!.async("string"));
@@ -639,13 +631,6 @@ exit 0
           }),
         /缺少数字签名/
       );
-      await restoreDatabaseFromBackup({
-        filePath: unsignedPath,
-        config: { type: "sqlite", database: targetDb },
-        trustedSigningPublicKeys: [signingKey.publicKeyPem],
-        acceptSignatureRisk: true,
-        logger,
-      });
       assert.equal(querySqlite(targetDb, "SELECT val FROM sample WHERE id=1"), "signed-db");
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });

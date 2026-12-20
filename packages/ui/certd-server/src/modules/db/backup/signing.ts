@@ -1,12 +1,47 @@
 import crypto from "node:crypto";
 import type { BackupManifest, BackupManifestSignature } from "./archive.js";
 
-export const SIGNING_SUBJECT = "CN=Certd";
+export const SIGNING_SUBJECT = "CN=Certd Backup";
+const LOCAL_SIGNING_SUBJECT_PATTERN = /^CN=Certd Backup [0-9A-F]{8}$/;
+const INSTANCE_ID_PATTERN = /^inst-[0-9a-f]{16}$/;
+
+export function createSigningInstanceId() {
+  return `inst-${crypto.randomBytes(8).toString("hex")}`;
+}
+
+export function normalizeSigningInstanceId(instanceId?: string) {
+  const value = String(instanceId || "").trim();
+  if (INSTANCE_ID_PATTERN.test(value)) {
+    return value;
+  }
+  return createSigningInstanceId();
+}
+
+export function createSigningSubject(instanceId?: string) {
+  const normalizedInstanceId = normalizeSigningInstanceId(instanceId);
+  const suffix = normalizedInstanceId.slice(-8).toUpperCase();
+  return `${SIGNING_SUBJECT} ${suffix}`;
+}
+
+export function normalizeLocalSigningSubject(signer?: string, instanceId?: string) {
+  const value = String(signer || "").trim();
+  if (LOCAL_SIGNING_SUBJECT_PATTERN.test(value)) {
+    return value;
+  }
+  return createSigningSubject(instanceId);
+}
+
+export function createImportedSigningSubject(keyId: string) {
+  const suffix = String(keyId || "").slice(0, 8).toUpperCase();
+  return `${SIGNING_SUBJECT} ${suffix}`;
+}
 
 export type BackupSigningKey = {
   privateKeyPem: string;
   publicKeyPem: string;
   keyId: string;
+  signer: string;
+  instanceId: string;
 };
 
 export type BackupSignatureStatus = "valid" | "invalid" | "untrusted" | "unsigned";
@@ -25,6 +60,7 @@ export type BackupSigningKeyInfo = {
   publicKeyPem: string;
   source: "local" | "imported";
   remark?: string;
+  instanceId?: string;
 };
 
 export type BackupManifestSigner = (manifest: BackupManifest) => BackupManifestSignature | Promise<BackupManifestSignature>;
@@ -74,32 +110,45 @@ export function normalizeSigningPublicKeyPem(publicKeyPem: string) {
   } catch (e) {
     throw new Error("备份签名公钥格式无效，请填写PEM格式公钥");
   }
-  if (publicKey.asymmetricKeyType !== "rsa" && publicKey.asymmetricKeyType !== "ed25519") {
+  if (publicKey.asymmetricKeyType === "rsa") {
+    const modulusLength = publicKey.asymmetricKeyDetails?.modulusLength;
+    if (!modulusLength || modulusLength < 2048) {
+      throw new Error("备份签名公钥 RSA 密钥长度不能低于2048位");
+    }
+  } else if (publicKey.asymmetricKeyType !== "ed25519") {
     throw new Error("备份签名公钥仅支持RSA或Ed25519");
   }
   return publicKey.export({ type: "spki", format: "pem" }).toString();
 }
 
-export function buildBackupSigningKeyFromPrivate(privateKeyPem: string): BackupSigningKey {
+export function buildBackupSigningKeyFromPrivate(privateKeyPem: string, signer?: string, instanceId?: string): BackupSigningKey {
   const privateKey = crypto.createPrivateKey(privateKeyPem);
-  if (privateKey.asymmetricKeyType !== "rsa" && privateKey.asymmetricKeyType !== "ed25519") {
+  if (privateKey.asymmetricKeyType === "rsa") {
+    const modulusLength = privateKey.asymmetricKeyDetails?.modulusLength;
+    if (!modulusLength || modulusLength < 2048) {
+      throw new Error("备份签名私钥 RSA 密钥长度不能低于2048位");
+    }
+  } else if (privateKey.asymmetricKeyType !== "ed25519") {
     throw new Error("备份签名私钥必须为RSA或Ed25519密钥");
   }
   const publicKeyPem = crypto.createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
+  const normalizedInstanceId = normalizeSigningInstanceId(instanceId);
   return {
     privateKeyPem,
     publicKeyPem,
     keyId: getSigningPublicKeyId(publicKeyPem),
+    signer: normalizeLocalSigningSubject(signer, normalizedInstanceId),
+    instanceId: normalizedInstanceId,
   };
 }
 
-export function createBackupSigningKey(): BackupSigningKey {
+export function createBackupSigningKey(signer?: string, instanceId?: string): BackupSigningKey {
   const pair = crypto.generateKeyPairSync("rsa", {
     modulusLength: 3072,
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
-  return buildBackupSigningKeyFromPrivate(pair.privateKey);
+  return buildBackupSigningKeyFromPrivate(pair.privateKey, signer, instanceId);
 }
 
 export function createBackupManifestSignature(manifest: BackupManifest, signingKey: BackupSigningKey): BackupManifestSignature {
@@ -112,8 +161,9 @@ export function createBackupManifestSignature(manifest: BackupManifest, signingK
   }
   const signatureMeta = {
     algorithm,
-    signer: SIGNING_SUBJECT,
+    signer: signingKey.signer,
     key_id: signingKey.keyId,
+    instance_id: signingKey.instanceId,
     signed_at: new Date().toISOString(),
   };
   const payload = Buffer.from(canonicalizeManifestForSigning({ ...manifest, signature: { ...signatureMeta, value: "" } }), "utf8");
@@ -143,7 +193,8 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
     typeof signature.signer !== "string" ||
     !signature.signer ||
     typeof signature.signed_at !== "string" ||
-    !signature.signed_at
+    !signature.signed_at ||
+    (signature.instance_id !== undefined && typeof signature.instance_id !== "string")
   ) {
     return { status: "invalid", verified: false, reason: "备份数字签名格式无效" };
   }

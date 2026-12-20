@@ -29,6 +29,7 @@ export type BackupManifestSignature = {
   algorithm: "RSA-SHA256" | "Ed25519";
   signer: string;
   key_id: string;
+  instance_id?: string;
   signed_at: string;
   value: string;
 };

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSigningService } from "./signing-service.js";
-import { createBackupSigningKey, verifyBackupManifestSignature } from "./signing.js";
+import { buildBackupSigningKeyFromPrivate, createBackupSigningKey, normalizeSigningPublicKeyPem, verifyBackupManifestSignature } from "./signing.js";
 import type { BackupManifest } from "./archive.js";
 
 function createSigningServiceFixture() {
@@ -12,6 +13,12 @@ function createSigningServiceFixture() {
       return rows.map(row => ({ ...row }));
     },
     async save(row: any) {
+      if (rows.some(item => item.id !== row.id && row.localSlot != null && item.localSlot === row.localSlot)) {
+        throw new Error("UNIQUE constraint failed: local_slot");
+      }
+      if (rows.some(item => item.id !== row.id && row.keyId && item.keyId === row.keyId)) {
+        throw new Error("UNIQUE constraint failed: key_id");
+      }
       if (row.id == null) {
         row.id = nextId++;
         rows.push({ ...row });
@@ -57,6 +64,9 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(rows.length, 0);
     const key = await service.ensureSigningKey();
     assert.equal(key.privateKeyPem.includes("BEGIN PRIVATE KEY"), true);
+    assert.match(key.signer, /^CN=Certd Backup [0-9A-F]{8}$/);
+    assert.match(key.instanceId, /^inst-[0-9a-f]{16}$/);
+    assert.equal(key.signer.endsWith(key.instanceId.slice(-8).toUpperCase()), true);
     const stored = rows.find(row => Boolean(row.encryptedPrivateKey));
     assert.ok(stored);
     assert.equal(rows.length, 1);
@@ -64,10 +74,13 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(String(stored.encryptedPrivateKey).includes("BEGIN PRIVATE KEY"), false);
     assert.equal(stored.publicKeyPem, key.publicKeyPem);
     assert.equal(stored.keyId, key.keyId);
+    assert.equal(stored.signer, key.signer);
 
     const reloaded = await service.ensureSigningKey();
     assert.equal(reloaded.keyId, key.keyId);
     assert.equal(reloaded.privateKeyPem, key.privateKeyPem);
+    assert.equal(reloaded.instanceId, key.instanceId);
+    assert.equal(reloaded.signer, key.signer);
 
     const keyInfo = await service.listSigningKeys();
     assert.ok(keyInfo.local);
@@ -78,6 +91,7 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
 
     const manifest = createManifest();
     manifest.signature = await service.signManifest(manifest);
+    assert.equal(manifest.signature.instance_id, key.instanceId);
     assert.equal(verifyBackupManifestSignature(manifest, [keyInfo.local.publicKeyPem]).status, "valid");
   });
 
@@ -121,5 +135,88 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     const after = await service.listSigningKeys();
     assert.equal(after.imported.length, 0);
     assert.equal(rows.filter(row => Boolean(row.encryptedPrivateKey)).length, 1, "删除信任公钥不影响本地签名密钥");
+  });
+  it("两个独立服务实例并发首次生成时数据库层只保留一个本机密钥且都复用同一key_id", async () => {
+    const rows: any[] = [];
+    let nextId = 1;
+    let waiters: Array<() => void> = [];
+    const repository = {
+      async find() {
+        const snapshot = rows.map(row => ({ ...row }));
+        if (snapshot.length === 0) {
+          await new Promise<void>(resolve => {
+            waiters.push(resolve);
+            if (waiters.length >= 2) {
+              const current = waiters;
+              waiters = [];
+              for (const callback of current) {
+                callback();
+              }
+            }
+          });
+        }
+        return snapshot;
+      },
+      async save(row: any) {
+        if (rows.some(item => item.id !== row.id && row.localSlot != null && item.localSlot === row.localSlot)) {
+          throw new Error("UNIQUE constraint failed: local_slot");
+        }
+        if (rows.some(item => item.id !== row.id && row.keyId && item.keyId === row.keyId)) {
+          throw new Error("UNIQUE constraint failed: key_id");
+        }
+        if (row.id == null) {
+          row.id = nextId++;
+          rows.push({ ...row });
+        } else {
+          const index = rows.findIndex(item => item.id === row.id);
+          if (index >= 0) {
+            rows[index] = { ...row };
+          } else {
+            rows.push({ ...row });
+          }
+        }
+        return row;
+      },
+    };
+    const encryptService = new EncryptService();
+    encryptService.encryptor = new Encryptor(Buffer.alloc(32, 7).toString("base64"));
+    const serviceA = new DbBackupSigningService();
+    const serviceB = new DbBackupSigningService();
+    for (const service of [serviceA, serviceB]) {
+      (service as any).repository = repository;
+      (service as any).encryptService = encryptService;
+    }
+    const [keyA, keyB] = await Promise.all([serviceA.ensureSigningKey(), serviceB.ensureSigningKey()]);
+    assert.equal(keyA.keyId, keyB.keyId);
+    assert.equal(keyA.privateKeyPem, keyB.privateKeyPem);
+    assert.equal(keyA.instanceId, keyB.instanceId);
+    assert.equal(keyA.signer, keyB.signer);
+    const localRows = rows.filter(row => row.localSlot === 1 || Boolean(row.encryptedPrivateKey));
+    assert.equal(localRows.length, 1);
+    assert.equal(localRows[0].localSlot, 1);
+    assert.equal(localRows[0].instanceId, keyA.instanceId);
+  });
+
+  it("签名公钥与私钥校验RSA最低2048位，Ed25519继续允许", () => {
+    const weak = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 1024,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    assert.throws(() => normalizeSigningPublicKeyPem(weak.publicKey), /不能低于2048位/);
+    assert.throws(() => buildBackupSigningKeyFromPrivate(weak.privateKey), /不能低于2048位/);
+    const strong = crypto.generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    assert.ok(normalizeSigningPublicKeyPem(strong.publicKey).includes("BEGIN PUBLIC KEY"));
+    assert.ok(buildBackupSigningKeyFromPrivate(strong.privateKey).keyId);
+    const ed = crypto.generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    assert.ok(normalizeSigningPublicKeyPem(ed.publicKey).includes("BEGIN PUBLIC KEY"));
+    assert.ok(buildBackupSigningKeyFromPrivate(ed.privateKey).signer.startsWith("CN=Certd Backup "));
   });
 });
