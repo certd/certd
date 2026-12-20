@@ -715,6 +715,13 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
     if (target === "role") {
       throwUnsafePgSql("SET ROLE");
     }
+    if (target === "standard_conforming_strings") {
+      const valueToken = tokens.slice(index + 1).find(token => token.type === "word" || token.type === "ident" || token.type === "string");
+      const value = valueToken?.type === "string" ? "" : valueToken?.value?.toLowerCase();
+      if (!["on", "true", "1", "yes", "y"].includes(value || "")) {
+        throwUnsafePgSql("SET standard_conforming_strings关闭");
+      }
+    }
   }
 
   for (let index = 0; index < tokens.length; index++) {
@@ -978,6 +985,7 @@ async function buildSafePostgresRestoreSql(dumpPath: string, restoreSqlPath: str
   };
   try {
     await appendOutput(`\\restrict ${restrictKey}\n`);
+    await appendOutput("SET standard_conforming_strings = on;\n");
     await appendOutput("DROP SCHEMA IF EXISTS public CASCADE;\nCREATE SCHEMA public;\n");
     for await (const chunk of source) {
       pending += chunk as string;
@@ -1072,6 +1080,116 @@ async function restorePostgresDatabase(opts: {
   });
 }
 
+async function getLocalPathSize(targetPath: string): Promise<number> {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(targetPath);
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      return 0;
+    }
+    throw e;
+  }
+  if (stat.isSymbolicLink()) {
+    return 0;
+  }
+  if (stat.isFile()) {
+    return stat.size;
+  }
+  if (!stat.isDirectory()) {
+    return 0;
+  }
+  let total = 0;
+  const entries = await fs.promises.readdir(targetPath);
+  for (const name of entries) {
+    total += await getLocalPathSize(path.join(targetPath, name));
+  }
+  return total;
+}
+
+async function probeWritableDirectory(dirPath: string, label: string) {
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(dirPath);
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      throw new Error(`${label}不存在：${dirPath}`);
+    }
+    throw new Error(`无法检查${label}：${dirPath}（${e?.message || e}）`);
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(`${label}不是有效目录：${dirPath}`);
+  }
+  const probePath = path.join(dirPath, `.certd-restore-probe-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  let handle: fs.promises.FileHandle | null = null;
+  try {
+    handle = await fs.promises.open(probePath, "wx", 0o600);
+    await handle.write(Buffer.from([0x41]), 0, 1, 0);
+    await handle.sync();
+  } catch (e: any) {
+    throw new Error(`${label}不可写：${dirPath}（${e?.message || e}）`);
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+    await fs.promises.rm(probePath, { force: true }).catch(() => undefined);
+  }
+}
+
+async function assertDirectorySpace(dirPath: string, label: string, requiredBytes: number) {
+  if (!Number.isFinite(requiredBytes) || requiredBytes <= 0) {
+    return;
+  }
+  let stat: any;
+  try {
+    stat = await (fs.promises as any).statfs(dirPath);
+  } catch (e: any) {
+    throw new Error(`无法检查${label}磁盘空间：${dirPath}（${e?.message || e}）`);
+  }
+  const bavail = Number(stat?.bavail ?? stat?.bfree ?? 0);
+  const bsize = Number(stat?.bsize ?? 0);
+  const availableBytes = bavail * bsize;
+  if (Number.isFinite(availableBytes) && availableBytes < requiredBytes) {
+    throw new Error(`${label}磁盘空间不足：需要约 ${requiredBytes} 字节，当前可用 ${availableBytes} 字节（${dirPath}）`);
+  }
+}
+
+async function copyUploadDirectoryForStaging(sourceDir: string, destDir: string) {
+  let rootStat: fs.Stats | null = null;
+  try {
+    rootStat = await fs.promises.lstat(sourceDir);
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") {
+      throw e;
+    }
+  }
+  if (!rootStat) {
+    await fs.promises.mkdir(destDir, { recursive: true, mode: 0o755 });
+    return;
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error("当前上传文件目录不安全，无法执行覆盖恢复");
+  }
+  await fs.promises.mkdir(destDir, { recursive: true, mode: rootStat.mode & 0o777 });
+  const entries = await fs.promises.readdir(sourceDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const sourcePath = path.join(sourceDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    const stat = await fs.promises.lstat(sourcePath);
+    if (stat.isSymbolicLink()) {
+      const target = await fs.promises.readlink(sourcePath);
+      await fs.promises.symlink(target, destPath);
+    } else if (stat.isDirectory()) {
+      await copyUploadDirectoryForStaging(sourcePath, destPath);
+    } else if (stat.isFile()) {
+      await fs.promises.copyFile(sourcePath, destPath, fs.constants.COPYFILE_EXCL);
+      await fs.promises.chmod(destPath, stat.mode & 0o777);
+    } else {
+      throw new Error(`当前上传文件目录包含不支持的文件类型：${entry.name}`);
+    }
+  }
+}
+
 export type UploadRestoreResult = {
   mode: "staging" | "overwrite";
   dir: string;
@@ -1091,6 +1209,7 @@ export async function restoreDatabaseFromBackup(opts: {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   dataDir?: string;
+  backupDir?: string;
   trustedSigningPublicKeys?: string[];
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
@@ -1111,6 +1230,14 @@ export async function restoreDatabaseFromBackup(opts: {
     return remaining;
   };
   return await withTempDir("certd_db_restore_", async tempDir => {
+    await probeWritableDirectory(tempDir, "恢复临时目录");
+    if (opts.config.type === "sqlite") {
+      const dbPath = path.resolve(String(opts.config.database || ""));
+      await probeWritableDirectory(path.dirname(dbPath), "SQLite数据库目录");
+    }
+    if (opts.backupDir) {
+      await probeWritableDirectory(path.resolve(opts.backupDir), "备份目录");
+    }
     const opened = await openBackupArchive({
       filePath: opts.filePath,
       tempDir,
@@ -1165,6 +1292,26 @@ export async function restoreDatabaseFromBackup(opts: {
     if (!manifestFile) {
       throw new Error("备份清单中缺少数据库导出文件信息");
     }
+    const uploadEntries = opened.manifest.files.filter(file => isUploadEntryName(file.name));
+    const dumpBytes = Math.max(0, Number(manifestFile.size || 0));
+    const uploadBytes = uploadEntries.reduce((sum, file) => sum + Math.max(0, Number(file.size || 0)), 0);
+    const restoreDataDir = path.resolve(opts.dataDir || path.resolve("data"));
+    const overwriteUploads = opts.overwriteUploads === true;
+    const existingUploadBytes = uploadEntries.length > 0 && overwriteUploads ? await getLocalPathSize(path.join(restoreDataDir, "upload")) : 0;
+    if (uploadEntries.length > 0) {
+      await probeWritableDirectory(restoreDataDir, "数据目录");
+    }
+    await assertDirectorySpace(tempDir, "恢复临时目录", dumpBytes + uploadBytes);
+    if (opts.config.type === "sqlite") {
+      await assertDirectorySpace(path.dirname(path.resolve(String(opts.config.database || ""))), "SQLite数据库目录", dumpBytes);
+    }
+    if (uploadEntries.length > 0) {
+      await assertDirectorySpace(restoreDataDir, "数据目录", uploadBytes + existingUploadBytes);
+    }
+    if (opts.backupDir) {
+      const preRestoreEstimate = dumpBytes + Math.max(uploadBytes, existingUploadBytes) + 1024 * 1024;
+      await assertDirectorySpace(path.resolve(opts.backupDir), "备份目录", preRestoreEstimate);
+    }
     const dumpPath = path.join(tempDir, `restore_${opened.manifest.database_type === "sqlite" ? "db.sqlite" : "dump.sql"}`);
     const extracted = await extractBackupZipEntryToFile(opened.zipPath, databaseFile, dumpPath, {
       password: opened.password,
@@ -1174,7 +1321,6 @@ export async function restoreDatabaseFromBackup(opts: {
     if (extracted.size !== manifestFile.size || extracted.sha256 !== manifestFile.sha256) {
       throw new Error("数据库导出文件校验失败，备份包可能已损坏或被篡改");
     }
-    const uploadEntries = opened.manifest.files.filter(file => isUploadEntryName(file.name));
     const extractedUploads: Array<{ tempPath: string; folderName: string; relativePath: string }> = [];
     for (let index = 0; index < uploadEntries.length; index++) {
       const uploadEntry = uploadEntries[index];
@@ -1195,64 +1341,132 @@ export async function restoreDatabaseFromBackup(opts: {
       extractedUploads.push({ tempPath: uploadTempPath, folderName, relativePath });
     }
 
-    if (opts.beforeRestore) {
-      await opts.beforeRestore(opened.manifest);
-    }
-    if (opts.config.type === "sqlite") {
-      await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
-    } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {
-      await restoreMysqlDatabase({ dumpPath, config: opts.config, tempDir, timeoutMs: remainingTimeoutMs(), logger: opts.logger, signal: opts.signal });
-    } else if (opts.config.type === "postgres") {
-      await restorePostgresDatabase({
-        dumpPath,
-        config: opts.config,
-        tempDir,
-        pgDumpPath: opts.pgDumpPath,
-        timeoutMs: remainingTimeoutMs(),
-        logger: opts.logger,
-        signal: opts.signal,
-      });
-    } else {
-      throw new Error(`不支持的数据库类型：${(opts.config as any).type}`);
-    }
-
+    const dataDir = restoreDataDir;
     let uploads: UploadRestoreResult | undefined;
-    if (extractedUploads.length > 0) {
-      const dataDir = path.resolve(opts.dataDir || path.resolve("data"));
-      const overwrite = opts.overwriteUploads === true;
-      const folderNames = [...new Set(extractedUploads.map(item => item.folderName))];
-      const singleFolder = !overwrite && folderNames.length === 1 ? folderNames[0] : null;
-      let targetRoot: string;
-      if (overwrite) {
-        targetRoot = path.join(dataDir, "upload");
-      } else if (singleFolder) {
-        targetRoot = await createUniqueUploadStagingDir(dataDir, singleFolder);
-      } else {
-        targetRoot = await createUniqueUploadStagingDir(dataDir, "upload-restore");
+    let uploadTempRoot: string | null = null;
+    let uploadStagingDir: string | null = null;
+    let uploadTargetRoot: string | null = null;
+    let uploadTargetCommitted = false;
+    const cleanupUploadWorkspace = async () => {
+      if (uploadTempRoot) {
+        const tempRoot = uploadTempRoot;
+        uploadTempRoot = null;
+        await fs.promises.rm(tempRoot, { recursive: true, force: true }).catch(e => {
+          opts.logger.warn(`[db-backup] 清理上传文件临时目录失败：${tempRoot}，${e?.message || e}`);
+        });
       }
-      for (const item of extractedUploads) {
-        const relativePath = overwrite || singleFolder ? item.relativePath : `${item.folderName}/${item.relativePath}`;
-        const target = await openSafeUploadTarget(targetRoot, relativePath);
-        try {
-          await publishExtractedUploadFile(item.tempPath, target, overwrite);
-        } finally {
-          await target.close();
+      if (!uploadTargetCommitted && uploadTargetRoot) {
+        const targetRoot = uploadTargetRoot;
+        uploadTargetRoot = null;
+        await fs.promises.rm(targetRoot, { recursive: true, force: true }).catch(e => {
+          opts.logger.warn(`[db-backup] 清理已解压上传文件目录失败：${targetRoot}，${e?.message || e}`);
+        });
+      }
+    };
+
+    try {
+      // 上传文件先完整准备到独立目录，覆盖模式在 DB 恢复前完成全量克隆和覆盖预演，失败时数据库与现有上传目录均未改动
+      if (extractedUploads.length > 0) {
+        await fs.promises.mkdir(dataDir, { recursive: true });
+        if (overwriteUploads) {
+          uploadTempRoot = await fs.promises.mkdtemp(path.join(dataDir, ".upload-restore-"));
+          await fs.promises.chmod(uploadTempRoot, 0o700);
+          uploadStagingDir = path.join(uploadTempRoot, "upload");
+          const currentUploadDir = path.join(dataDir, "upload");
+          await copyUploadDirectoryForStaging(currentUploadDir, uploadStagingDir);
+          for (const item of extractedUploads) {
+            const target = await openSafeUploadTarget(uploadStagingDir, item.relativePath);
+            try {
+              await publishExtractedUploadFile(item.tempPath, target, true);
+            } finally {
+              await target.close();
+            }
+          }
+        } else {
+          const folderNames = [...new Set(extractedUploads.map(item => item.folderName))];
+          const singleFolder = folderNames.length === 1 ? folderNames[0] : null;
+          uploadTargetRoot = singleFolder ? await createUniqueUploadStagingDir(dataDir, singleFolder) : await createUniqueUploadStagingDir(dataDir, "upload-restore");
+          for (const item of extractedUploads) {
+            const relativePath = singleFolder ? item.relativePath : `${item.folderName}/${item.relativePath}`;
+            const target = await openSafeUploadTarget(uploadTargetRoot, relativePath);
+            try {
+              await publishExtractedUploadFile(item.tempPath, target, false);
+            } finally {
+              await target.close();
+            }
+          }
         }
       }
-      opts.logger.info(`[db-backup] 上传文件恢复完成 mode=${overwrite ? "overwrite" : "staging"} dir=${targetRoot} files=${extractedUploads.length}`);
-      uploads = {
-        mode: overwrite ? "overwrite" : "staging",
-        dir: targetRoot,
-        fileCount: extractedUploads.length,
+
+      if (opts.beforeRestore) {
+        await opts.beforeRestore(opened.manifest);
+      }
+      if (opts.config.type === "sqlite") {
+        await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
+      } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {
+        await restoreMysqlDatabase({ dumpPath, config: opts.config, tempDir, timeoutMs: remainingTimeoutMs(), logger: opts.logger, signal: opts.signal });
+      } else if (opts.config.type === "postgres") {
+        await restorePostgresDatabase({
+          dumpPath,
+          config: opts.config,
+          tempDir,
+          pgDumpPath: opts.pgDumpPath,
+          timeoutMs: remainingTimeoutMs(),
+          logger: opts.logger,
+          signal: opts.signal,
+        });
+      } else {
+        throw new Error(`不支持的数据库类型：${(opts.config as any).type}`);
+      }
+
+      if (extractedUploads.length > 0) {
+        if (overwriteUploads) {
+          const uploadDir = path.join(dataDir, "upload");
+          const originalUploadBackupDir = path.join(uploadTempRoot!, "upload-original");
+          let hasExistingUpload = false;
+          try {
+            await fs.promises.lstat(uploadDir);
+            hasExistingUpload = true;
+          } catch (e: any) {
+            if (e?.code !== "ENOENT") {
+              throw e;
+            }
+          }
+          let movedOriginal = false;
+          if (hasExistingUpload) {
+            await fs.promises.rename(uploadDir, originalUploadBackupDir);
+            movedOriginal = true;
+          }
+          try {
+            await fs.promises.rename(uploadStagingDir!, uploadDir);
+          } catch (e: any) {
+            if (movedOriginal) {
+              try {
+                await fs.promises.rename(originalUploadBackupDir, uploadDir);
+              } catch (rollbackError: any) {
+                throw new Error(`上传文件目录发布失败（${e?.message || e}），且上传目录回滚失败：${rollbackError?.message || rollbackError}`);
+              }
+            }
+            throw e;
+          }
+          uploads = { mode: "overwrite", dir: uploadDir, fileCount: extractedUploads.length };
+          opts.logger.info(`[db-backup] 上传文件恢复完成 mode=overwrite dir=${uploadDir} files=${extractedUploads.length}`);
+        } else {
+          uploads = { mode: "staging", dir: uploadTargetRoot!, fileCount: extractedUploads.length };
+          uploadTargetCommitted = true;
+          opts.logger.info(`[db-backup] 上传文件恢复完成 mode=staging dir=${uploadTargetRoot} files=${extractedUploads.length}`);
+        }
+      }
+      return {
+        manifest: opened.manifest,
+        databaseFile,
+        encryption: opened.encryption,
+        signature,
+        instanceCheck,
+        uploads,
       };
+    } finally {
+      await cleanupUploadWorkspace();
     }
-    return {
-      manifest: opened.manifest,
-      databaseFile,
-      encryption: opened.encryption,
-      signature,
-      instanceCheck,
-      uploads,
-    };
   });
 }

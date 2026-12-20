@@ -31,14 +31,19 @@ export class DbBackupSigningService {
   repository: Repository<DbBackupSigningKeyEntity>;
 
   private loadingPromise: Promise<BackupSigningKey> | null = null;
-  private pendingAutoBackupKey: BackupSigningKey | null = null;
+  private pendingAutoBackupKeys = new Map<string, BackupSigningKey>();
 
   setPendingAutoBackupKey(key: BackupSigningKey) {
-    this.pendingAutoBackupKey = { ...key };
+    this.pendingAutoBackupKeys.set(key.keyId, { ...key });
   }
 
   getPendingAutoBackupKey(): BackupSigningKey | null {
-    return this.pendingAutoBackupKey;
+    const keys = this.getPendingAutoBackupKeys();
+    return keys.length > 0 ? keys[keys.length - 1] : null;
+  }
+
+  getPendingAutoBackupKeys(): BackupSigningKey[] {
+    return Array.from(this.pendingAutoBackupKeys.values());
   }
 
   private async ensureEncryptorReady() {
@@ -207,9 +212,12 @@ export class DbBackupSigningService {
         }
       }
     }
-    if (this.pendingAutoBackupKey?.publicKeyPem) {
+    for (const pendingKey of this.getPendingAutoBackupKeys()) {
+      if (!pendingKey?.publicKeyPem) {
+        continue;
+      }
       try {
-        const publicKeyPem = normalizeSigningPublicKeyPem(this.pendingAutoBackupKey.publicKeyPem);
+        const publicKeyPem = normalizeSigningPublicKeyPem(pendingKey.publicKeyPem);
         if (!keys.includes(publicKeyPem)) {
           keys.push(publicKeyPem);
         }

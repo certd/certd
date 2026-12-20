@@ -484,6 +484,119 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
     }
   });
 
+  sqliteIt("连续多次跨实例恢复会重载运行时密钥并保留多把自动备份密钥", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-multi-restore-test-"));
+    try {
+      const dbB = path.join(tempDir, "b.sqlite");
+      const dbA = path.join(tempDir, "a.sqlite");
+      const dbC = path.join(tempDir, "c.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      createSqliteDb(dbB, "current-b");
+      createSqliteDb(dbA, "restore-a");
+      createSqliteDb(dbC, "restore-c");
+      const fixtureA = createTestSigningService();
+      const fixtureB = createTestSigningService();
+      const fixtureC = createTestSigningService();
+      const keyA = await fixtureA.signingService.ensureSigningKey();
+      const keyB = await fixtureB.signingService.ensureSigningKey();
+      const keyC = await fixtureC.signingService.ensureSigningKey();
+      const backupA = await runLocalDatabaseBackup({ config: { type: "sqlite", database: dbA }, backupDir, withUpload: false, signingKey: keyA, logger });
+      const backupC = await runLocalDatabaseBackup({ config: { type: "sqlite", database: dbC }, backupDir, withUpload: false, signingKey: keyC, logger });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: dbB }) };
+      (service as any).signingService = fixtureB.signingService;
+      service.dataDir = path.join(tempDir, "data");
+      setServiceBackupDir(service, backupDir);
+      let reloadCount = 0;
+      let encryptInitCount = 0;
+      (service as any).sysSettingsService.reloadSettings = async () => {
+        reloadCount++;
+      };
+      (service as any).sysSettingsService.backupSecret = async () => {};
+      (service as any).encryptService = {
+        async doInit() {
+          encryptInitCount++;
+        },
+      };
+      await service.importTrustedSigningKey({ publicKey: keyA.publicKeyPem, remark: "A" });
+      const first: any = await service.restoreBackup({ dir: backupDir, filename: backupA.filename, acceptInstanceMismatchRisk: true });
+      assert.equal(first.pendingAutoBackupKeyInMemory, true);
+      assert.equal(first.pendingAutoBackupKeyCount, 1);
+      assert.equal(fixtureB.signingService.getPendingAutoBackupKey()?.keyId, keyB.keyId);
+      assert.equal(querySqlite(dbB, "SELECT val FROM sample WHERE id=1"), "restore-a");
+      assert.equal(reloadCount, 1);
+      assert.equal(encryptInitCount, 1);
+
+      // 模拟 A 数据库覆盖 B 数据库后，本机签名密钥记录变为 A
+      fixtureB.rows.splice(0, fixtureB.rows.length, ...fixtureA.rows.map(row => ({ ...row })));
+      await service.importTrustedSigningKey({ publicKey: keyC.publicKeyPem, remark: "C" });
+      const second: any = await service.restoreBackup({ dir: backupDir, filename: backupC.filename, acceptInstanceMismatchRisk: true });
+      assert.equal(second.instanceCheck.status, "different");
+      assert.equal(second.pendingAutoBackupKeyInMemory, true);
+      assert.equal(second.pendingAutoBackupKeyCount, 2);
+      const pendingKeys = fixtureB.signingService.getPendingAutoBackupKeys();
+      assert.deepEqual(
+        pendingKeys.map(item => item.keyId).sort(),
+        [keyA.keyId, keyB.keyId].sort()
+      );
+      assert.equal(querySqlite(dbB, "SELECT val FROM sample WHERE id=1"), "restore-c");
+      assert.equal(reloadCount, 2);
+      assert.equal(encryptInitCount, 2);
+      const trustedAfter = await fixtureB.signingService.getTrustedPublicKeys();
+      assert.equal(trustedAfter.includes(keyB.publicKeyPem), true);
+      assert.equal(trustedAfter.includes(keyA.publicKeyPem), true);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("跨实例恢复成功前后重启行为符合内存密钥保留与销毁提示", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-restart-behavior-test-"));
+    try {
+      const sourceDb = path.join(tempDir, "source.sqlite");
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      createSqliteDb(sourceDb, "from-a");
+      createSqliteDb(currentDb, "from-b");
+      const fixtureA = createTestSigningService();
+      const fixtureB = createTestSigningService();
+      const keyA = await fixtureA.signingService.ensureSigningKey();
+      const keyB = await fixtureB.signingService.ensureSigningKey();
+      const backupA = await runLocalDatabaseBackup({ config: { type: "sqlite", database: sourceDb }, backupDir, withUpload: false, signingKey: keyA, logger });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = fixtureB.signingService;
+      service.dataDir = path.join(tempDir, "data");
+      setServiceBackupDir(service, backupDir);
+      await service.importTrustedSigningKey({ publicKey: keyA.publicKeyPem, remark: "A" });
+      const restored: any = await service.restoreBackup({ dir: backupDir, filename: backupA.filename, acceptInstanceMismatchRisk: true });
+      const preRestoreFilename = restored.preRestoreBackup.filename;
+      assert.equal(restored.pendingAutoBackupKeyInMemory, true);
+      // 模拟恢复 A 数据库后签名密钥表被 A 覆盖
+      fixtureB.rows.splice(0, fixtureB.rows.length, ...fixtureA.rows.map(row => ({ ...row })));
+      // 重启前：内存中保留 B 自动备份密钥，可继续解密恢复前备份
+      const previewBeforeRestart: any = await service.previewBackup({ dir: backupDir, filename: preRestoreFilename });
+      assert.equal(previewBeforeRestart.needCredential, false);
+      assert.equal(previewBeforeRestart.signature.status, "valid");
+      assert.equal(previewBeforeRestart.instanceCheck.status, "different");
+      // 模拟重启：新服务实例没有 pending 内存密钥，恢复前备份需手动提供私钥
+      const restartFixture = createTestSigningService();
+      restartFixture.rows.splice(0, restartFixture.rows.length, ...fixtureB.rows.map(row => ({ ...row })));
+      assert.equal(restartFixture.signingService.getPendingAutoBackupKeys().length, 0);
+      const restartedService = new DbBackupSettingService();
+      (restartedService as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (restartedService as any).signingService = restartFixture.signingService;
+      restartedService.dataDir = path.join(tempDir, "data");
+      setServiceBackupDir(restartedService, backupDir);
+      const previewAfterRestart: any = await restartedService.previewBackup({ dir: backupDir, filename: preRestoreFilename });
+      assert.equal(previewAfterRestart.needCredential, true);
+      assert.equal(previewAfterRestart.encryption, "key");
+      assert.equal(keyB.keyId !== keyA.keyId, true);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   sqliteIt("新建实例没有签名密钥时可确认风险后恢复旧备份并保留内存自动备份密钥", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-fresh-instance-test-"));
     try {
@@ -591,6 +704,91 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       await fs.promises.copyFile(backupA.path, backupB.path);
       await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: backupB.filename, acceptInstanceMismatchRisk: false }), /备份来自其他实例/);
       assert.equal(querySqlite(dbB, "SELECT val FROM sample WHERE id=1"), "from-b");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("覆盖恢复上传文件第N个文件发布失败时数据库与上传目录均保持操作前状态", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-upload-rollback-test-"));
+    try {
+      const currentDb = path.join(tempDir, "current.sqlite");
+      await fs.promises.writeFile(currentDb, "before-restore-database");
+      const dataDir = path.join(tempDir, "data");
+      const currentUpload = path.join(dataDir, "upload");
+      await fs.promises.mkdir(path.join(currentUpload, "conflict"), { recursive: true });
+      await fs.promises.writeFile(path.join(currentUpload, "keep.txt"), "keep-before");
+      const sourceUpload = path.join(tempDir, "source-upload");
+      await fs.promises.mkdir(sourceUpload, { recursive: true });
+      await fs.promises.writeFile(path.join(sourceUpload, "a.txt"), "new-a");
+      await fs.promises.writeFile(path.join(sourceUpload, "conflict"), "new-file-conflict");
+      const dumpPath = path.join(tempDir, "dump.sqlite");
+      await fs.promises.writeFile(dumpPath, "not-sqlite-but-not-reached");
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      const { signingService } = createTestSigningService();
+      const key = await signingService.ensureSigningKey();
+      const zipPath = path.join(backupDir, "upload-failure.zip");
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "dump.sqlite",
+        dbType: "sqlite",
+        outputZipPath: zipPath,
+        uploadDir: sourceUpload,
+        withUpload: true,
+        signingKey: key,
+        logger,
+      });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = signingService;
+      service.dataDir = dataDir;
+      setServiceBackupDir(service, backupDir);
+      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "upload-failure.zip", overwriteUploads: true }), /上传文件|EISDIR|目标|不合法/);
+      assert.equal(await fs.promises.readFile(currentDb, "utf8"), "before-restore-database");
+      assert.equal(await fs.promises.readFile(path.join(currentUpload, "keep.txt"), "utf8"), "keep-before");
+      assert.equal((await fs.promises.lstat(path.join(currentUpload, "conflict"))).isDirectory(), true);
+      await assert.rejects(() => fs.promises.access(path.join(currentUpload, "a.txt")));
+      const dataEntries = await fs.promises.readdir(dataDir);
+      assert.equal(dataEntries.some(name => name.startsWith(".upload-restore-")), false);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("恢复前目录写入探测失败时拒绝恢复且不修改数据库与上传目录", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-preflight-test-"));
+    try {
+      const currentDb = path.join(tempDir, "current.sqlite");
+      await fs.promises.writeFile(currentDb, "before-preflight-database");
+      const sourceUpload = path.join(tempDir, "source-upload");
+      await fs.promises.mkdir(sourceUpload, { recursive: true });
+      await fs.promises.writeFile(path.join(sourceUpload, "upload.txt"), "new-upload");
+      const dumpPath = path.join(tempDir, "dump.sqlite");
+      await fs.promises.writeFile(dumpPath, "dummy-dump");
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      const { signingService } = createTestSigningService();
+      const key = await signingService.ensureSigningKey();
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "dump.sqlite",
+        dbType: "sqlite",
+        outputZipPath: path.join(backupDir, "preflight.zip"),
+        uploadDir: sourceUpload,
+        withUpload: true,
+        signingKey: key,
+        logger,
+      });
+      const missingDataDir = path.join(tempDir, "missing-data-dir");
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = signingService;
+      service.dataDir = missingDataDir;
+      setServiceBackupDir(service, backupDir);
+      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "preflight.zip", overwriteUploads: true }), /数据目录不存在/);
+      assert.equal(await fs.promises.readFile(currentDb, "utf8"), "before-preflight-database");
+      assert.equal(fs.existsSync(missingDataDir), false);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

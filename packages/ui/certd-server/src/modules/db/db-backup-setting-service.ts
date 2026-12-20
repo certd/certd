@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
-import { logger } from "@certd/basic";
-import { BaseSettings, SysSettingsService } from "@certd/lib-server";
+import { cache, logger } from "@certd/basic";
+import { BaseSettings, EncryptService, SysSettingsService } from "@certd/lib-server";
 import { DbAdapter } from "./index.js";
 import {
   DEFAULT_BACKUP_DIR,
@@ -66,6 +66,9 @@ export class DbBackupSettingService {
   @Inject()
   sysSettingsService: SysSettingsService;
 
+  @Inject()
+  encryptService: EncryptService;
+
   @Config("staticFile")
   staticFileConfig: any;
 
@@ -114,6 +117,26 @@ export class DbBackupSettingService {
       }
     }
     return backupDir;
+  }
+
+  private async reloadRuntimeSettingsAfterRestore() {
+    const cacheKeys = Array.from(cache.keys?.() || []);
+    for (const key of cacheKeys) {
+      if (String(key).startsWith("settings.")) {
+        cache.delete(key);
+      }
+    }
+    if (this.sysSettingsService) {
+      if (typeof this.sysSettingsService.backupSecret === "function") {
+        await this.sysSettingsService.backupSecret();
+      }
+      if (typeof this.sysSettingsService.reloadSettings === "function") {
+        await this.sysSettingsService.reloadSettings();
+      }
+    }
+    if (this.encryptService && typeof this.encryptService.doInit === "function") {
+      await this.encryptService.doInit();
+    }
   }
 
   private async isKeyEncryptedBackupFile(filePath: string, fileSize: number) {
@@ -342,8 +365,8 @@ export class DbBackupSettingService {
     const file = await resolveBackupFile(backupDir, req.filename);
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
     const internalSigningKey = await this.signingService.loadExistingSigningKey();
-    const pendingAutoBackupKey = this.signingService.getPendingAutoBackupKey();
-    const fallbackPrivateKeys = [internalSigningKey?.privateKeyPem, pendingAutoBackupKey?.privateKeyPem].filter(Boolean) as string[];
+    const pendingAutoBackupKeys = this.signingService.getPendingAutoBackupKeys();
+    const fallbackPrivateKeys = [internalSigningKey?.privateKeyPem, ...pendingAutoBackupKeys.map(item => item.privateKeyPem)].filter(Boolean) as string[];
     const preview = await previewBackupArchive({
       filePath: file.filePath,
       filename: file.filename,
@@ -376,8 +399,8 @@ export class DbBackupSettingService {
     const file = await resolveBackupFile(backupDir, req.filename);
     // 恢复前自动备份使用实例签名密钥对加密，首次使用时生成，已存在则复用
     const existingSigningKey = await this.signingService.loadExistingSigningKey();
-    const pendingAutoBackupKey = this.signingService.getPendingAutoBackupKey();
-    const fallbackPrivateKeys = [existingSigningKey?.privateKeyPem, pendingAutoBackupKey?.privateKeyPem].filter(Boolean) as string[];
+    const pendingAutoBackupKeys = this.signingService.getPendingAutoBackupKeys();
+    const fallbackPrivateKeys = [existingSigningKey?.privateKeyPem, ...pendingAutoBackupKeys.map(item => item.privateKeyPem)].filter(Boolean) as string[];
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
     let rollbackTrustedSigningPublicKeys = trustedSigningPublicKeys;
     let preRestoreBackup: { filename: string; path: string; encryption: string } | null = null;
@@ -397,6 +420,7 @@ export class DbBackupSettingService {
         pgDumpPath: req.pgDumpPath,
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
+        backupDir,
         trustedSigningPublicKeys,
         currentSigningInstanceId: existingSigningKey?.instanceId,
         currentSigningKeyId: existingSigningKey?.keyId,
@@ -455,6 +479,7 @@ export class DbBackupSettingService {
             privateKey: preRestorePrivateKey,
             overwriteUploads: req.overwriteUploads === true,
             dataDir: this.dataDir,
+            backupDir,
             trustedSigningPublicKeys: rollbackTrustedSigningPublicKeys,
             currentSigningInstanceId: rollbackSigningKey?.instanceId,
             currentSigningKeyId: rollbackSigningKey?.keyId,
@@ -480,9 +505,18 @@ export class DbBackupSettingService {
       preRestoreBackupWarning = `备份实例身份与当前实例不一致（${instanceCheck?.status || "unknown"}），当前实例原有的系统加密密钥可能已被源实例数据库覆盖，本次恢复前自动备份可能无法再由恢复后的数据库中的密钥解密。自动备份密钥已临时载入当前进程内存，重启前可用于回退；确认无需回退后请立即重启 Certd 以销毁内存中的密钥。若需长期保留，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。`;
       logger.warn(`[db-backup] 恢复成功但备份实例身份不一致：${preRestoreBackupWarning} 恢复前备份：${preRestoreBackup.filename}`);
     }
+    let runtimeReloadWarning: string | undefined;
+    try {
+      await this.reloadRuntimeSettingsAfterRestore();
+    } catch (e: any) {
+      runtimeReloadWarning = `恢复后自动重载系统加密密钥失败（${e?.message || e}），请立即重启 Certd，重启前请勿继续执行备份或恢复操作`;
+      logger.error(`[db-backup] ${runtimeReloadWarning}`);
+    }
     return {
       ...result,
       pendingAutoBackupKeyInMemory,
+      pendingAutoBackupKeyCount: this.signingService.getPendingAutoBackupKeys().length,
+      runtimeReloadWarning,
       preRestoreBackup: preRestoreBackup
         ? {
             ...preRestoreBackup,

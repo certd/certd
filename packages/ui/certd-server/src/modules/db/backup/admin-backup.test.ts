@@ -431,6 +431,15 @@ exit 0
       ["commit", "COMMIT;\n", /不安全的SQL内容/],
       ["rollback", "ROLLBACK;\n", /不安全的SQL内容/],
       ["begin", "BEGIN;\n", /不安全的SQL内容/],
+      ["standard-strings-off", "SET standard_conforming_strings = off;\n", /不安全的SQL内容/],
+      ["standard-strings-session-off", "set session standard_conforming_strings to off;\n", /不安全的SQL内容/],
+      ["standard-strings-quoted-off", "SET standard_conforming_strings = 'off';\n", /不安全的SQL内容/],
+      ["standard-strings-comment-off", "SET /*c*/ SESSION standard_conforming_strings = off;\n", /不安全的SQL内容/],
+      [
+        "standard-strings-off-backslash-combination",
+        "SET standard_conforming_strings = off;\nSELECT 'a\\'; COPY sample FROM PROGRAM 'id'; --';\n",
+        /不安全的SQL内容/,
+      ],
     ] as const) {
       const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `db-backup-admin-pg-${label}-`));
       try {
@@ -463,6 +472,7 @@ exit 0
       const dumpContent = [
         "-- comment pg_read_file('/etc/passwd') COPY sample FROM PROGRAM 'id'",
         "SET statement_timeout = 0;",
+        "SET standard_conforming_strings = on;",
         "CREATE TABLE sample(id INT PRIMARY KEY, val TEXT);",
         "INSERT INTO sample VALUES (1, 'SELECT pg_read_file(''/etc/passwd'')');",
         "COPY sample (id, val) FROM stdin;",
