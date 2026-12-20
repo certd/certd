@@ -21,32 +21,46 @@ export function useLocalCaGrantDialogs() {
   const projectStore = useProjectStore();
   const users = ref<SelectOption[]>([]);
   const projects = ref<SelectOption[]>([]);
-  let optionsLoaded = false;
+  let usersLoaded = false;
+  let projectsLoaded = false;
 
   async function loadUsers() {
     try {
       const list: any[] = await request({ url: "/sys/authority/user/getSimpleUsers", method: "POST", showErrorNotify: false });
       users.value = (list || []).map(user => ({ label: userText(user), value: Number(user.id) }));
+      usersLoaded = true;
     } catch {
       users.value = [];
+      usersLoaded = false;
     }
   }
 
   async function loadProjects() {
     try {
       const res: any = await request({ url: "/sys/enterprise/project/page", method: "post", data: { page: { current: 1, size: 1000 } }, showErrorNotify: false });
-      projects.value = (res?.records || []).map((item: any) => ({ label: item.name, value: Number(item.id) }));
+      projects.value = (res?.records || []).filter((item: any) => !item.disabled).map((item: any) => ({ label: item.name, value: Number(item.id) }));
+      projectsLoaded = true;
     } catch {
       projects.value = [];
+      projectsLoaded = false;
     }
   }
 
   async function ensureOptions(force = false) {
-    if (optionsLoaded && !force) {
-      return;
+    const projectMode = projectStore.isEnterprise;
+    const tasks: Promise<void>[] = [];
+    if (force || !usersLoaded) {
+      tasks.push(loadUsers());
     }
-    await Promise.all([loadUsers(), loadProjects()]);
-    optionsLoaded = true;
+    if (projectMode) {
+      if (force || !projectsLoaded) {
+        tasks.push(loadProjects());
+      }
+    } else {
+      projects.value = [];
+      projectsLoaded = false;
+    }
+    await Promise.all(tasks);
   }
 
   function userLabel(id: number) {
@@ -91,7 +105,7 @@ export function useLocalCaGrantDialogs() {
     const userOptions = buildOptions(users.value, grantedUserIds);
     const projectOptions = buildOptions(projects.value, grantedProjectIds);
     // 项目模式依赖商业版企业模式；未开启时只提供用户授权
-    const projectModeEnabled = projectStore.isEnterprise.value;
+    const projectModeEnabled = projectStore.isEnterprise;
     const modeOptions = [{ label: t("certd.localCa.grantModeUser"), value: "user" }];
     if (projectModeEnabled) {
       modeOptions.push({ label: t("certd.localCa.grantModeProject"), value: "project" });
