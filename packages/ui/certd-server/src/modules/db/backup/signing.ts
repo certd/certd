@@ -51,6 +51,8 @@ export type BackupSignatureState = {
   verified: boolean;
   signer?: string;
   keyId?: string;
+  instanceId?: string;
+  publicKeyPem?: string;
   reason?: string;
 };
 
@@ -164,6 +166,7 @@ export function createBackupManifestSignature(manifest: BackupManifest, signingK
     signer: signingKey.signer,
     key_id: signingKey.keyId,
     instance_id: signingKey.instanceId,
+    public_key_pem: signingKey.publicKeyPem,
     signed_at: new Date().toISOString(),
   };
   const payload = Buffer.from(canonicalizeManifestForSigning({ ...manifest, signature: { ...signatureMeta, value: "" } }), "utf8");
@@ -194,9 +197,22 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
     !signature.signer ||
     typeof signature.signed_at !== "string" ||
     !signature.signed_at ||
-    (signature.instance_id !== undefined && typeof signature.instance_id !== "string")
+    (signature.instance_id !== undefined && typeof signature.instance_id !== "string") ||
+    (signature.public_key_pem !== undefined && typeof signature.public_key_pem !== "string")
   ) {
     return { status: "invalid", verified: false, reason: "备份数字签名格式无效" };
+  }
+  let embeddedPublicKeyPem: string | undefined;
+  if (signature.public_key_pem) {
+    try {
+      embeddedPublicKeyPem = normalizeSigningPublicKeyPem(signature.public_key_pem);
+      const embeddedKeyId = getSigningPublicKeyId(embeddedPublicKeyPem);
+      if (embeddedKeyId !== signature.key_id) {
+        return { status: "invalid", verified: false, keyId: signature.key_id, reason: "备份签名公钥指纹与签名密钥标识不匹配" };
+      }
+    } catch (e: any) {
+      return { status: "invalid", verified: false, keyId: signature.key_id, reason: "备份签名内置公钥格式无效" };
+    }
   }
   let payload: Buffer;
   let signatureBuffer: Buffer;
@@ -217,12 +233,12 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
       if (signature.algorithm === "Ed25519") {
         const ok = crypto.verify(null, payload, publicKeyPem, signatureBuffer);
         if (ok) {
-          return { status: "valid", verified: true, signer: signature.signer, keyId };
+          return { status: "valid", verified: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
         }
       } else {
         const ok = crypto.verify("sha256", payload, publicKeyPem, signatureBuffer);
         if (ok) {
-          return { status: "valid", verified: true, signer: signature.signer, keyId };
+          return { status: "valid", verified: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
         }
       }
     } catch (e) {
@@ -232,11 +248,40 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
   if (matchedKey) {
     return { status: "invalid", verified: false, keyId: signature.key_id, signer: signature.signer, reason: "备份清单数字签名校验失败，内容可能已被篡改" };
   }
+  if (embeddedPublicKeyPem) {
+    try {
+      let ok: boolean;
+      if (signature.algorithm === "Ed25519") {
+        ok = crypto.verify(null, payload, embeddedPublicKeyPem, signatureBuffer);
+      } else {
+        ok = crypto.verify("sha256", payload, embeddedPublicKeyPem, signatureBuffer);
+      }
+      if (!ok) {
+        return {
+          status: "invalid",
+          verified: false,
+          keyId: signature.key_id,
+          signer: signature.signer,
+          reason: "备份清单数字签名校验失败，内容可能已被篡改",
+        };
+      }
+    } catch (e: any) {
+      return {
+        status: "invalid",
+        verified: false,
+        keyId: signature.key_id,
+        signer: signature.signer,
+        reason: "备份清单数字签名校验异常",
+      };
+    }
+  }
   return {
     status: "untrusted",
     verified: false,
     keyId: signature.key_id,
     signer: signature.signer,
+    instanceId: signature.instance_id,
+    publicKeyPem: embeddedPublicKeyPem,
     reason: `备份签名公钥不受信任（指纹: ${signature.key_id}），请先导入源实例的签名公钥`,
   };
 }

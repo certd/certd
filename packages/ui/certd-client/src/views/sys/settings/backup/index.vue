@@ -217,6 +217,28 @@
               :message="t('certd.sys.settings.dbBackup.filenameModifiedTitle')"
               :description="t('certd.sys.settings.dbBackup.filenameModifiedDesc')"
             />
+            <template v-if="untrustedSignature">
+              <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.untrustedKeyTitle')" :description="t('certd.sys.settings.dbBackup.untrustedKeyDesc')" />
+              <div class="db-backup-untrusted-panel">
+                <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.untrustedKeyInfo") }}</div>
+                <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.keyId')">
+                    <span class="path-value">{{ untrustedSignature.keyId || "-" }}</span>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signer')">{{ untrustedSignature.signer || "-" }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.instanceId')">{{ untrustedSignature.instanceId || "-" }}</a-descriptions-item>
+                </a-descriptions>
+                <template v-if="untrustedSignature.publicKeyPem">
+                  <a-textarea class="mt-2" :value="untrustedSignature.publicKeyPem" :rows="4" readonly spellcheck="false" />
+                  <a-input v-model:value="trustKeyRemark" class="mt-2" :maxlength="200" :placeholder="t('certd.sys.settings.dbBackup.trustKeyRemarkPlaceholder')" />
+                  <div class="db-backup-untrusted-actions">
+                    <span v-if="trustCountdown > 0" class="trust-countdown">{{ t("certd.sys.settings.dbBackup.trustCountdown", { seconds: trustCountdown }) }}</span>
+                    <a-button type="primary" :disabled="trustCountdown > 0" :loading="trustKeyAdding" @click="onTrustUntrustedKey">{{ t("certd.sys.settings.dbBackup.addTrustedKey") }}</a-button>
+                  </div>
+                </template>
+                <div v-else class="helper">{{ t("certd.sys.settings.dbBackup.untrustedKeyMissing") }}</div>
+              </div>
+            </template>
             <div class="db-backup-preview-header">
               <a-tag :color="encryptionColor">{{ encryptionLabel }}</a-tag>
               <span class="file-name">{{ restoreFile?.name }}</span>
@@ -270,7 +292,7 @@
             <a-alert class="mt-4" type="error" show-icon :message="t('certd.sys.settings.dbBackup.restoreWarningTitle')" :description="t('certd.sys.settings.dbBackup.restoreWarningDesc')" />
             <div class="db-backup-restore-actions">
               <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-              <a-button type="primary" danger :loading="restoreRunning" @click="confirmRestore">{{ t("certd.sys.settings.dbBackup.confirmRestore") }}</a-button>
+              <a-button type="primary" danger :loading="restoreRunning" :disabled="untrustedSignature != null" @click="confirmRestore">{{ t("certd.sys.settings.dbBackup.confirmRestore") }}</a-button>
             </div>
           </template>
 
@@ -288,7 +310,7 @@
 </template>
 
 <script setup lang="tsx">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { Modal, notification } from "ant-design-vue";
 import { useI18n } from "/src/locales";
 import RsaKeyGenerator from "/@/components/plugins/common/rsa-key-generator.vue";
@@ -524,8 +546,38 @@ const restoreCreds = reactive({
   privateKeyPassphrase: "",
 });
 const overwriteUploads = ref(false);
+const trustKeyRemark = ref("");
+const trustKeyAdding = ref(false);
+const trustCountdown = ref(0);
+let trustCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
 const manifest = computed(() => restorePreview.value?.manifest || null);
+const untrustedSignature = computed(() => {
+  const signature = restorePreview.value?.signature;
+  if (signature && signature.status === "untrusted") {
+    return signature;
+  }
+  return null;
+});
+
+function clearTrustCountdown() {
+  if (trustCountdownTimer) {
+    clearInterval(trustCountdownTimer);
+    trustCountdownTimer = null;
+  }
+  trustCountdown.value = 0;
+}
+
+function startTrustCountdown(seconds = 5) {
+  clearTrustCountdown();
+  trustCountdown.value = seconds;
+  trustCountdownTimer = setInterval(() => {
+    trustCountdown.value -= 1;
+    if (trustCountdown.value <= 0) {
+      clearTrustCountdown();
+    }
+  }, 1000);
+}
 const summary = computed(() => manifest.value?.database_summary || null);
 const previewFiles = computed(() => manifest.value?.files || []);
 
@@ -609,6 +661,8 @@ function resetRestoreState() {
   restoreCreds.privateKey = "";
   restoreCreds.privateKeyPassphrase = "";
   overwriteUploads.value = false;
+  trustKeyRemark.value = "";
+  clearTrustCountdown();
 }
 
 function closeRestoreModal() {
@@ -646,6 +700,11 @@ async function runPreview() {
     }
     restoreNeedEncryption.value = null;
     restorePreview.value = res;
+    if (res.signature?.status === "untrusted") {
+      startTrustCountdown(5);
+    } else {
+      clearTrustCountdown();
+    }
     if (res.signatureSource && restoreFile.value) {
       restoreFile.value.source = res.signatureSource;
       const target = files.value.find(item => item.name === restoreFile.value?.name);
@@ -658,6 +717,29 @@ async function runPreview() {
   } finally {
     restoreLoading.value = false;
   }
+}
+
+async function onTrustUntrustedKey() {
+  const publicKey = untrustedSignature.value?.publicKeyPem;
+  if (!publicKey) {
+    return;
+  }
+  const remark = trustKeyRemark.value.trim();
+  const doAdd = async () => {
+    trustKeyAdding.value = true;
+    try {
+      const verifyToken = getSecretAccessToken();
+      await api.ImportDbBackupSigningKey({ publicKey, remark, verifyToken });
+      trustKeyRemark.value = "";
+      notification.success({ message: t("certd.sys.settings.dbBackup.trustKeyAdded") });
+      await runPreview();
+    } catch (e: any) {
+      notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.trustKeyAddFailed") });
+    } finally {
+      trustKeyAdding.value = false;
+    }
+  };
+  await openStepUp(t("certd.sys.settings.dbBackup.signingKeyStepUpTitle"), t("certd.sys.settings.dbBackup.signingKeyStepUpDesc"), doAdd);
 }
 
 async function confirmRestore() {
@@ -829,6 +911,10 @@ function onDeleteTrustedKey(item: api.DbBackupSigningKeyInfo) {
     },
   });
 }
+
+onBeforeUnmount(() => {
+  clearTrustCountdown();
+});
 
 onMounted(async () => {
   await loadFiles();
@@ -1075,6 +1161,27 @@ onMounted(async () => {
     color: rgba(0, 0, 0, 0.45);
   }
 
+  .db-backup-untrusted-panel {
+    margin-bottom: 16px;
+    padding: 12px 14px;
+    border: 1px solid #ffe58f;
+    border-radius: 10px;
+    background: #fffbe6;
+  }
+
+  .db-backup-untrusted-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 10px;
+  }
+
+  .trust-countdown {
+    color: #d48806;
+    font-size: 12px;
+  }
+
   .db-backup-risk-accept {
     margin: -8px 0 16px;
     padding: 10px 12px;
@@ -1272,9 +1379,14 @@ onMounted(async () => {
     background: rgba(31, 41, 55, 0.72);
   }
 
-  .db-backup-risk-accept {
+  .db-backup-risk-accept,
+  .db-backup-untrusted-panel {
     border-color: rgba(250, 173, 20, 0.35);
     background: rgba(250, 173, 20, 0.12);
+  }
+
+  .trust-countdown {
+    color: #ffd591;
   }
 }
 

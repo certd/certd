@@ -534,6 +534,10 @@ exit 0
         logger,
       });
       assert.equal(untrustedPreview.signature.status, "untrusted");
+      assert.equal(untrustedPreview.signature.publicKeyPem, signingKey.publicKeyPem);
+      assert.equal(untrustedPreview.signature.keyId, signingKey.keyId);
+      assert.equal(untrustedPreview.signature.signer, signingKey.signer);
+      assert.equal(untrustedPreview.signature.instanceId, signingKey.instanceId);
       await assert.rejects(
         () =>
           restoreDatabaseFromBackup({

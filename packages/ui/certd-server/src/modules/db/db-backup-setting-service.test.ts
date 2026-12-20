@@ -215,6 +215,8 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
 
       const untrustedPreview: any = await serviceB.previewBackup({ dir: backupDir, filename: sourceBackup.filename });
       assert.equal(untrustedPreview.signature.status, "untrusted");
+      assert.equal(untrustedPreview.signature.publicKeyPem, signingKeyA.publicKeyPem);
+      assert.equal(untrustedPreview.signature.signatureSource, undefined);
       const untrustedListed: any = await serviceB.listFiles({ dir: backupDir });
       assert.equal(untrustedListed.files.find((file: any) => file.name === sourceBackup.filename).source, "unknown");
       await assert.rejects(() => serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename }), /公钥不受信任/);

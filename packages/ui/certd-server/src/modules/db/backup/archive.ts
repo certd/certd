@@ -30,6 +30,7 @@ export type BackupManifestSignature = {
   signer: string;
   key_id: string;
   instance_id?: string;
+  public_key_pem?: string;
   signed_at: string;
   value: string;
 };

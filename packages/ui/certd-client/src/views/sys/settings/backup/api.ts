@@ -54,6 +54,8 @@ export type DbBackupSignatureState = {
   verified: boolean;
   signer?: string;
   keyId?: string;
+  instanceId?: string;
+  publicKeyPem?: string;
   reason?: string;
 };
 
