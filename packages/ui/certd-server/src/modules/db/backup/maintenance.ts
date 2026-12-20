@@ -48,6 +48,22 @@ class RestoreMaintenanceState {
     };
   }
 
+  private exitRestoreState() {
+    if (!this.active) {
+      return;
+    }
+    this.active = false;
+    this.notifyWaiters();
+    for (const listener of Array.from(this.leaveListeners)) {
+      try {
+        listener();
+      } catch (e) {
+        logger.error("[db-backup] 维护态退出回调执行失败", e);
+      }
+    }
+    logger.info("[db-backup] 已退出数据库恢复维护态");
+  }
+
   async enterRestore(timeoutMs = 30 * 1000) {
     if (this.active) {
       throw new Error("已有数据库恢复任务正在执行");
@@ -57,9 +73,8 @@ class RestoreMaintenanceState {
     while (this.activeHttpWrites > 0 || this.activeBackgroundTasks > 0) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        this.active = false;
-        this.notifyWaiters();
         const counts = this.getActiveCounts();
+        this.exitRestoreState();
         throw new Error(
           `仍有业务写请求或后台任务正在执行（请求:${counts.httpWrites}，后台任务:${counts.backgroundTasks}），请等待任务结束后再执行数据库恢复`
         );
@@ -91,19 +106,7 @@ class RestoreMaintenanceState {
   }
 
   leaveRestore() {
-    if (!this.active) {
-      return;
-    }
-    this.active = false;
-    this.notifyWaiters();
-    for (const listener of Array.from(this.leaveListeners)) {
-      try {
-        listener();
-      } catch (e) {
-        logger.error("[db-backup] 维护态退出回调执行失败", e);
-      }
-    }
-    logger.info("[db-backup] 已退出数据库恢复维护态");
+    this.exitRestoreState();
   }
 }
 
