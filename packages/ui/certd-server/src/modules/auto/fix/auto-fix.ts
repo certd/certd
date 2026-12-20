@@ -7,6 +7,7 @@ import { SuiteContentWildcardDomainCountFix } from "./suite-content-wildcard-dom
 import { LegacyAcmeAccountAccessFix } from "./legacy-acme-account-access-fix.js";
 import { CommonEabToAcmeAccountFix } from "./common-eab-to-acme-account-fix.js";
 import { ReverseProxyMigrateFix } from "./reverse-proxy-migrate-fix.js";
+import { AwsAcmBuiltinProviderFix } from "./aws-acm-builtin-provider-fix.js";
 
 type AutoFixTask = {
   key: string;
@@ -42,6 +43,9 @@ export class AutoFix {
   @Inject()
   reverseProxyMigrateFix: ReverseProxyMigrateFix;
 
+  @Inject()
+  awsAcmBuiltinProviderFix: AwsAcmBuiltinProviderFix;
+
   async init() {
     const setting = await this.sysSettingsService.getSetting<SysAutoFixSetting>(SysAutoFixSetting);
     setting.fixed = setting.fixed || {};
@@ -73,6 +77,10 @@ export class AutoFix {
       {
         key: "reverse-proxy-migrate",
         fix: this.reverseProxyMigrateFix,
+      },
+      {
+        key: "aws-acm-builtin-provider",
+        fix: this.awsAcmBuiltinProviderFix,
       },
     ];
 

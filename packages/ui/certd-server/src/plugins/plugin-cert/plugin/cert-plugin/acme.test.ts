@@ -1,6 +1,8 @@
 import assert from "assert";
 import esmock from "esmock";
 import { utils } from "@certd/basic";
+import { NonRetryableException } from "@certd/lib-server";
+import { Client } from "@certd/acme-client";
 import { AcmeService } from "./acme.js";
 
 const logger = {
@@ -357,5 +359,117 @@ describe("AcmeService custom directoryUrl", () => {
     });
 
     await assert.rejects(() => service.getAcmeClient("user@example.com"), /自定义ACME需要填写Directory URL/);
+  });
+});
+
+describe("AcmeService AWS ACM", () => {
+  const awsUrl = "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/directory";
+  const leUrl = "https://acme-v02.api.letsencrypt.org/directory";
+  const makeAccount = (caType = "awsacm", directoryUrl = awsUrl, overrides: any = {}) => ({
+    accountKey: "account-key",
+    accountUri: `${directoryUrl.replace(/\/directory$/, "")}/acct/1`,
+    caType,
+    email: "user@example.com",
+    directoryUrl,
+    ...overrides,
+  });
+  const assertNonRetryable = (check: (message: string) => void) => (err: any) => {
+    assert.equal(err instanceof NonRetryableException, true, `应为 NonRetryableException：${err?.message}`);
+    check(err.message);
+    return true;
+  };
+
+  function createService(sslProvider: "awsacm" | "letsencrypt", maxCheckRetryCount?: number) {
+    return new AcmeService({ userId: 1, userContext: {} as any, logger: logger as any, sslProvider, maxCheckRetryCount, domainParser: {} as any });
+  }
+
+  it("端点格式校验、颁发机构与账号配对检查、无账号报错均在探测目录前失败且不发网络请求", async () => {
+    const origReq = utils.http.request;
+    let reqCount = 0;
+    utils.http.request = async () => { reqCount++; return {}; };
+    try {
+      const awsService = new AcmeService({ userId: 1, userContext: {} as any, logger: logger as any, sslProvider: "awsacm", domainParser: {} as any });
+      const badAccount = makeAccount("awsacm", "https://acme.example.com/11111111-2222-3333-4444-555555555555/directory");
+      await assert.rejects(() => awsService.order({ email: "user@example.com", domains: ["example.com"], csrInfo: {}, acmeAccount: badAccount }), assertNonRetryable(m => assert.match(m, /端点地址无效/)));
+      await assert.rejects(() => awsService.revokeCert({ cert: { crt: "CERT", key: "KEY" }, acmeAccount: badAccount }), assertNonRetryable(m => assert.match(m, /端点地址无效/)));
+      await assert.rejects(() => awsService.getAcmeClientByAccount(makeAccount("letsencrypt", leUrl)), assertNonRetryable(m => assert.match(m, /不匹配/)));
+      await assert.rejects(() => awsService.revokeCert({ cert: { crt: "CERT", key: "KEY" } }), /AWS ACM 需要通过 ACME 账号/);
+      await assert.rejects(() => awsService.revokeCert({ cert: { crt: "CERT", key: "" } }), /AWS ACM 需要通过 ACME 账号/);
+      assert.throws(() => awsService.getDirectoryUrl(), /AWS ACM 需要通过 ACME 账号/);
+
+      const leService = new AcmeService({ userId: 1, userContext: {} as any, logger: logger as any, sslProvider: "letsencrypt", domainParser: {} as any });
+      await assert.rejects(() => leService.getAcmeClientByAccount(makeAccount()), assertNonRetryable(m => assert.match(m, /不匹配/)));
+      await assert.rejects(() => leService.revokeCert({ cert: { crt: "CERT", key: "KEY" }, acmeAccount: makeAccount() }), assertNonRetryable(m => assert.match(m, /不匹配/)));
+
+      assert.equal(reqCount, 0);
+    } finally {
+      utils.http.request = origReq;
+    }
+  });
+
+  it("账号地址去首尾空白；轮询次数 AWS ACM 至少 9 次，其他颁发机构默认 6 次", async () => {
+    const origReq = utils.http.request;
+    utils.http.request = async () => ({});
+    try {
+      const aws = await createService("awsacm").getAcmeClientByAccount(makeAccount("awsacm", `  ${awsUrl} `));
+      assert.equal(aws["opts"].directoryUrl, awsUrl);
+      assert.equal(aws["opts"].backoffAttempts, 9);
+      const high = await createService("awsacm", 12).getAcmeClientByAccount(makeAccount());
+      assert.equal(high["opts"].backoffAttempts, 12);
+      const le = await createService("letsencrypt").getAcmeClientByAccount(makeAccount("letsencrypt", leUrl));
+      assert.equal(le["opts"].backoffAttempts, 6);
+    } finally {
+      utils.http.request = origReq;
+    }
+  });
+
+  function prepareOrder(status: string, authzStatus: string) {
+    const service = createService("awsacm");
+    const calls: string[] = [];
+    const client = new Client({ directoryUrl: awsUrl, accountKey: "account-key", accountUrl: makeAccount().accountUri, logger });
+    service.getAcmeClientByAccount = async () => client;
+    const order = { status, url: "order", finalize: "finalize", authorizations: ["auth1", "auth2"] };
+    client["api"].createOrder = async (payload: { identifiers: { value: string }[] }) => {
+      calls.push("order");
+      assert.deepEqual(payload.identifiers, [{ type: "dns", value: "example.com" }, { type: "dns", value: "*.example.com" }]);
+      return { data: order, headers: { location: order.url } };
+    };
+    client["api"].getAuthorization = async (url: string) => {
+      calls.push(url);
+      return { data: { identifier: { value: "example.com" }, wildcard: url === "auth2", status: url === "auth2" ? authzStatus : "valid" } };
+    };
+    client["api"].apiRequest = async (url: string) => {
+      calls.push(url);
+      if (url === "order") return { data: { status: "ready" } };
+      if (url === "finalize") return { data: { status: "valid", certificate: "cert" } };
+      if (url === "cert") return { data: "CERT" };
+      throw new Error("不应发起挑战或停用授权");
+    };
+    const run = () => service.order({ email: "user@example.com", domains: ["example.com", "*.example.com"], csrInfo: {}, privateKeyType: "ec_256", acmeAccount: makeAccount() });
+    return { calls, run, service };
+  }
+
+  it("预验证下单后直接签发并下载，pending 订单先等到 ready", async () => {
+    for (const status of ["ready", "pending"]) {
+      const { calls, run } = prepareOrder(status, "valid");
+      const cert = await run();
+      assert.equal(cert.crt, "CERT");
+      const expected = ["order", "auth1", "auth2"];
+      if (status === "pending") expected.push("order");
+      assert.deepEqual(calls, [...expected, "finalize", "cert"]);
+    }
+  });
+
+  it("任一授权未通过时停止，不触发挑战、停用授权或提交签发", async () => {
+    const { calls, run } = prepareOrder("pending", "pending");
+    await assert.rejects(run, assertNonRetryable(message => assert.match(message, /预验证/)));
+    assert.deepEqual(calls, ["order", "auth1", "auth2"]);
+  });
+
+  it("已取消的任务不下单", async () => {
+    const { service, calls, run } = prepareOrder("ready", "valid");
+    service.options.signal = AbortSignal.abort();
+    await assert.rejects(run, { name: "CancelError" });
+    assert.deepEqual(calls, []);
   });
 });
