@@ -1,13 +1,6 @@
 <template>
   <div class="rsa-key-generator">
-    <a-textarea
-      :value="value"
-      :rows="4"
-      :placeholder="placeholder"
-      :allow-clear="!disabled"
-      :disabled="disabled"
-      @update:value="handleValueChange"
-    />
+    <a-textarea :value="value" :rows="4" :placeholder="placeholder" :allow-clear="!disabled" :disabled="disabled" @update:value="handleValueChange" />
     <div class="rsa-key-generator-toolbar">
       <fs-button :loading="generating" :disabled="disabled" type="primary" text="生成RSA密钥对" icon="ion:key-outline" @click="openGenerateDialog" />
       <a-button :disabled="disabled || !value" @click="openVerifyDialog">校验公私钥匹配</a-button>
@@ -25,11 +18,7 @@
       </a-form>
     </a-modal>
     <a-modal v-model:open="resultVisible" title="密钥对已生成，请立即保存私钥" width="760px" :footer="null">
-      <a-alert
-        type="warning"
-        show-icon
-        message="私钥仅显示一次，服务器不会保存。关闭页面后将无法再次查看，请立即下载并离线妥善保管。"
-      />
+      <a-alert type="warning" show-icon message="私钥仅显示一次，服务器不会保存。关闭页面后将无法再次查看，请立即下载并离线妥善保管。" />
       <div v-if="resultProtected" class="rsa-key-generator-result-tip">该私钥已使用你设置的口令保护，恢复备份时需要同时提供该口令。</div>
       <a-textarea class="rsa-key-generator-private" :value="generatedPrivateKey" :rows="16" readonly spellcheck="false" />
       <div class="rsa-key-generator-toolbar">
@@ -53,6 +42,7 @@
 
 <script setup lang="ts">
 import { doRequest } from "/@/components/plugins/lib";
+import { request } from "/@/api/service";
 import { getInputFromForm } from "./utils";
 import { inject, ref } from "vue";
 import { notification } from "ant-design-vue";
@@ -66,6 +56,7 @@ type RsaKeyGeneratorProps = {
   value?: string;
   placeholder?: string;
   disabled?: boolean;
+  verifyUrl?: string;
 };
 
 const props = defineProps<RsaKeyGeneratorProps>();
@@ -73,8 +64,8 @@ const emit = defineEmits<{
   "update:value": [value: string];
 }>();
 
-const getScope: any = inject("get:scope");
-const getFromType: any = inject("getFromType");
+const getScope: any = inject("get:scope", null);
+const getFromType: any = inject("getFromType", null);
 const getPluginType: any = inject("get:plugin:type", () => "plugin");
 
 const generateVisible = ref(false);
@@ -124,24 +115,37 @@ async function handleVerify() {
     notification.warning({ message: "请输入私钥" });
     return;
   }
-  const { form } = getScope();
-  const pluginType = getPluginType();
-  const { input, record } = getInputFromForm(form, pluginType);
   verifying.value = true;
   try {
-    const res = await doRequest({
-      type: pluginType,
-      typeName: form.type,
-      action: "VerifyKeyPair",
-      data: {
-        publicKey: props.value || "",
-        privateKey: verifyPrivateKey.value,
-        passphrase: verifyPassphrase.value || "",
-      },
-      input,
-      record,
-      fromType: getFromType,
-    });
+    let res: any;
+    if (props.verifyUrl) {
+      res = await request({
+        url: props.verifyUrl,
+        method: "post",
+        data: {
+          publicKey: props.value || "",
+          privateKey: verifyPrivateKey.value,
+          passphrase: verifyPassphrase.value || "",
+        },
+      });
+    } else {
+      const { form } = getScope();
+      const pluginType = getPluginType();
+      const { input, record } = getInputFromForm(form, pluginType);
+      res = await doRequest({
+        type: pluginType,
+        typeName: form.type,
+        action: "VerifyKeyPair",
+        data: {
+          publicKey: props.value || "",
+          privateKey: verifyPrivateKey.value,
+          passphrase: verifyPassphrase.value || "",
+        },
+        input,
+        record,
+        fromType: getFromType,
+      });
+    }
     if (res?.matched) {
       notification.success({ message: "公钥与私钥匹配校验通过" });
       verifyVisible.value = false;

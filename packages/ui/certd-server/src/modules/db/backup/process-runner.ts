@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { spawn } from "node:child_process";
 import type { ILogger } from "@certd/basic";
 
@@ -56,6 +57,7 @@ export type RunProcessOptions = {
   env: NodeJS.ProcessEnv;
   logger: ILogger;
   captureStdout?: boolean;
+  stdinPath?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   secrets?: string[];
@@ -63,7 +65,7 @@ export type RunProcessOptions = {
 };
 
 export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult> {
-  const { cmd, args, env, logger, captureStdout, timeoutMs, signal, secrets } = opts;
+  const { cmd, args, env, logger, captureStdout, stdinPath, timeoutMs, signal, secrets } = opts;
   const killGraceMs = opts.killGraceMs === undefined ? 3000 : opts.killGraceMs;
   logger.info(`执行数据库备份命令：${cmd}`);
   if (signal?.aborted) {
@@ -76,8 +78,9 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
       shell: false,
       windowsHide: true,
       detached: useProcessGroup,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdinPath ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    let stdinStream: fs.ReadStream | undefined;
     const processGroupId = useProcessGroup ? child.pid : undefined;
     let stdout = "";
     let stderr = "";
@@ -212,6 +215,9 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
       }
       settled = true;
       clearTimers();
+      if (stdinStream) {
+        stdinStream.destroy();
+      }
       if (signal) {
         signal.removeEventListener("abort", onAbort);
       }
@@ -233,6 +239,16 @@ export async function runProcess(opts: RunProcessOptions): Promise<ProcessResult
         });
     };
 
+    if (stdinPath) {
+      stdinStream = fs.createReadStream(stdinPath);
+      stdinStream.on("error", error => {
+        abortProcess(new Error(`读取恢复数据文件失败：${error.message}`));
+      });
+      child.stdin?.on("error", () => {
+        // 子进程提前退出时忽略 EPIPE，由 close 事件给出真实错误
+      });
+      stdinStream.pipe(child.stdin as NodeJS.WritableStream);
+    }
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
     }

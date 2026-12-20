@@ -112,6 +112,19 @@ export async function detectMysqlClientFlavor(
   return "mysql";
 }
 
+export function buildMysqlRestoreArgs(opts: {
+  config: DbBackupConfig;
+  credentialsFile: string;
+  flavor: MysqlClientFlavor;
+  ssl: NormalizedSslConfig;
+}): string[] {
+  const args = [`--defaults-file=${opts.credentialsFile}`, "--default-character-set=utf8mb4"];
+  args.push(...getMysqlConnectionArgs(opts.config));
+  appendMysqlSslArgs(args, opts.flavor, opts.ssl);
+  args.push(opts.config.database);
+  return args;
+}
+
 export function buildMysqlEngineCheckArgs(opts: {
   config: DbBackupConfig;
   credentialsFile: string;

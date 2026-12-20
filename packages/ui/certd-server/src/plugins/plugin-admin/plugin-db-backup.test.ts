@@ -472,6 +472,7 @@ INSERT INTO e2e_sample VALUES (1, 'restore-ok');
     const zipPath = path.join(plugin.backupDir, files[0]);
     const manifest = await verifyBackupZip(zipPath);
     assert.equal(manifest.database_type, "sqlite");
+    assert.equal(manifest.backup_source, "pipeline");
     assert.equal(manifest.certd_commit, "0123456789abcdef0123456789abcdef01234567");
     assert.ok(manifest.database_summary?.database_version?.startsWith("3."));
     assert.equal(manifest.database_summary?.admin_mode, "enterprise");

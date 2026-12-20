@@ -1,10 +1,9 @@
 import fs from "node:fs";
-import path from "node:path";
 import type { ILogger } from "@certd/basic";
 import type { DbBackupConfig, DbBackupType } from "./config.js";
 import { writeMysqlCredentialsFile, writePgCredentialsFile } from "./credentials.js";
 import { buildMysqlEngineCheckArgs, detectMysqlClientFlavor, type MysqlClientFlavor } from "./mysql.js";
-import { buildPgDumpEnv, resolvePgDumpExecutable } from "./postgres.js";
+import { buildPgDumpEnv, resolvePsqlExecutable } from "./postgres.js";
 import { buildIsolatedEnv, isCommandNotFound, runProcess } from "./process-runner.js";
 import { resolveSslConfig } from "./ssl.js";
 import { withTempDir } from "./temp.js";
@@ -331,24 +330,6 @@ async function collectMysqlSummary(opts: CollectDatabaseSummaryOptions, query: s
     }
     throw new Error(`未找到可用的 MySQL 查询命令（${candidates.join(" / ")}）`);
   });
-}
-
-async function resolvePsqlExecutable(pgDumpPath?: string) {
-  try {
-    const pgDump = await resolvePgDumpExecutable(pgDumpPath);
-    if (path.isAbsolute(pgDump)) {
-      const psqlPath = path.join(path.dirname(pgDump), "psql");
-      try {
-        await fs.promises.access(psqlPath, fs.constants.X_OK);
-        return psqlPath;
-      } catch (e) {
-        // 回退到 PATH 中的 psql
-      }
-    }
-  } catch (e) {
-    // pg_dump 路径配置无效时仍尝试 PATH 中的 psql
-  }
-  return "psql";
 }
 
 async function collectPostgresSummary(opts: CollectDatabaseSummaryOptions, query: string) {

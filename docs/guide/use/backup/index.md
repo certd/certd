@@ -22,7 +22,7 @@ SQLite 备份不是普通文件拷贝，也不是 `.bak`，而是通过 SQLite O
 
 备份命令失败、数据库不可连接、子进程超时或备份文件未生成时任务会直接失败，不会把失败当成成功。运行环境需要安装对应的数据库客户端工具，官方 Docker 镜像已内置 `mariadb-client` 和 `postgresql-client`；源码或其他方式部署时，请通过系统包管理器安装 `mysqldump`/`mariadb-dump` 或 `pg_dump`。MySQL 9.x 使用原生 `mysqldump` 时，备份账号需具备 `RELOAD` 或 `FLUSH_TABLES` 权限以完成一致性快照。开启「附加上传文件」时，`data/upload` 下的普通文件会递归写入 ZIP 的 `upload/` 目录（符号链接会被跳过）。
 
-每个备份包都包含 `manifest.json`，记录备份格式版本、数据库类型、Certd 版本与程序提交号（`certd_commit`）、创建时间、数据库系统摘要，以及数据库导出文件和上传文件的 SHA-256、大小；恢复前可解压并使用 `manifest.json` 校验文件完整性。数据库摘要 `database_summary` 从实际备份数据查询，包含数据库版本、系统运行模式（`admin_mode`：`enterprise` 企业项目管理 / `saas` SaaS模式）、用户数与启用数、项目数与启用数、流水线总数与启用数、最后一次流水线成功运行时间（ISO 时间，无记录为 `null`）、证书总数及 active/inactive/revoked 数量和 30 天内到期数量；摘要查询失败时记录警告日志并将对应字段留为 `null`，不影响备份主流程。`certd_commit` 优先读取运行/构建环境变量 `CERTD_GIT_COMMIT`（官方镜像通过构建参数 `GIT_COMMIT` 注入），源码部署时自动读取 `.git` 中的当前 HEAD；无法获取时为 `null`。日志中也会输出备份 ZIP 的 SHA-256。
+每个备份包都包含 `manifest.json`，记录备份格式版本、数据库类型、Certd 版本与程序提交号（`certd_commit`）、备份来源标记（`backup_source`：`pipeline` 表示流水线执行、`manual` 表示系统设置页手动执行）、创建时间、数据库系统摘要，以及数据库导出文件和上传文件的 SHA-256、大小；恢复前可解压并使用 `manifest.json` 校验文件完整性。数据库摘要 `database_summary` 从实际备份数据查询，包含数据库版本、系统运行模式（`admin_mode`：`enterprise` 企业项目管理 / `saas` SaaS模式）、用户数与启用数、项目数与启用数、流水线总数与启用数、最后一次流水线成功运行时间（ISO 时间，无记录为 `null`）、证书总数及 active/inactive/revoked 数量和 30 天内到期数量；摘要查询失败时记录警告日志并将对应字段留为 `null`，不影响备份主流程。`certd_commit` 优先读取运行/构建环境变量 `CERTD_GIT_COMMIT`（官方镜像通过构建参数 `GIT_COMMIT` 注入），源码部署时自动读取 `.git` 中的当前 HEAD；无法获取时为 `null`。日志中也会输出备份 ZIP 的 SHA-256。
 
 ### 备份加密（两个等级，二选一）
 
@@ -51,6 +51,15 @@ node scripts/decrypt-db-backup.mjs --input Certd_db_backup_YYYYMMDD_HHmmss_<任�
 脚本也支持 `--private-key` 直接传入PEM。输出文件默认不得覆盖已有文件，如确认覆盖需显式添加 `--overwrite`；解密先写入输出目录下的 0700 临时目录，GCM 认证通过后再原子发布到目标路径，认证失败不会保留明文，也不会覆盖原始加密备份；输入和输出不能指向同一文件。解密后按前述方式校验 `manifest.json` 并恢复数据库。
 
 密码或私钥都不会写入备份包，请单独妥善保管；忘记后无法恢复备份。同时填写 ZIP 密码和 RSA 公钥时优先使用 RSA 公钥加密；若 RSA 公钥加密失败且已填写 ZIP 密码，则自动降级为 ZIP 密码加密并记录告警。未填写任何加密配置时输出未加密的 `.zip` 备份包（内含 `manifest.json`）。
+
+## 系统设置页手动备份与恢复
+
+管理员可在「系统管理 → 系统设置 → 备份与恢复」中：
+
+1. 修改并应用当前备份目录（默认 `certd_backup`，相对路径位于数据目录 `data/` 下，也可填写绝对路径），页面会展示该目录中的 `.zip` / `.zip.enc` / `.dump` 备份文件。
+2. 点击「立即备份」打开与流水线数据库备份任务相同的选项（文件前缀、附加上传文件、ZIP密码、RSA公钥、pg_dump路径、MySQL一致性检查开关、保留天数），备份将直接保存到当前目录，无需重复填写路径。`backup_source` 会标记为 `manual`（流水线任务为 `pipeline`）。
+3. 点击备份文件的「恢复」按钮：系统会根据文件内容（RSA 加密文件头 `CDBKKEY1`、ZIP AES 加密标记）自动判断是普通 ZIP、ZIP 密码加密还是 RSA 密钥加密，不依赖文件名；未加密文件可直接预览，加密文件需输入密码或私钥。解密后展示 `manifest.json` 中的数据库摘要和内部文件列表，确认后再执行恢复。
+4. 数据库恢复必须完成 2FA 或 Passkey 二次验证（一次性新鲜令牌）。恢复仅覆盖数据库内容，`upload/` 上传文件需按需手动恢复；恢复完成后请重启 Certd 服务以确保数据库连接和缓存生效。
 
 ## 自动备份
 

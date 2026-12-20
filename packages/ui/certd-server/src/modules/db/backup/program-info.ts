@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+let cachedCertdVersion: string | undefined;
 
 const COMMIT_ENV_KEYS = ["CERTD_GIT_COMMIT", "GIT_COMMIT", "BUILD_COMMIT", "SOURCE_COMMIT"];
 
@@ -63,4 +67,16 @@ export function getBackupProgramCommit(opts: { env?: NodeJS.ProcessEnv; cwd?: st
   } catch (e) {
     return null;
   }
+}
+
+export function getCertdVersion() {
+  if (cachedCertdVersion !== undefined) {
+    return cachedCertdVersion;
+  }
+  try {
+    cachedCertdVersion = String(require("../../../../package.json").version || "unknown");
+  } catch (e) {
+    cachedCertdVersion = "unknown";
+  }
+  return cachedCertdVersion;
 }

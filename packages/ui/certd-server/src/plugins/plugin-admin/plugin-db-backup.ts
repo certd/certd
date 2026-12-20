@@ -314,6 +314,7 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
           databaseSummary,
           certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
           certdCommit,
+          backupSource: "pipeline",
           logger: this.logger,
         });
         if (zipPassword) {

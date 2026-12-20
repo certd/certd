@@ -40,9 +40,43 @@ export async function resolvePgDumpExecutable(configuredPath?: string): Promise<
   return "pg_dump";
 }
 
+export async function resolvePsqlExecutable(pgDumpPath?: string) {
+  try {
+    const pgDump = await resolvePgDumpExecutable(pgDumpPath);
+    if (path.isAbsolute(pgDump)) {
+      const psqlPath = path.join(path.dirname(pgDump), "psql");
+      try {
+        await fs.promises.access(psqlPath, fs.constants.X_OK);
+        return psqlPath;
+      } catch (e) {
+        // 回退到 PATH 中的 psql
+      }
+    }
+  } catch (e) {
+    // pg_dump 路径配置无效时仍尝试 PATH 中的 psql
+  }
+  return "psql";
+}
+
+export function buildPgRestoreArgs(opts: { config: DbBackupConfig; dumpPath: string }): string[] {
+  const { config, dumpPath } = opts;
+  const args = ["--no-password", "-v", "ON_ERROR_STOP=1", "--single-transaction"];
+  if (config.host) {
+    args.push(`--host=${config.host}`);
+  }
+  if (config.port) {
+    args.push(`--port=${config.port}`);
+  }
+  if (config.username) {
+    args.push(`--username=${config.username}`);
+  }
+  args.push(`--dbname=${config.database}`, `--file=${dumpPath}`);
+  return args;
+}
+
 export function buildPgDumpArgs(opts: { config: DbBackupConfig; outputPath: string }): string[] {
   const { config, outputPath } = opts;
-  const args = ["--no-password", "--format=plain", "--no-owner", "--no-privileges", `--file=${outputPath}`];
+  const args = ["--no-password", "--format=plain", "--clean", "--if-exists", "--no-owner", "--no-privileges", `--file=${outputPath}`];
   if (config.host) {
     args.push(`--host=${config.host}`);
   }
