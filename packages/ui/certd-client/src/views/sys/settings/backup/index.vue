@@ -74,7 +74,7 @@
       </div>
     </a-modal>
 
-    <a-modal v-model:open="signingKeyModalOpen" :title="t('certd.sys.settings.dbBackup.signingKeysTitle')" width="800px" :footer="null">
+    <a-modal v-model:open="signingKeyModalOpen" :title="t('certd.sys.settings.dbBackup.signingKeysTitle')" width="960px" :footer="null">
       <div class="sys-settings-db-backup">
         <div class="db-backup-signing-content">
           <a-spin :spinning="signingKeysLoading">
@@ -106,10 +106,7 @@
               <div v-if="otherPublicKeys.length" class="db-backup-trusted-key-list">
                 <div v-for="item in otherPublicKeys" :key="item.keyId" class="db-backup-trusted-key-item">
                   <div class="trusted-key-meta">
-                    <div class="trusted-key-id">
-                      <a-tag v-if="item.usage === 'encryption'" class="mr-2" color="green">{{ t("certd.sys.settings.dbBackup.sourceLocal") }}</a-tag>
-                      <span>{{ item.keyId }}</span>
-                    </div>
+                    <div class="trusted-key-id">{{ item.keyId }}</div>
                     <template v-if="editingTrustedKeyId === item.keyId">
                       <div class="trusted-key-remark-edit">
                         <a-input
@@ -125,7 +122,8 @@
                     </template>
                     <template v-else>
                       <div class="trusted-key-signer">
-                        {{ item.signer }}
+                        <a-tag v-if="item.usage === 'encryption'" class="trusted-key-tag" color="green">{{ t("certd.sys.settings.dbBackup.sourceLocal") }}</a-tag>
+                        <span>{{ item.signer }}</span>
                         <span v-if="item.remark"> · {{ item.remark }}</span>
                         <span v-else class="trusted-key-no-remark"> · {{ t("certd.sys.settings.dbBackup.noRemark") }}</span>
                       </div>
@@ -339,7 +337,7 @@
 
 <script setup lang="tsx">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
-import { Modal, notification } from "ant-design-vue";
+import { Alert, Descriptions, Modal, notification } from "ant-design-vue";
 import { useFs } from "@fast-crud/fast-crud";
 import { useI18n } from "/src/locales";
 import RsaKeyGenerator from "/@/components/plugins/common/rsa-key-generator.vue";
@@ -395,17 +393,17 @@ function onApplyDir() {
 function renderBackupConfirmContent(file: api.DbBackupFileItem, desc: string, type: "warning" | "info") {
   return (
     <div class="sys-settings-db-backup db-backup-confirm-modal">
-      <a-alert type={type} show-icon message={desc} class="db-backup-confirm-alert" />
-      <a-descriptions class="db-backup-descriptions" bordered column={1} size="small">
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.fileName")}>
+      <Alert type={type} showIcon message={desc} class="db-backup-confirm-alert" />
+      <Descriptions class="db-backup-descriptions" bordered column={1} size="small">
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.fileName")}>
           <span class="path-value">{file.name}</span>
-        </a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.fileSize")}>{formatSize(file.size)}</a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.fileMtime")}>{formatTime(file.mtime)}</a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.encryption")}>{getEncryptionLabel(t, file.encryption)}</a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.backupSource")}>{getBackupSourceLabel(t, file.backupSource)}</a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.signatureSource")}>{getSignatureSourceLabel(t, file.source)}</a-descriptions-item>
-      </a-descriptions>
+        </Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.fileSize")}>{formatSize(file.size)}</Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.fileMtime")}>{formatTime(file.mtime)}</Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.encryption")}>{getEncryptionLabel(t, file.encryption)}</Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.backupSource")}>{getBackupSourceLabel(t, file.backupSource)}</Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.signatureSource")}>{getSignatureSourceLabel(t, file.source)}</Descriptions.Item>
+      </Descriptions>
     </div>
   );
 }
@@ -941,14 +939,14 @@ function renderSigningKeyDeleteContent(item: api.DbBackupSigningKeyInfo) {
   const desc = isEncryption ? t("certd.sys.settings.dbBackup.encryptionKeyDeleteContent") : t("certd.sys.settings.dbBackup.signingKeyDeleteContent");
   return (
     <div class="sys-settings-db-backup db-backup-confirm-modal">
-      <a-alert type="warning" show-icon message={desc} class="db-backup-confirm-alert" />
-      <a-descriptions class="db-backup-descriptions" bordered column={1} size="small">
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.keyId")}>
+      <Alert type="warning" showIcon message={desc} class="db-backup-confirm-alert" />
+      <Descriptions class="db-backup-descriptions" bordered column={1} size="small">
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.keyId")}>
           <span class="path-value">{item.keyId}</span>
-        </a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.signer")}>{item.signer}</a-descriptions-item>
-        <a-descriptions-item label={t("certd.sys.settings.dbBackup.remark")}>{item.remark || t("certd.sys.settings.dbBackup.noRemark")}</a-descriptions-item>
-      </a-descriptions>
+        </Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.signer")}>{item.signer}</Descriptions.Item>
+        <Descriptions.Item label={t("certd.sys.settings.dbBackup.remark")}>{item.remark || t("certd.sys.settings.dbBackup.noRemark")}</Descriptions.Item>
+      </Descriptions>
     </div>
   );
 }
@@ -1283,10 +1281,16 @@ onMounted(async () => {
     }
 
     .trusted-key-id {
+      overflow: hidden;
       color: #1f2937;
       font-family: monospace;
       font-size: 12px;
-      word-break: break-all;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .trusted-key-tag {
+      margin-right: 6px;
     }
 
     .trusted-key-signer {
