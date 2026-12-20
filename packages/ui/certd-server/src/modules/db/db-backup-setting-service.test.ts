@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import JSZip from "jszip";
 import os from "node:os";
@@ -8,6 +9,9 @@ import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSettingService } from "./db-backup-setting-service.js";
 import {
   DbBackupSigningService,
+  buildBackupSigningKeyFromPrivate,
+  canonicalizeManifestForSigning,
+  checkBackupInstanceIdentity,
   listLocalBackupFiles,
   restoreDatabaseFromBackup,
   runLocalDatabaseBackup,
@@ -69,6 +73,19 @@ function createTestSigningService() {
   return { signingService, rows, encryptService };
 }
 
+function setServiceBackupDir(service: any, initialBackupDir: string) {
+  const setting = { backupDir: initialBackupDir };
+  service.sysSettingsService = {
+    async getSetting() {
+      return { backupDir: setting.backupDir };
+    },
+    async saveSetting(bean: any) {
+      setting.backupDir = bean.backupDir;
+    },
+  };
+  return setting;
+}
+
 describe("DbBackupSettingService 恢复前自动加密备份", () => {
   const sqliteIt = hasSqlite3Cli() ? it : it.skip;
 
@@ -101,10 +118,13 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       service.dataDir = dataDir;
       (service as any).signingService = signingService;
       service.staticFileConfig = { dirs: { default: { dir: path.join(tempDir, "public") } } };
+      setServiceBackupDir(service, backupDir);
       await fs.promises.mkdir(path.join(dataDir, "upload"), { recursive: true });
       await fs.promises.writeFile(path.join(dataDir, "upload", "keep.txt"), "upload-before-restore");
 
       const result: any = await service.restoreBackup({ dir: backupDir, filename: targetBackup.filename });
+      assert.equal(result.instanceCheck.status, "same");
+      assert.equal(result.instanceCheck.requiresConfirmation, false);
       assert.ok(result.preRestoreBackup);
       assert.match(result.preRestoreBackup.filename, /^Certd_db_backup_prerestore_.*-encrypt\.zip\.enc$/);
       assert.equal(result.preRestoreBackup.encryption, "key");
@@ -130,6 +150,12 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       assert.equal(preview.encryption, "key");
       assert.equal(preview.manifest.backup_source, "prerestore");
       assert.equal(preview.signature.status, "valid");
+      assert.equal(preview.instanceCheck.status, "same");
+      assert.equal(preview.instanceCheck.requiresConfirmation, false);
+      assert.equal(preview.instanceCheck.currentInstanceId, signingKey.instanceId);
+      assert.equal(preview.instanceCheck.backupInstanceId, signingKey.instanceId);
+      assert.equal(preview.instanceCheck.currentKeyId, signingKey.keyId);
+      assert.equal(preview.instanceCheck.backupKeyId, signingKey.keyId);
       assert.equal(preview.manifest.database_summary.admin_mode, "saas");
       assert.ok(preview.manifest.files.some((file: any) => /^upload-\d{8}\/keep\.txt$/.test(file.name)), "恢复前自动备份应包含上传文件");
 
@@ -141,6 +167,8 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
         config: { type: "sqlite", database: checkDb },
         privateKey: signingKey.privateKeyPem,
         trustedSigningPublicKeys,
+        currentSigningInstanceId: signingKey.instanceId,
+        currentSigningKeyId: signingKey.keyId,
         logger,
       });
       assert.equal(querySqlite(checkDb, "SELECT val FROM sample WHERE id=1"), "before-restore");
@@ -264,12 +292,40 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       assert.equal(updatedKeys.updatedKey.remark, "实例A-生产");
       assert.equal(updatedKeys.imported.some((item: any) => item.keyId === signingKeyA.keyId && item.remark === "实例A-生产"), true);
 
+      const trustedPreviewNoLocalKey: any = await serviceB.previewBackup({ dir: backupDir, filename: sourceBackup.filename });
+      assert.equal(trustedPreviewNoLocalKey.signature.status, "valid");
+      assert.equal(trustedPreviewNoLocalKey.instanceCheck.status, "unknown");
+      assert.equal(trustedPreviewNoLocalKey.instanceCheck.requiresConfirmation, true);
+      assert.equal(trustedPreviewNoLocalKey.instanceCheck.currentKeyId, undefined);
+      assert.equal(trustedPreviewNoLocalKey.instanceCheck.backupKeyId, signingKeyA.keyId);
+      await assert.rejects(() => serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename }), /无法确认备份来源或当前实例身份/);
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "instance-b-before");
+
+      const signingKeyB = await signingServiceB.ensureSigningKey();
       const trustedPreview: any = await serviceB.previewBackup({ dir: backupDir, filename: sourceBackup.filename });
       assert.equal(trustedPreview.signature.status, "valid");
+      assert.equal(trustedPreview.instanceCheck.status, "different");
+      assert.equal(trustedPreview.instanceCheck.requiresConfirmation, true);
+      assert.equal(trustedPreview.instanceCheck.currentInstanceId, signingKeyB.instanceId);
+      assert.equal(trustedPreview.instanceCheck.backupInstanceId, signingKeyA.instanceId);
+      assert.equal(trustedPreview.instanceCheck.backupKeyId, signingKeyA.keyId);
       const trustedListed: any = await serviceB.listFiles({ dir: backupDir });
       assert.equal(trustedListed.files.find((file: any) => file.name === sourceBackup.filename).source, "trusted");
-      const restored: any = await serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename });
+      await assert.rejects(
+        () =>
+          serviceB.restoreBackup({
+            dir: backupDir,
+            filename: sourceBackup.filename,
+            acceptInstanceMismatchRisk: false,
+            sameInstance: true,
+            instanceCheck: { status: "same", requiresConfirmation: false },
+          } as any),
+        /备份来自其他实例/
+      );
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "instance-b-before");
+      const restored: any = await serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename, acceptInstanceMismatchRisk: true });
       assert.equal(restored.signature.status, "valid");
+      assert.equal(restored.instanceCheck.status, "different");
       assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "from-instance-a");
 
       const removed = await serviceB.deleteTrustedSigningKey({ keyId: signingKeyA.keyId });
@@ -298,6 +354,181 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       await assert.rejects(() => service.listFiles({ dir: publicDir }), /不能位于网站公开静态目录/);
       const safeDir = await service.validateBackupDir("certd_backup");
       assert.equal(safeDir, path.resolve(process.cwd(), "data", "certd_backup"));
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("实例身份检查区分同实例、不同实例、密钥变化和身份未知", () => {
+    const current = { instanceId: "inst-aaaaaaaaaaaaaaaa", keyId: "key-a" };
+    assert.deepEqual(checkBackupInstanceIdentity({ current, signature: { instance_id: current.instanceId, key_id: current.keyId } }), {
+      status: "same",
+      currentInstanceId: current.instanceId,
+      backupInstanceId: current.instanceId,
+      currentKeyId: current.keyId,
+      backupKeyId: current.keyId,
+      requiresConfirmation: false,
+    });
+    assert.equal(checkBackupInstanceIdentity({ current, signature: { instance_id: "inst-bbbbbbbbbbbbbbbb", key_id: current.keyId } }).status, "different");
+    assert.equal(checkBackupInstanceIdentity({ current, signature: { instance_id: current.instanceId, key_id: "key-b" } }).status, "key_changed");
+    assert.equal(checkBackupInstanceIdentity({ current: null, signature: { instance_id: current.instanceId, key_id: current.keyId } }).status, "unknown");
+    const legacy = checkBackupInstanceIdentity({ current, signature: { key_id: current.keyId } });
+    assert.equal(legacy.status, "unknown");
+    assert.equal(legacy.requiresConfirmation, true);
+    assert.equal(legacy.backupInstanceId, undefined);
+  });
+
+  sqliteIt("相同 instance_id 但不同 key_id 显示密钥变化并要求确认", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-key-changed-test-"));
+    try {
+      const sourceDb = path.join(tempDir, "source.sqlite");
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      createSqliteDb(sourceDb, "rotated-key-backup");
+      createSqliteDb(currentDb, "before-restore");
+      const { signingService } = createTestSigningService();
+      const currentKey = await signingService.ensureSigningKey();
+      const pair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const rotatedKey = buildBackupSigningKeyFromPrivate(pair.privateKey, currentKey.signer, currentKey.instanceId);
+      const sourceBackup = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: sourceDb },
+        backupDir,
+        withUpload: false,
+        signingKey: rotatedKey,
+        logger,
+      });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = signingService;
+      service.dataDir = path.join(tempDir, "data");
+      await service.importTrustedSigningKey({ publicKey: rotatedKey.publicKeyPem, remark: "旧密钥" });
+      const preview: any = await service.previewBackup({ dir: backupDir, filename: sourceBackup.filename });
+      assert.equal(preview.signature.status, "valid");
+      assert.equal(preview.instanceCheck.status, "key_changed");
+      assert.equal(preview.instanceCheck.requiresConfirmation, true);
+      assert.equal(preview.instanceCheck.currentInstanceId, currentKey.instanceId);
+      assert.equal(preview.instanceCheck.backupInstanceId, currentKey.instanceId);
+      assert.notEqual(preview.instanceCheck.currentKeyId, preview.instanceCheck.backupKeyId);
+      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: sourceBackup.filename }), /同实例但签名密钥已变化/);
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "before-restore");
+      const restored: any = await service.restoreBackup({ dir: backupDir, filename: sourceBackup.filename, acceptInstanceMismatchRisk: true });
+      assert.equal(restored.instanceCheck.status, "key_changed");
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "rotated-key-backup");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("旧备份没有 instance_id 时返回身份未知并要求确认", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-legacy-instance-test-"));
+    try {
+      const sourceDb = path.join(tempDir, "source.sqlite");
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      createSqliteDb(sourceDb, "legacy-backup");
+      createSqliteDb(currentDb, "before-restore");
+      const { signingService } = createTestSigningService();
+      const key = await signingService.ensureSigningKey();
+      const backup = await runLocalDatabaseBackup({ config: { type: "sqlite", database: sourceDb }, backupDir, withUpload: false, signingKey: key, logger });
+      const zip = await JSZip.loadAsync(await fs.promises.readFile(backup.path));
+      const manifest = JSON.parse(await zip.file("manifest.json")!.async("string"));
+      const signatureMeta: any = {
+        algorithm: "RSA-SHA256",
+        signer: key.signer,
+        key_id: key.keyId,
+        public_key_pem: key.publicKeyPem,
+        signed_at: new Date().toISOString(),
+        value: "",
+      };
+      const payload = Buffer.from(canonicalizeManifestForSigning({ ...manifest, signature: signatureMeta }), "utf8");
+      signatureMeta.value = crypto.sign("sha256", payload, crypto.createPrivateKey(key.privateKeyPem)).toString("base64");
+      manifest.signature = signatureMeta;
+      zip.file("manifest.json", JSON.stringify(manifest, null, 2));
+      const legacyPath = path.join(backupDir, "legacy-without-instance.zip");
+      await fs.promises.writeFile(legacyPath, await zip.generateAsync({ type: "nodebuffer" }));
+
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = signingService;
+      service.dataDir = path.join(tempDir, "data");
+      const preview: any = await service.previewBackup({ dir: backupDir, filename: "legacy-without-instance.zip" });
+      assert.equal(preview.signature.status, "valid");
+      assert.equal(preview.instanceCheck.status, "unknown");
+      assert.equal(preview.instanceCheck.requiresConfirmation, true);
+      assert.equal(preview.instanceCheck.backupInstanceId, undefined);
+      assert.equal(preview.instanceCheck.backupKeyId, key.keyId);
+      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "legacy-without-instance.zip" }), /无法确认备份来源或当前实例身份/);
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "before-restore");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("预览后替换备份文件时后端重新校验实例身份并拒绝绕过", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-recheck-test-"));
+    try {
+      const dbA = path.join(tempDir, "a.sqlite");
+      const dbB = path.join(tempDir, "b.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      createSqliteDb(dbA, "from-a");
+      createSqliteDb(dbB, "from-b");
+      const signingServiceA = createTestSigningService().signingService;
+      const signingServiceB = createTestSigningService().signingService;
+      const keyA = await signingServiceA.ensureSigningKey();
+      const keyB = await signingServiceB.ensureSigningKey();
+      const backupA = await runLocalDatabaseBackup({ config: { type: "sqlite", database: dbA }, backupDir, withUpload: false, signingKey: keyA, logger });
+      const backupB = await runLocalDatabaseBackup({ config: { type: "sqlite", database: dbB }, backupDir, withUpload: false, signingKey: keyB, logger });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: dbB }) };
+      (service as any).signingService = signingServiceB;
+      service.dataDir = path.join(tempDir, "data");
+      await service.importTrustedSigningKey({ publicKey: keyA.publicKeyPem, remark: "A" });
+      const preview: any = await service.previewBackup({ dir: backupDir, filename: backupB.filename });
+      assert.equal(preview.instanceCheck.status, "same");
+      // 用户预览并确认同实例后，替换为其他实例的备份文件
+      await fs.promises.copyFile(backupA.path, backupB.path);
+      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: backupB.filename, acceptInstanceMismatchRisk: false }), /备份来自其他实例/);
+      assert.equal(querySqlite(dbB, "SELECT val FROM sample WHERE id=1"), "from-b");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("删除接口只操作服务端配置的备份目录并校验目标文件确实是备份文件", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-delete-security-test-"));
+    try {
+      const configuredDir = path.join(tempDir, "configured-backups");
+      const outsideDir = path.join(tempDir, "outside");
+      await fs.promises.mkdir(configuredDir, { recursive: true });
+      await fs.promises.mkdir(outsideDir, { recursive: true });
+      const victimPath = path.join(outsideDir, "secret.txt");
+      await fs.promises.writeFile(victimPath, "do-not-delete");
+      const fakeBackupPath = path.join(configuredDir, "fake.zip");
+      await fs.promises.writeFile(fakeBackupPath, "not a real zip backup");
+      const zip = new JSZip();
+      zip.file("manifest.json", JSON.stringify({ format_version: 1, database_type: "sqlite", created_at: new Date().toISOString(), files: [] }));
+      const validBackupPath = path.join(configuredDir, "valid-backup.zip");
+      await fs.promises.writeFile(validBackupPath, await zip.generateAsync({ type: "nodebuffer" }));
+
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: path.join(tempDir, "db.sqlite") }) };
+      service.dataDir = path.join(tempDir, "data");
+      service.staticFileConfig = { dirs: {} };
+      const setting = setServiceBackupDir(service, "certd_backup");
+      const saved = await service.saveBackupDir(configuredDir);
+      assert.equal(saved.dir, configuredDir);
+      assert.equal(setting.backupDir, configuredDir);
+
+      await assert.rejects(() => service.deleteBackupFile({ dir: outsideDir, filename: "secret.txt" }), /只能删除当前配置备份目录/);
+      assert.equal(fs.existsSync(victimPath), true);
+      await assert.rejects(() => service.deleteBackupFile({ dir: configuredDir, filename: "fake.zip" }), /不是有效的备份文件/);
+      assert.equal(fs.existsSync(fakeBackupPath), true);
+      await service.deleteBackupFile({ dir: configuredDir, filename: "valid-backup.zip" });
+      assert.equal(fs.existsSync(validBackupPath), false);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

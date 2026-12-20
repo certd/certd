@@ -41,6 +41,39 @@ export function createEncryptionPublicKeySubject(keyId: string) {
   return `${SIGNING_SUBJECT} Encryption ${suffix}`;
 }
 
+
+export type BackupInstanceCheckStatus = "same" | "different" | "key_changed" | "unknown";
+
+export type BackupInstanceCheck = {
+  status: BackupInstanceCheckStatus;
+  currentInstanceId?: string;
+  backupInstanceId?: string;
+  currentKeyId?: string;
+  backupKeyId?: string;
+  requiresConfirmation: boolean;
+};
+
+export function checkBackupInstanceIdentity(opts: {
+  current?: { instanceId?: string; keyId?: string } | null;
+  signature?: { instance_id?: string; key_id?: string } | null;
+}): BackupInstanceCheck {
+  const currentInstanceId = opts.current?.instanceId || undefined;
+  const currentKeyId = opts.current?.keyId || undefined;
+  const backupInstanceId = opts.signature?.instance_id || undefined;
+  const backupKeyId = opts.signature?.key_id || undefined;
+  const fields = { currentInstanceId, backupInstanceId, currentKeyId, backupKeyId };
+  if (!currentInstanceId || !currentKeyId || !backupInstanceId || !backupKeyId) {
+    return { status: "unknown", ...fields, requiresConfirmation: true };
+  }
+  if (currentInstanceId !== backupInstanceId) {
+    return { status: "different", ...fields, requiresConfirmation: true };
+  }
+  if (currentKeyId !== backupKeyId) {
+    return { status: "key_changed", ...fields, requiresConfirmation: true };
+  }
+  return { status: "same", ...fields, requiresConfirmation: false };
+}
+
 export type BackupSigningKey = {
   privateKeyPem: string;
   publicKeyPem: string;
@@ -119,26 +152,24 @@ export function normalizeSigningPublicKeyPem(publicKeyPem: string) {
   } catch (e) {
     throw new Error("备份签名公钥格式无效，请填写PEM格式公钥");
   }
-  if (publicKey.asymmetricKeyType === "rsa") {
-    const modulusLength = publicKey.asymmetricKeyDetails?.modulusLength;
-    if (!modulusLength || modulusLength < 2048) {
-      throw new Error("备份签名公钥 RSA 密钥长度不能低于2048位");
-    }
-  } else if (publicKey.asymmetricKeyType !== "ed25519") {
-    throw new Error("备份签名公钥仅支持RSA或Ed25519");
+  if (publicKey.asymmetricKeyType !== "rsa") {
+    throw new Error("备份签名公钥仅支持RSA");
+  }
+  const modulusLength = publicKey.asymmetricKeyDetails?.modulusLength;
+  if (!modulusLength || modulusLength < 2048) {
+    throw new Error("备份签名公钥 RSA 密钥长度不能低于2048位");
   }
   return publicKey.export({ type: "spki", format: "pem" }).toString();
 }
 
 export function buildBackupSigningKeyFromPrivate(privateKeyPem: string, signer?: string, instanceId?: string): BackupSigningKey {
   const privateKey = crypto.createPrivateKey(privateKeyPem);
-  if (privateKey.asymmetricKeyType === "rsa") {
-    const modulusLength = privateKey.asymmetricKeyDetails?.modulusLength;
-    if (!modulusLength || modulusLength < 2048) {
-      throw new Error("备份签名私钥 RSA 密钥长度不能低于2048位");
-    }
-  } else if (privateKey.asymmetricKeyType !== "ed25519") {
-    throw new Error("备份签名私钥必须为RSA或Ed25519密钥");
+  if (privateKey.asymmetricKeyType !== "rsa") {
+    throw new Error("备份签名私钥仅支持RSA");
+  }
+  const modulusLength = privateKey.asymmetricKeyDetails?.modulusLength;
+  if (!modulusLength || modulusLength < 2048) {
+    throw new Error("备份签名私钥 RSA 密钥长度不能低于2048位");
   }
   const publicKeyPem = crypto.createPublicKey(privateKey).export({ type: "spki", format: "pem" }).toString();
   const normalizedInstanceId = normalizeSigningInstanceId(instanceId);
@@ -162,12 +193,14 @@ export function createBackupSigningKey(signer?: string, instanceId?: string): Ba
 
 export function createBackupManifestSignature(manifest: BackupManifest, signingKey: BackupSigningKey): BackupManifestSignature {
   const privateKey = crypto.createPrivateKey(signingKey.privateKeyPem);
-  let algorithm: "RSA-SHA256" | "Ed25519";
-  if (privateKey.asymmetricKeyType === "ed25519") {
-    algorithm = "Ed25519";
-  } else {
-    algorithm = "RSA-SHA256";
+  if (privateKey.asymmetricKeyType !== "rsa") {
+    throw new Error("备份签名私钥仅支持RSA");
   }
+  const modulusLength = privateKey.asymmetricKeyDetails?.modulusLength;
+  if (!modulusLength || modulusLength < 2048) {
+    throw new Error("备份签名私钥 RSA 密钥长度不能低于2048位");
+  }
+  const algorithm: BackupManifestSignature["algorithm"] = "RSA-SHA256";
   const signatureMeta = {
     algorithm,
     signer: signingKey.signer,
@@ -177,12 +210,7 @@ export function createBackupManifestSignature(manifest: BackupManifest, signingK
     signed_at: new Date().toISOString(),
   };
   const payload = Buffer.from(canonicalizeManifestForSigning({ ...manifest, signature: { ...signatureMeta, value: "" } }), "utf8");
-  let value: string;
-  if (algorithm === "Ed25519") {
-    value = crypto.sign(null, payload, privateKey).toString("base64");
-  } else {
-    value = crypto.sign("sha256", payload, privateKey).toString("base64");
-  }
+  const value = crypto.sign("sha256", payload, privateKey).toString("base64");
   return {
     ...signatureMeta,
     value,
@@ -195,7 +223,7 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
     return { status: "unsigned", verified: false, signer: SIGNING_SUBJECT, reason: "备份清单缺少数字签名" };
   }
   if (
-    (signature.algorithm !== "RSA-SHA256" && signature.algorithm !== "Ed25519") ||
+    signature.algorithm !== "RSA-SHA256" ||
     typeof signature.value !== "string" ||
     !signature.value ||
     typeof signature.key_id !== "string" ||
@@ -237,16 +265,9 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
         continue;
       }
       matchedKey = true;
-      if (signature.algorithm === "Ed25519") {
-        const ok = crypto.verify(null, payload, publicKeyPem, signatureBuffer);
-        if (ok) {
-          return { status: "valid", verified: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
-        }
-      } else {
-        const ok = crypto.verify("sha256", payload, publicKeyPem, signatureBuffer);
-        if (ok) {
-          return { status: "valid", verified: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
-        }
+      const ok = crypto.verify("sha256", payload, publicKeyPem, signatureBuffer);
+      if (ok) {
+        return { status: "valid", verified: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
       }
     } catch (e) {
       continue;
@@ -257,12 +278,7 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
   }
   if (embeddedPublicKeyPem) {
     try {
-      let ok: boolean;
-      if (signature.algorithm === "Ed25519") {
-        ok = crypto.verify(null, payload, embeddedPublicKeyPem, signatureBuffer);
-      } else {
-        ok = crypto.verify("sha256", payload, embeddedPublicKeyPem, signatureBuffer);
-      }
+      const ok = crypto.verify("sha256", payload, embeddedPublicKeyPem, signatureBuffer);
       if (!ok) {
         return {
           status: "invalid",

@@ -79,6 +79,7 @@ describe("database backup admin runner and restore", () => {
       execFileSync("sqlite3", [dbPath, "UPDATE sample SET val='modified' WHERE id=1; INSERT INTO sample VALUES (3,'extra');"]);
       assert.equal(querySqlite(dbPath, "SELECT val FROM sample WHERE id=1"), "modified");
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: result.path,
         config: { type: "sqlite", database: dbPath },
         trustedSigningPublicKeys: [signingKey.publicKeyPem],
@@ -144,6 +145,7 @@ describe("database backup admin runner and restore", () => {
 
       execFileSync("sqlite3", [dbPath, "DELETE FROM sample WHERE id=2;"]);
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: renamedPath,
         config: { type: "sqlite", database: dbPath },
         password: "zip-secret-pass",
@@ -207,6 +209,7 @@ describe("database backup admin runner and restore", () => {
 
       execFileSync("sqlite3", [dbPath, "UPDATE sample SET val='changed';"]);
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: renamedPath,
         config: { type: "sqlite", database: dbPath },
         privateKey: keyPair.privateKey,
@@ -272,6 +275,7 @@ cat > "${stdinLog}"
         logger,
       });
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: zipPath,
         config: { type: "mysql", host: "db.local", port: 3306, username: "backup", password: "mysql-secret-pass", database: "certd" },
         trustedSigningPublicKeys: [signingKey.publicKeyPem],
@@ -326,6 +330,7 @@ done
         logger,
       });
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: zipPath,
         config: { type: "postgres", host: "pg.local", port: 5432, username: "backup", password: "pg-secret-pass", database: "certd" },
         pgDumpPath,
@@ -424,6 +429,7 @@ exit 0
         await assert.rejects(
           () =>
             restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
               filePath: zipPath,
               config: { type: "postgres", host: "pg.local", port: 5432, username: "backup", password: "secret", database: "certd" },
               pgDumpPath,
@@ -458,6 +464,7 @@ exit 0
       ].join("\n");
       const { pgDumpPath, zipPath, restoreCalled, signingPublicKeyPem } = await createPostgresRestoreFixture(tempDir, dumpContent);
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: zipPath,
         config: { type: "postgres", host: "pg.local", port: 5432, username: "backup", password: "secret", database: "certd" },
         pgDumpPath,
@@ -477,6 +484,7 @@ exit 0
       await assert.rejects(
         () =>
           restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
             filePath: zipPath,
             config: { type: "postgres", host: "pg.local", port: 5432, username: "backup", password: "secret", database: "certd" },
             pgDumpPath,
@@ -541,6 +549,7 @@ exit 0
       await assert.rejects(
         () =>
           restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
             filePath: signed.path,
             config: { type: "sqlite", database: targetDb },
             trustedSigningPublicKeys: [],
@@ -550,6 +559,7 @@ exit 0
       );
 
       await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: signed.path,
         config: { type: "sqlite", database: targetDb },
         trustedSigningPublicKeys: [signingKey.publicKeyPem],
@@ -578,6 +588,7 @@ exit 0
       await assert.rejects(
         () =>
           restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
             filePath: metadataTamperedPath,
             config: { type: "sqlite", database: targetDb },
             trustedSigningPublicKeys: [signingKey.publicKeyPem],
@@ -602,6 +613,7 @@ exit 0
       await assert.rejects(
         () =>
           restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
             filePath: tamperedPath,
             config: { type: "sqlite", database: targetDb },
             trustedSigningPublicKeys: [signingKey.publicKeyPem],
@@ -628,6 +640,7 @@ exit 0
       await assert.rejects(
         () =>
           restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
             filePath: unsignedPath,
             config: { type: "sqlite", database: targetDb },
             trustedSigningPublicKeys: [signingKey.publicKeyPem],
@@ -672,6 +685,7 @@ exit 0
       assert.ok(uploadEntry);
 
       const stagedResult: any = await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: backup.path,
         config: { type: "sqlite", database: targetDb },
         dataDir,
@@ -690,6 +704,7 @@ exit 0
       assert.equal(querySqlite(targetDb, "SELECT val FROM sample WHERE id=1"), "backup-db");
 
       const secondStagedResult: any = await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: backup.path,
         config: { type: "sqlite", database: targetDb },
         dataDir,
@@ -701,6 +716,7 @@ exit 0
       assert.equal(fs.existsSync(path.join(stagedResult.uploads.dir, "private", "a.txt")), true);
 
       const overwriteResult: any = await restoreDatabaseFromBackup({
+          acceptInstanceMismatchRisk: true,
         filePath: backup.path,
         config: { type: "sqlite", database: targetDb },
         dataDir,

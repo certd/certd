@@ -236,6 +236,30 @@
 
             <template v-else-if="restorePreview">
               <a-alert
+                v-if="instanceCheck?.status === 'different'"
+                class="mb-4"
+                type="error"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.instanceCheckDifferentTitle')"
+                :description="t('certd.sys.settings.dbBackup.instanceCheckDifferentDesc')"
+              />
+              <a-alert
+                v-else-if="instanceCheck?.status === 'key_changed'"
+                class="mb-4"
+                type="warning"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.instanceCheckKeyChangedTitle')"
+                :description="t('certd.sys.settings.dbBackup.instanceCheckKeyChangedDesc')"
+              />
+              <a-alert
+                v-else-if="instanceCheck?.status === 'unknown'"
+                class="mb-4"
+                type="warning"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.instanceCheckUnknownTitle')"
+                :description="t('certd.sys.settings.dbBackup.instanceCheckUnknownDesc')"
+              />
+              <a-alert
                 v-if="restorePreview.filenameModified"
                 class="mb-4"
                 type="warning"
@@ -315,9 +339,14 @@
                 <span class="db-backup-upload-option-label">{{ t("certd.sys.settings.dbBackup.overwriteUploads") }}</span>
                 <div class="helper">{{ t("certd.sys.settings.dbBackup.uploadRestoreHelper") }}</div>
               </div>
+              <div v-if="instanceCheck?.requiresConfirmation" class="db-backup-instance-risk-confirm">
+                <a-checkbox v-model:checked="acceptInstanceMismatchRisk">{{ t("certd.sys.settings.dbBackup.acceptInstanceMismatchRisk") }}</a-checkbox>
+              </div>
               <div class="db-backup-restore-actions">
                 <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-                <a-button type="primary" danger :loading="restoreRunning" :disabled="untrustedSignature != null" @click="confirmRestore">{{ t("certd.sys.settings.dbBackup.confirmRestore") }}</a-button>
+                <a-button type="primary" danger :loading="restoreRunning" :disabled="untrustedSignature != null || (instanceCheck?.requiresConfirmation && !acceptInstanceMismatchRisk)" @click="confirmRestore">
+                  {{ t("certd.sys.settings.dbBackup.confirmRestore") }}
+                </a-button>
               </div>
             </template>
 
@@ -385,9 +414,32 @@ async function loadFiles() {
 }
 
 function onApplyDir() {
-  activeDir.value = String(backupDir.value || "").trim() || "certd_backup";
-  backupDir.value = activeDir.value;
-  loadFiles();
+  const nextDir = String(backupDir.value || "").trim() || "certd_backup";
+  openStepUp(t("certd.sys.settings.dbBackup.dirStepUpTitle"), t("certd.sys.settings.dbBackup.dirStepUpDesc"), async () => {
+    try {
+      const verifyToken = getSecretAccessToken();
+      const res = await api.SaveDbBackupDir({ dir: nextDir, verifyToken });
+      backupDir.value = res.dir;
+      activeDir.value = res.dir;
+      localStorage.setItem(DIR_STORAGE_KEY, res.dir);
+      await loadFiles();
+      notification.success({ message: t("certd.sys.settings.dbBackup.dirSaveSuccess") });
+    } catch (e: any) {
+      notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.dirSaveFailed") });
+    }
+  });
+}
+
+async function initBackupDir() {
+  try {
+    const res = await api.GetDbBackupDir();
+    if (res?.dir) {
+      backupDir.value = res.dir;
+      activeDir.value = res.dir;
+    }
+  } catch (e: any) {
+    // 读取失败时沿用本地缓存目录，列表和删除仍由服务端配置校验
+  }
 }
 
 function renderBackupConfirmContent(file: api.DbBackupFileItem, desc: string, type: "warning" | "info") {
@@ -596,12 +648,14 @@ const restoreCreds = reactive({
   privateKeyPassphrase: "",
 });
 const overwriteUploads = ref(false);
+const acceptInstanceMismatchRisk = ref(false);
 const trustKeyRemark = ref("");
 const trustKeyAdding = ref(false);
 const trustCountdown = ref(0);
 let trustCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
 const manifest = computed(() => restorePreview.value?.manifest || null);
+const instanceCheck = computed(() => restorePreview.value?.instanceCheck || null);
 const untrustedSignature = computed(() => {
   const signature = restorePreview.value?.signature;
   if (signature && signature.status === "untrusted") {
@@ -691,6 +745,7 @@ function resetRestoreState() {
   restoreCreds.privateKey = "";
   restoreCreds.privateKeyPassphrase = "";
   overwriteUploads.value = false;
+  acceptInstanceMismatchRisk.value = false;
   trustKeyRemark.value = "";
   clearTrustCountdown();
 }
@@ -730,6 +785,7 @@ async function runPreview() {
     }
     restoreNeedEncryption.value = null;
     restorePreview.value = res;
+    acceptInstanceMismatchRisk.value = false;
     if (res.signature?.status === "untrusted") {
       startTrustCountdown(5);
     } else {
@@ -790,6 +846,7 @@ async function confirmRestore() {
         privateKey: restoreCreds.privateKey || undefined,
         privateKeyPassphrase: restoreCreds.privateKeyPassphrase || undefined,
         overwriteUploads: overwriteUploads.value,
+        acceptInstanceMismatchRisk: acceptInstanceMismatchRisk.value === true,
         verifyToken,
       });
       notification.success({
@@ -804,7 +861,8 @@ async function confirmRestore() {
       restoreRunning.value = false;
     }
   };
-  await openStepUp(t("certd.sys.settings.dbBackup.restoreStepUpTitle"), t("certd.sys.settings.dbBackup.restoreStepUpDesc"), doRestore);
+  const stepUpDesc = restorePreview.value?.instanceSigningKeyMismatch ? t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc") : t("certd.sys.settings.dbBackup.restoreStepUpDesc");
+  await openStepUp(t("certd.sys.settings.dbBackup.restoreStepUpTitle"), stepUpDesc, doRestore);
 }
 
 const signingKeyModalOpen = ref(false);
@@ -981,6 +1039,7 @@ onBeforeUnmount(() => {
 });
 
 onMounted(async () => {
+  await initBackupDir();
   await loadFiles();
 });
 </script>
@@ -1400,6 +1459,14 @@ onMounted(async () => {
       .db-backup-upload-option-label {
         margin-left: 8px;
       }
+    }
+
+    .db-backup-instance-risk-confirm {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border: 1px solid #ffccc7;
+      border-radius: 8px;
+      background: #fff2f0;
     }
 
     .db-backup-restore-actions {

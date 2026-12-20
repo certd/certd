@@ -25,6 +25,7 @@ import {
   runProcess,
   resolveSslConfig,
   verifyBackupZip,
+  inspectBackupZipEncryption,
   withTempDir,
   writeMysqlCredentialsFile,
   writePgCredentialsFile,
@@ -44,6 +45,20 @@ function buildStoredZip(
     centralMethod?: number;
     localFlags?: number;
     centralFlags?: number;
+    localCrc32?: number;
+    centralCrc32?: number;
+    localCompressedSize?: number;
+    centralCompressedSize?: number;
+    localUncompressedSize?: number;
+    centralUncompressedSize?: number;
+    localExtra?: Buffer;
+    centralExtra?: Buffer;
+    dataDescriptor?: {
+      crc32?: number;
+      compressedSize?: number;
+      uncompressedSize?: number;
+      withSignature?: boolean;
+    };
   }>
 ) {
   const localParts: Buffer[] = [];
@@ -58,20 +73,44 @@ function buildStoredZip(
     const centralName = Buffer.from(entry.centralName ?? entry.name, "utf8");
     const localMethod = entry.localMethod ?? 0;
     const centralMethod = entry.centralMethod ?? 0;
-    const localFlags = entry.localFlags ?? 0;
-    const centralFlags = entry.centralFlags ?? 0;
+    const usesDataDescriptor = entry.dataDescriptor != null;
+    const localFlags = entry.localFlags ?? (usesDataDescriptor ? 0x0008 : 0);
+    const centralFlags = entry.centralFlags ?? (usesDataDescriptor ? 0x0008 : 0);
+    const localExtra = entry.localExtra ?? Buffer.alloc(0);
+    const centralExtra = entry.centralExtra ?? Buffer.alloc(0);
+    const localCrc32 = entry.localCrc32 ?? (usesDataDescriptor ? 0 : crcValue);
+    const localCompressedSize = entry.localCompressedSize ?? (usesDataDescriptor ? 0 : data.length);
+    const localUncompressedSize = entry.localUncompressedSize ?? (usesDataDescriptor ? 0 : data.length);
+    const centralCrc32 = entry.centralCrc32 ?? crcValue;
+    const centralCompressedSize = entry.centralCompressedSize ?? data.length;
+    const centralUncompressedSize = entry.centralUncompressedSize ?? data.length;
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
     localHeader.writeUInt16LE(localFlags, 6);
     localHeader.writeUInt16LE(localMethod, 8);
-    localHeader.writeUInt32LE(crcValue, 14);
-    localHeader.writeUInt32LE(data.length, 18);
-    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt32LE(localCrc32, 14);
+    localHeader.writeUInt32LE(localCompressedSize, 18);
+    localHeader.writeUInt32LE(localUncompressedSize, 22);
     localHeader.writeUInt16LE(localName.length, 26);
-    localHeader.writeUInt16LE(0, 28);
-    localParts.push(localHeader, localName, data);
+    localHeader.writeUInt16LE(localExtra.length, 28);
+    localParts.push(localHeader, localName, localExtra, data);
+    let descriptorLength = 0;
+    if (entry.dataDescriptor) {
+      const withSignature = entry.dataDescriptor.withSignature !== false;
+      const descriptor = Buffer.alloc(withSignature ? 16 : 12);
+      let offset = 0;
+      if (withSignature) {
+        descriptor.writeUInt32LE(0x08074b50, 0);
+        offset = 4;
+      }
+      descriptor.writeUInt32LE(entry.dataDescriptor.crc32 ?? crcValue, offset);
+      descriptor.writeUInt32LE(entry.dataDescriptor.compressedSize ?? data.length, offset + 4);
+      descriptor.writeUInt32LE(entry.dataDescriptor.uncompressedSize ?? data.length, offset + 8);
+      localParts.push(descriptor);
+      descriptorLength = descriptor.length;
+    }
 
     const central = Buffer.alloc(46);
     central.writeUInt32LE(0x02014b50, 0);
@@ -79,13 +118,14 @@ function buildStoredZip(
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(centralFlags, 8);
     central.writeUInt16LE(centralMethod, 10);
-    central.writeUInt32LE(crcValue, 16);
-    central.writeUInt32LE(data.length, 20);
-    central.writeUInt32LE(data.length, 24);
+    central.writeUInt32LE(centralCrc32, 16);
+    central.writeUInt32LE(centralCompressedSize, 20);
+    central.writeUInt32LE(centralUncompressedSize, 24);
     central.writeUInt16LE(centralName.length, 28);
+    central.writeUInt16LE(centralExtra.length, 30);
     central.writeUInt32LE(localOffset, 42);
-    centralParts.push(central, centralName);
-    localOffset += 30 + localName.length + data.length;
+    centralParts.push(central, centralName, centralExtra);
+    localOffset += 30 + localName.length + localExtra.length + data.length + descriptorLength;
   }
   const centralDir = Buffer.concat(centralParts);
   const eocd = Buffer.alloc(22);
@@ -95,6 +135,17 @@ function buildStoredZip(
   eocd.writeUInt32LE(centralDir.length, 12);
   eocd.writeUInt32LE(localOffset, 16);
   return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function buildAesExtra(actualMethod = 8) {
+  const extra = Buffer.alloc(11);
+  extra.writeUInt16LE(0x9901, 0);
+  extra.writeUInt16LE(7, 2);
+  extra.writeUInt16LE(2, 4);
+  extra.write("AE", 6, "ascii");
+  extra.writeUInt8(3, 8);
+  extra.writeUInt16LE(actualMethod, 9);
+  return extra;
 }
 
 function hasSqlite3Cli() {
@@ -1192,7 +1243,81 @@ describe("database backup config and commands", () => {
       const flagMismatchPath = path.join(tempDir, "local-flag-mismatch.zip");
       await fs.promises.writeFile(flagMismatchPath, buildStoredZip([{ name: "manifest.json", localFlags: 0x0800, centralFlags: 0, data: manifest }]));
       await assert.rejects(() => readBackupZipManifest(flagMismatchPath), /本地文件头标志位与中央目录不一致/);
+
+      const crcMismatchPath = path.join(tempDir, "local-crc-mismatch.zip");
+      await fs.promises.writeFile(crcMismatchPath, buildStoredZip([{ name: "manifest.json", localCrc32: 12345, data: manifest }]));
+      await assert.rejects(() => readBackupZipManifest(crcMismatchPath), /CRC或文件大小不一致/);
+
+      const sizeMismatchPath = path.join(tempDir, "local-size-mismatch.zip");
+      await fs.promises.writeFile(sizeMismatchPath, buildStoredZip([{ name: "manifest.json", localUncompressedSize: 1, data: manifest }]));
+      await assert.rejects(() => readBackupZipManifest(sizeMismatchPath), /CRC或文件大小不一致/);
+
+      const dataDescriptorPath = path.join(tempDir, "valid-data-descriptor.zip");
+      await fs.promises.writeFile(dataDescriptorPath, buildStoredZip([{ name: "manifest.json", data: manifest, dataDescriptor: { withSignature: true } }]));
+      assert.equal((await readBackupZipManifest(dataDescriptorPath)).format_version, 1);
+
+      const dataDescriptorUnsignedPath = path.join(tempDir, "valid-data-descriptor-unsigned.zip");
+      await fs.promises.writeFile(dataDescriptorUnsignedPath, buildStoredZip([{ name: "manifest.json", data: manifest, dataDescriptor: { withSignature: false } }]));
+      assert.equal((await readBackupZipManifest(dataDescriptorUnsignedPath)).format_version, 1);
+
+      const dataDescriptorMismatchPath = path.join(tempDir, "bad-data-descriptor.zip");
+      await fs.promises.writeFile(dataDescriptorMismatchPath, buildStoredZip([{ name: "manifest.json", data: manifest, dataDescriptor: { crc32: 12345 } }]));
+      await assert.rejects(() => readBackupZipManifest(dataDescriptorMismatchPath), /Data Descriptor与中央目录/);
+
+      const aesMismatchPath = path.join(tempDir, "aes-extra-mismatch.zip");
+      await fs.promises.writeFile(
+        aesMismatchPath,
+        buildStoredZip([
+          {
+            name: "manifest.json",
+            data: manifest,
+            localMethod: 99,
+            centralMethod: 99,
+            localExtra: buildAesExtra(8),
+            centralExtra: buildAesExtra(0),
+          },
+        ])
+      );
+      await assert.rejects(() => readBackupZipManifest(aesMismatchPath), /AES加密扩展信息不一致/);
+
+      const aesMissingLocalExtraPath = path.join(tempDir, "aes-extra-missing-local.zip");
+      await fs.promises.writeFile(
+        aesMissingLocalExtraPath,
+        buildStoredZip([
+          {
+            name: "manifest.json",
+            data: manifest,
+            localMethod: 99,
+            centralMethod: 99,
+            centralExtra: buildAesExtra(8),
+          },
+        ])
+      );
+      await assert.rejects(() => readBackupZipManifest(aesMissingLocalExtraPath), /AES加密扩展信息不一致/);
     } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("列表ZIP加密检测受归档大小与中央目录限制约束", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-zip-inspect-limit-test-"));
+    const manifest = JSON.stringify({ format_version: 1, database_type: "sqlite", created_at: new Date().toISOString(), files: [] });
+    const zipPath = path.join(tempDir, "inspect.zip");
+    await fs.promises.writeFile(zipPath, buildStoredZip([{ name: "manifest.json", data: manifest }]));
+    const oldCentral = process.env.CERTD_BACKUP_ZIP_MAX_CENTRAL_DIR_BYTES;
+    const oldArchive = process.env.CERTD_BACKUP_ZIP_MAX_ARCHIVE_BYTES;
+    try {
+      assert.equal(await inspectBackupZipEncryption(zipPath), "plain");
+      process.env.CERTD_BACKUP_ZIP_MAX_CENTRAL_DIR_BYTES = "20";
+      await assert.rejects(() => inspectBackupZipEncryption(zipPath), /中央目录过大/);
+      process.env.CERTD_BACKUP_ZIP_MAX_CENTRAL_DIR_BYTES = oldCentral ?? "";
+      process.env.CERTD_BACKUP_ZIP_MAX_ARCHIVE_BYTES = "10";
+      await assert.rejects(() => inspectBackupZipEncryption(zipPath), /文件大小超过限制/);
+    } finally {
+      if (oldCentral === undefined) delete process.env.CERTD_BACKUP_ZIP_MAX_CENTRAL_DIR_BYTES;
+      else process.env.CERTD_BACKUP_ZIP_MAX_CENTRAL_DIR_BYTES = oldCentral;
+      if (oldArchive === undefined) delete process.env.CERTD_BACKUP_ZIP_MAX_ARCHIVE_BYTES;
+      else process.env.CERTD_BACKUP_ZIP_MAX_ARCHIVE_BYTES = oldArchive;
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });

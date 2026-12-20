@@ -29,6 +29,11 @@ export type DbBackupRunOptions = {
   allowPlaintext?: boolean;
 };
 
+export type DbBackupDirResult = {
+  dir: string;
+  resolvedDir: string;
+};
+
 export type DbBackupInfo = {
   dbType: "sqlite" | "mysql" | "mariadb" | "postgres";
   pgDumpAvailable: boolean;
@@ -63,6 +68,15 @@ export type DbBackupSignatureState = {
   reason?: string;
 };
 
+export type DbBackupInstanceCheck = {
+  status: "same" | "different" | "key_changed" | "unknown";
+  currentInstanceId?: string;
+  backupInstanceId?: string;
+  currentKeyId?: string;
+  backupKeyId?: string;
+  requiresConfirmation: boolean;
+};
+
 export type DbBackupPreviewResult = {
   needCredential?: boolean;
   encryption?: "plain" | "password" | "key";
@@ -71,6 +85,7 @@ export type DbBackupPreviewResult = {
   filenameModified?: boolean;
   signature?: DbBackupSignatureState;
   signatureSource?: "local" | "trusted" | "unknown";
+  instanceCheck?: DbBackupInstanceCheck;
 };
 
 export type DbBackupSigningKeyInfo = {
@@ -88,6 +103,24 @@ export type DbBackupSigningKeysResult = {
   imported: DbBackupSigningKeyInfo[];
   encryption: DbBackupSigningKeyInfo[];
 };
+
+export async function GetDbBackupDir(): Promise<DbBackupDirResult> {
+  return await request({
+    url: `${apiPrefix}/dir/get`,
+    method: "post",
+    data: {},
+    showErrorNotify: false,
+  });
+}
+
+export async function SaveDbBackupDir(data: { dir: string; verifyToken: string }): Promise<DbBackupDirResult> {
+  return await request({
+    url: `${apiPrefix}/dir/save`,
+    method: "post",
+    data,
+    showErrorNotify: false,
+  });
+}
 
 export async function GetDbBackupInfo(): Promise<DbBackupInfo> {
   return await request({
@@ -127,7 +160,7 @@ export async function PreviewDbBackup(data: DbBackupCredential): Promise<DbBacku
   });
 }
 
-export async function RestoreDbBackup(data: DbBackupCredential & { verifyToken: string; pgDumpPath?: string; overwriteUploads?: boolean }): Promise<any> {
+export async function RestoreDbBackup(data: DbBackupCredential & { verifyToken: string; pgDumpPath?: string; overwriteUploads?: boolean; acceptInstanceMismatchRisk?: boolean }): Promise<any> {
   return await request({
     url: `${apiPrefix}/restore`,
     method: "post",

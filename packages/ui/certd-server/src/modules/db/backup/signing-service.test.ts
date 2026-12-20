@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSigningService } from "./signing-service.js";
-import { buildBackupSigningKeyFromPrivate, createBackupSigningKey, normalizeSigningPublicKeyPem, verifyBackupManifestSignature } from "./signing.js";
+import { buildBackupSigningKeyFromPrivate, canonicalizeManifestForSigning, createBackupSigningKey, normalizeSigningPublicKeyPem, verifyBackupManifestSignature } from "./signing.js";
 import type { BackupManifest } from "./archive.js";
 
 function createSigningServiceFixture() {
@@ -252,7 +252,7 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(localRows[0].instanceId, keyA.instanceId);
   });
 
-  it("签名公钥与私钥校验RSA最低2048位，Ed25519继续允许", () => {
+  it("签名公钥与私钥仅允许RSA且校验最低2048位，拒绝Ed25519签名和验签", async () => {
     const weak = crypto.generateKeyPairSync("rsa", {
       modulusLength: 1024,
       publicKeyEncoding: { type: "spki", format: "pem" },
@@ -271,7 +271,28 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
       publicKeyEncoding: { type: "spki", format: "pem" },
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
     });
-    assert.ok(normalizeSigningPublicKeyPem(ed.publicKey).includes("BEGIN PUBLIC KEY"));
-    assert.ok(buildBackupSigningKeyFromPrivate(ed.privateKey).signer.startsWith("CN=Certd Backup "));
+    assert.throws(() => normalizeSigningPublicKeyPem(ed.publicKey), /仅支持RSA/);
+    assert.throws(() => buildBackupSigningKeyFromPrivate(ed.privateKey), /仅支持RSA/);
+    const { service } = createSigningServiceFixture();
+    await assert.rejects(() => service.importTrustedSigningKey(ed.publicKey), /仅支持RSA/);
+
+    const manifest: any = createManifest();
+    const edPublic = crypto.createPublicKey(ed.publicKey);
+    const keyId = crypto.createHash("sha256").update(edPublic.export({ type: "spki", format: "der" })).digest("hex");
+    const signatureMeta = {
+      algorithm: "Ed25519",
+      signer: "CN=Certd Backup 12345678",
+      key_id: keyId,
+      instance_id: "inst-1234567890abcdef",
+      public_key_pem: ed.publicKey,
+      signed_at: new Date().toISOString(),
+      value: "",
+    };
+    const payload = Buffer.from(canonicalizeManifestForSigning({ ...manifest, signature: signatureMeta }), "utf8");
+    signatureMeta.value = crypto.sign(null, payload, ed.privateKey).toString("base64");
+    manifest.signature = signatureMeta;
+    const state = verifyBackupManifestSignature(manifest, [ed.publicKey]);
+    assert.equal(state.status, "invalid");
+    assert.match(state.reason || "", /签名|算法/);
   });
 });

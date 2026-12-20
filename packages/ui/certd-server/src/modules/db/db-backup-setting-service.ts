@@ -2,11 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { logger } from "@certd/basic";
+import { BaseSettings, SysSettingsService } from "@certd/lib-server";
 import { DbAdapter } from "./index.js";
 import {
   DEFAULT_BACKUP_DIR,
   DEFAULT_FILE_PREFIX,
   DbBackupSigningService,
+  assertBackupZipManifestEntry,
+  checkBackupInstanceIdentity,
   detectLocalBackupEncryption,
   detectPgDumpAvailable,
   inferBackupSourceFromFilename,
@@ -19,6 +22,14 @@ import {
   verifyBackupManifestSignature,
   verifyBackupRsaKeyPair,
 } from "./backup/index.js";
+
+export class DbBackupSetting extends BaseSettings {
+  static __key__ = "sys.db.backup";
+  static __title__ = "数据库备份设置";
+  backupDir = DEFAULT_BACKUP_DIR;
+}
+
+const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
 
 export type DbBackupRunRequest = {
   dir?: string;
@@ -40,6 +51,7 @@ export type DbBackupPreviewRequest = {
 export type DbBackupRestoreRequest = DbBackupPreviewRequest & {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
+  acceptInstanceMismatchRisk?: boolean;
 };
 
 @Provide()
@@ -51,6 +63,9 @@ export class DbBackupSettingService {
   @Inject()
   signingService: DbBackupSigningService;
 
+  @Inject()
+  sysSettingsService: SysSettingsService;
+
   @Config("staticFile")
   staticFileConfig: any;
 
@@ -58,6 +73,81 @@ export class DbBackupSettingService {
 
   getDbBackupConfig() {
     return this.dbAdapter.getBackupConfig();
+  }
+
+  async getDbBackupSetting(): Promise<DbBackupSetting> {
+    if (!this.sysSettingsService) {
+      return new DbBackupSetting();
+    }
+    return await this.sysSettingsService.getSetting<DbBackupSetting>(DbBackupSetting);
+  }
+
+  async getBackupDir() {
+    const setting = await this.getDbBackupSetting();
+    const dir = String(setting.backupDir || DEFAULT_BACKUP_DIR).trim() || DEFAULT_BACKUP_DIR;
+    const resolvedDir = await this.validateBackupDir(dir);
+    return { dir, resolvedDir };
+  }
+
+  async saveBackupDir(dir?: string) {
+    const normalizedDir = String(dir || DEFAULT_BACKUP_DIR).trim() || DEFAULT_BACKUP_DIR;
+    const resolvedDir = await this.validateBackupDir(normalizedDir);
+    const setting = await this.getDbBackupSetting();
+    setting.backupDir = normalizedDir;
+    if (this.sysSettingsService) {
+      await this.sysSettingsService.saveSetting(setting);
+    }
+    return { dir: normalizedDir, resolvedDir };
+  }
+
+  private async resolveConfiguredBackupDir() {
+    const { dir } = await this.getBackupDir();
+    return await this.validateBackupDir(dir);
+  }
+
+  private async isKeyEncryptedBackupFile(filePath: string, fileSize: number) {
+    if (fileSize < 28 + 16) {
+      return false;
+    }
+    let handle: fs.promises.FileHandle;
+    try {
+      handle = await fs.promises.open(filePath, "r");
+      try {
+        const header = Buffer.alloc(28);
+        const { bytesRead } = await handle.read(header, 0, 28, 0);
+        if (bytesRead !== 28 || !header.subarray(0, 8).equals(KEY_ARCHIVE_MAGIC)) {
+          return false;
+        }
+        const version = header.readUInt8(8);
+        const cipher = header.readUInt8(9);
+        const keyAlg = header.readUInt8(10);
+        const wrappedKeyLength = header.readUInt32LE(12);
+        if (version !== 1 || cipher !== 1 || keyAlg !== 1 || wrappedKeyLength <= 0 || wrappedKeyLength > 16 * 1024) {
+          return false;
+        }
+        return fileSize >= 28 + wrappedKeyLength + 16;
+      } finally {
+        await handle.close();
+      }
+    } catch (e) {
+      return false;
+    }
+  }
+
+  private async assertDeletableBackupFile(filePath: string) {
+    const encryption = await detectLocalBackupEncryption(filePath);
+    if (encryption === "unknown") {
+      throw new Error("目标文件不是有效的备份文件，禁止删除");
+    }
+    if (encryption === "key") {
+      const stat = await fs.promises.lstat(filePath);
+      const valid = await this.isKeyEncryptedBackupFile(filePath, stat.size);
+      if (!valid) {
+        throw new Error("目标文件不是有效的备份文件，禁止删除");
+      }
+      return;
+    }
+    await assertBackupZipManifestEntry(filePath);
   }
 
   private async canonicalizeForCheck(target: string) {
@@ -195,8 +285,15 @@ export class DbBackupSettingService {
   }
 
   async deleteBackupFile(req: { dir?: string; filename: string }) {
-    const backupDir = await this.validateBackupDir(req.dir);
+    const backupDir = await this.resolveConfiguredBackupDir();
+    if (req?.dir) {
+      const requestedDir = await this.validateBackupDir(req.dir);
+      if (requestedDir !== backupDir) {
+        throw new Error("只能删除当前配置备份目录中的备份文件");
+      }
+    }
     const file = await resolveBackupFile(backupDir, req.filename);
+    await this.assertDeletableBackupFile(file.filePath);
     await fs.promises.unlink(file.filePath);
     logger.info(`[db-backup] 已删除备份文件：${file.filePath}`);
     return { filename: file.filename };
@@ -254,9 +351,14 @@ export class DbBackupSettingService {
     if (preview.needCredential || !("signature" in preview)) {
       return preview;
     }
+    const instanceCheck = checkBackupInstanceIdentity({
+      current: internalSigningKey ? { instanceId: internalSigningKey.instanceId, keyId: internalSigningKey.keyId } : null,
+      signature: preview.manifest?.signature,
+    });
     return {
       ...preview,
       signatureSource: this.getSignatureSource(preview.signature, internalSigningKey?.keyId),
+      instanceCheck,
     };
   }
 
@@ -270,6 +372,7 @@ export class DbBackupSettingService {
     let rollbackTrustedSigningPublicKeys = trustedSigningPublicKeys;
     let preRestoreBackup: { filename: string; path: string; encryption: string } | null = null;
     let preRestorePrivateKey: string | null = null;
+    let rollbackSigningKey: { instanceId: string; keyId: string } | null = null;
     let result: Awaited<ReturnType<typeof restoreDatabaseFromBackup>>;
     try {
       result = await restoreDatabaseFromBackup({
@@ -283,9 +386,13 @@ export class DbBackupSettingService {
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
         trustedSigningPublicKeys,
+        currentSigningInstanceId: existingSigningKey?.instanceId,
+        currentSigningKeyId: existingSigningKey?.keyId,
+        acceptInstanceMismatchRisk: req.acceptInstanceMismatchRisk === true,
         beforeRestore: async () => {
           logger.info("[db-backup] 恢复前自动备份使用实例签名密钥对的RSA公钥加密");
           const signingKey = await this.signingService.ensureSigningKey();
+          rollbackSigningKey = { instanceId: signingKey.instanceId, keyId: signingKey.keyId };
           rollbackTrustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
           const backup = await runLocalDatabaseBackup({
             config,
@@ -336,6 +443,8 @@ export class DbBackupSettingService {
             overwriteUploads: req.overwriteUploads === true,
             dataDir: this.dataDir,
             trustedSigningPublicKeys: rollbackTrustedSigningPublicKeys,
+            currentSigningInstanceId: rollbackSigningKey?.instanceId,
+            currentSigningKeyId: rollbackSigningKey?.keyId,
             logger,
           });
           logger.info(`[db-backup] 已从恢复前自动备份回滚：${preRestoreBackup.filename}`);

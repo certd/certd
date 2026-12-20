@@ -270,6 +270,10 @@ export default {
     dirLabel: "Backup Directory",
     dirPlaceholder: "Default certd_backup (relative paths are under the data directory)",
     applyDir: "Apply & Refresh",
+    dirStepUpTitle: "Verify Backup Directory Change",
+    dirStepUpDesc: "The backup directory is used for backup, restore, and deletion. Complete 2FA or Passkey verification.",
+    dirSaveSuccess: "Backup directory saved and refreshed",
+    dirSaveFailed: "Failed to save backup directory",
     manualBackup: "Backup Now",
     refresh: "Refresh",
     dirHelper: "Relative paths are resolved under Certd's data directory; absolute paths are also supported. Manual and pipeline backups use the same format.",
@@ -376,6 +380,11 @@ export default {
     restoreSuccess: "Database restore completed. Please restart Certd",
     restoreStepUpTitle: "Verify Before Restoring Database",
     restoreStepUpDesc: "Restoring the database is a high-risk operation and will overwrite current data. Complete 2FA or Passkey verification.",
+    restoreStepUpMismatchDesc:
+      "Restoring the database is a high-risk operation, and this backup was signed by a different instance key. The automatic pre-restore backup may become undecryptable because the current instance key will be replaced. Confirm you understand the risk, then complete 2FA or Passkey verification.",
+    instanceKeyMismatchTitle: "Backup Instance Key Differs From Current Instance",
+    instanceKeyMismatchDesc:
+      "This backup was signed by another instance or a different key. Restoring will overwrite the current database and replace the current instance signing key; the automatic encrypted pre-restore backup may become undecryptable. Ensure necessary data is safely preserved before continuing.",
     encryptionKey: "RSA Key Encryption",
     encryptionPassword: "ZIP Password Encryption",
     encryptionPlain: "Not Encrypted",

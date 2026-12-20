@@ -33,6 +33,19 @@ export class SysDbBackupController extends BaseController {
     return this.ok(await this.service.listFiles({ dir: body?.dir }));
   }
 
+  @Post("/dir/get", { description: "sys:settings:view", summary: "查询当前数据库备份目录配置" })
+  async getDir() {
+    return this.ok(await this.service.getBackupDir());
+  }
+
+  @Post("/dir/save", { description: "sys:settings:edit", summary: "保存数据库备份目录配置" })
+  async saveDir(@Body(ALL) body: any) {
+    this.assertStepUp(body?.verifyToken, "修改数据库备份目录");
+    const res = await this.service.saveBackupDir(body?.dir);
+    await this.auditLog({ content: `修改数据库备份目录：${res.dir}` });
+    return this.ok(res);
+  }
+
   @Post("/info", { description: "sys:settings:view", summary: "查询当前数据库备份配置信息" })
   async info() {
     return this.ok(await this.service.getBackupInfo());
@@ -87,6 +100,7 @@ export class SysDbBackupController extends BaseController {
       privateKeyPassphrase: body?.privateKeyPassphrase,
       pgDumpPath: body?.pgDumpPath,
       overwriteUploads: body?.overwriteUploads === true,
+      acceptInstanceMismatchRisk: body?.acceptInstanceMismatchRisk === true,
     });
     const preRestoreFilename = res.preRestoreBackup?.filename;
     await this.auditLog({

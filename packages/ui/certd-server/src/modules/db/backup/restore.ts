@@ -13,7 +13,7 @@ import { resolveSslConfig } from "./ssl.js";
 import { withTempDir } from "./temp.js";
 import { extractBackupZipEntryToFile, verifyBackupZip, type BackupZipLimits } from "./zip-verify.js";
 import { isStandardBackupFileName, type BackupManifest } from "./archive.js";
-import { verifyBackupManifestSignature, type BackupSignatureState } from "./signing.js";
+import { checkBackupInstanceIdentity, verifyBackupManifestSignature, type BackupInstanceCheck, type BackupSignatureState } from "./signing.js";
 
 const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
 const SQLITE_FILE_MAGIC = Buffer.from("SQLite format 3\u0000", "ascii");
@@ -1060,10 +1060,13 @@ export async function restoreDatabaseFromBackup(opts: {
   trustedSigningPublicKeys?: string[];
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
+  currentSigningInstanceId?: string;
+  currentSigningKeyId?: string;
+  acceptInstanceMismatchRisk?: boolean;
   beforeRestore?: (manifest: BackupManifest) => Promise<void>;
   logger: ILogger;
   signal?: AbortSignal;
-}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupArchiveEncryption; signature: BackupSignatureState; uploads?: UploadRestoreResult }> {
+}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupArchiveEncryption; signature: BackupSignatureState; instanceCheck: BackupInstanceCheck; uploads?: UploadRestoreResult }> {
   const restoreTimeoutMs = opts.timeoutMs ?? 30 * 60 * 1000;
   const restoreDeadline = Date.now() + restoreTimeoutMs;
   const remainingTimeoutMs = () => {
@@ -1100,6 +1103,21 @@ export async function restoreDatabaseFromBackup(opts: {
     }
     if (signature.status === "unsigned") {
       throw new Error("备份缺少数字签名，无法验证备份来源，禁止恢复");
+    }
+    const instanceCheck = checkBackupInstanceIdentity({
+      current:
+        opts.currentSigningInstanceId && opts.currentSigningKeyId
+          ? { instanceId: opts.currentSigningInstanceId, keyId: opts.currentSigningKeyId }
+          : null,
+      signature: opened.manifest.signature,
+    });
+    if (instanceCheck.requiresConfirmation && opts.acceptInstanceMismatchRisk !== true) {
+      const statusLabel: Record<string, string> = {
+        different: "备份来自其他实例",
+        key_changed: "同实例但签名密钥已变化",
+        unknown: "无法确认备份来源或当前实例身份",
+      };
+      throw new Error(`备份实例身份检查未通过（${statusLabel[instanceCheck.status] || instanceCheck.status}），继续恢复存在恢复前自动备份无法解密的风险；如确认知晓风险，请显式确认后重试`);
     }
     if (!isCompatibleDatabaseType(opened.manifest.database_type, opts.config.type)) {
       throw new Error(`备份数据库类型(${opened.manifest.database_type})与当前数据库类型(${opts.config.type})不一致，无法恢复`);
@@ -1198,6 +1216,7 @@ export async function restoreDatabaseFromBackup(opts: {
       databaseFile,
       encryption: opened.encryption,
       signature,
+      instanceCheck,
       uploads,
     };
   });

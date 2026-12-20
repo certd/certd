@@ -11,6 +11,7 @@ CREATE TABLE "cd_db_backup_signing_key"
   "key_id"                varchar(64)  NOT NULL,
   "signer"                varchar(100) NOT NULL DEFAULT 'CN=Certd Backup',
   "remark"                varchar(500) NOT NULL DEFAULT '',
+  "key_usage"             varchar(20)  NOT NULL DEFAULT 'signature',
   "create_time"           datetime     NOT NULL DEFAULT (CURRENT_TIMESTAMP),
   "update_time"           datetime     NOT NULL DEFAULT (CURRENT_TIMESTAMP)
 );

@@ -16,6 +16,7 @@ export type BackupZipLimits = {
   maxTotalUncompressedBytes: number;
   maxCompressionRatio: number;
   timeoutMs: number;
+  maxArchiveBytes: number;
 };
 
 function readEnvInt(name: string, fallback: number) {
@@ -38,6 +39,7 @@ export function resolveBackupZipLimits(overrides?: Partial<BackupZipLimits>): Ba
     maxTotalUncompressedBytes: readEnvInt("CERTD_BACKUP_ZIP_MAX_TOTAL_BYTES", 32 * 1024 * 1024 * 1024),
     maxCompressionRatio: readEnvInt("CERTD_BACKUP_ZIP_MAX_RATIO", 500),
     timeoutMs: readEnvInt("CERTD_BACKUP_ZIP_TIMEOUT_MS", 30 * 60 * 1000),
+    maxArchiveBytes: readEnvInt("CERTD_BACKUP_ZIP_MAX_ARCHIVE_BYTES", 64 * 1024 * 1024 * 1024),
   };
   return { ...defaults, ...(overrides || {}) };
 }
@@ -158,10 +160,14 @@ async function getEntryDataStart(handle: fs.promises.FileHandle, entry: CentralE
   }
   const localFlags = localHeader.readUInt16LE(6);
   const localMethod = localHeader.readUInt16LE(8);
+  const localCrc32 = localHeader.readUInt32LE(14);
+  const localCompressedSize = localHeader.readUInt32LE(18);
+  const localUncompressedSize = localHeader.readUInt32LE(22);
   const nameLength = localHeader.readUInt16LE(26);
   const extraLength = localHeader.readUInt16LE(28);
   const localNameStart = entry.localOffset + 30;
-  const dataStart = localNameStart + nameLength + extraLength;
+  const localExtraStart = localNameStart + nameLength;
+  const dataStart = localExtraStart + extraLength;
   if (dataStart > fileSize) {
     throw new Error(`备份ZIP文件损坏：条目本地头越界（${entry.name}）`);
   }
@@ -178,13 +184,60 @@ async function getEntryDataStart(handle: fs.promises.FileHandle, entry: CentralE
   if ((localFlags & flagMask) !== (entry.flags & flagMask)) {
     throw new Error(`备份ZIP本地文件头标志位与中央目录不一致（${entry.name}）`);
   }
-  if (dataStart + entry.compressedSize > fileSize) {
+  const localExtra = Buffer.alloc(extraLength);
+  if (extraLength > 0) {
+    await readExact(handle, localExtra, extraLength, localExtraStart);
+  }
+  const usesDataDescriptor = (entry.flags & 0x0008) !== 0;
+  if (!usesDataDescriptor) {
+    if (localCrc32 !== entry.crc32 || localCompressedSize !== entry.compressedSize || localUncompressedSize !== entry.uncompressedSize) {
+      throw new Error(`备份ZIP本地文件头与中央目录的CRC或文件大小不一致（${entry.name}）`);
+    }
+  }
+  const localAesInfo = parseWinZipAesExtra(localExtra);
+  const centralAesInfo = parseWinZipAesExtra(entry.extra);
+  if (entry.method === 99 || localAesInfo || centralAesInfo) {
+    if (entry.method !== 99 || !localAesInfo || !centralAesInfo) {
+      throw new Error(`备份ZIP本地文件头与中央目录的AES加密扩展信息不一致（${entry.name}）`);
+    }
+    if (
+      localAesInfo.version !== centralAesInfo.version ||
+      localAesInfo.vendor !== centralAesInfo.vendor ||
+      localAesInfo.strength !== centralAesInfo.strength ||
+      localAesInfo.actualMethod !== centralAesInfo.actualMethod
+    ) {
+      throw new Error(`备份ZIP本地文件头与中央目录的AES加密扩展信息不一致（${entry.name}）`);
+    }
+  }
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > fileSize) {
     throw new Error(`备份ZIP文件损坏：条目数据越界（${entry.name}）`);
+  }
+  if (usesDataDescriptor) {
+    if (dataEnd + 12 > fileSize) {
+      throw new Error(`备份ZIP Data Descriptor越界（${entry.name}）`);
+    }
+    const descriptorLength = Math.min(16, fileSize - dataEnd);
+    const descriptor = Buffer.alloc(descriptorLength);
+    await readExact(handle, descriptor, descriptorLength, dataEnd);
+    let offset = 0;
+    if (descriptorLength >= 16 && descriptor.readUInt32LE(0) === 0x08074b50) {
+      offset = 4;
+    }
+    if (offset + 12 > descriptorLength) {
+      throw new Error(`备份ZIP Data Descriptor无效（${entry.name}）`);
+    }
+    const descCrc32 = descriptor.readUInt32LE(offset);
+    const descCompressedSize = descriptor.readUInt32LE(offset + 4);
+    const descUncompressedSize = descriptor.readUInt32LE(offset + 8);
+    if (descCrc32 !== entry.crc32 || descCompressedSize !== entry.compressedSize || descUncompressedSize !== entry.uncompressedSize) {
+      throw new Error(`备份ZIP Data Descriptor与中央目录的CRC或文件大小不一致（${entry.name}）`);
+    }
   }
   return dataStart;
 }
 
-function parseWinZipAesExtra(extra: Buffer): { actualMethod: number } | null {
+function parseWinZipAesExtra(extra: Buffer): { version: number; vendor: string; strength: number; actualMethod: number } | null {
   let offset = 0;
   while (offset + 4 <= extra.length) {
     const id = extra.readUInt16LE(offset);
@@ -203,7 +256,7 @@ function parseWinZipAesExtra(extra: Buffer): { actualMethod: number } | null {
       if (vendor !== "AE" || version !== 2 || strength !== 3) {
         throw new Error("不支持的AES ZIP加密参数，仅支持WinZip AES-256 AE-2");
       }
-      return { actualMethod };
+      return { version, vendor, strength, actualMethod };
     }
     offset += 4 + size;
   }
@@ -602,8 +655,33 @@ export async function extractBackupZipEntryToFile(
     await handle.close();
   }
 }
-export async function inspectBackupZipEncryption(zipPath: string): Promise<"plain" | "password"> {
-  const { entries } = await readCentralEntries(zipPath);
+async function assertArchiveFileSize(zipPath: string, limits: BackupZipLimits) {
+  const stat = await fs.promises.stat(zipPath);
+  if (!stat.isFile()) {
+    throw new Error("备份ZIP路径不是普通文件");
+  }
+  if (stat.size > limits.maxArchiveBytes) {
+    throw new Error(`备份ZIP文件大小超过限制（${stat.size} > ${limits.maxArchiveBytes} 字节）`);
+  }
+}
+
+export async function inspectBackupZipEncryption(zipPath: string, opts: { limits?: Partial<BackupZipLimits> } = {}): Promise<"plain" | "password"> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  await assertArchiveFileSize(zipPath, limits);
+  const { entries } = await readCentralEntries(zipPath, limits);
   const encrypted = entries.some(entry => !entry.name.endsWith("/") && (entry.method === 99 || (entry.flags & 0x0001) !== 0));
   return encrypted ? "password" : "plain";
+}
+
+export async function assertBackupZipManifestEntry(zipPath: string, opts: { limits?: Partial<BackupZipLimits> } = {}): Promise<void> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  await assertArchiveFileSize(zipPath, limits);
+  const { entries } = await readCentralEntries(zipPath, limits);
+  for (const entry of entries) {
+    normalizeZipEntryName(entry.name, { allowDirectory: true });
+  }
+  const manifests = entries.filter(entry => !entry.name.endsWith("/") && entry.name === "manifest.json");
+  if (manifests.length !== 1) {
+    throw new Error("备份ZIP必须且只能包含一个manifest.json");
+  }
 }

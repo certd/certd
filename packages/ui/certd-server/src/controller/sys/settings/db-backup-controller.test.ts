@@ -26,6 +26,14 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       async listFiles(req: any) {
         return { dir: "/data/certd_backup", resolvedDir: "/data/certd_backup", exists: true, files: [], req };
       },
+      async getBackupDir() {
+        calls.push({ method: "getBackupDir" });
+        return { dir: "certd_backup", resolvedDir: "/data/certd_backup" };
+      },
+      async saveBackupDir(dir: any) {
+        calls.push({ method: "saveBackupDir", dir });
+        return { dir, resolvedDir: dir };
+      },
       async previewBackup(req: any) {
         return { needCredential: false, encryption: "plain", manifest: { format_version: 1, database_type: "sqlite", created_at: "", files: [] }, databaseFile: "dump.sqlite" };
       },
@@ -119,6 +127,14 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(calls.length, 1);
   });
 
+  it("恢复接口透传显式实例不一致风险确认参数", async () => {
+    const { controller, calls } = createController();
+    issueToken("risk-token", 7);
+    await controller.restore({ dir: "certd_backup", filename: "backup.zip", verifyToken: "risk-token", acceptInstanceMismatchRisk: true });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].acceptInstanceMismatchRisk, true);
+  });
+
   it("记录前端生成的备份加密公钥并记录审计", async () => {
     const { controller, calls } = createController();
     const audit: any[] = [];
@@ -185,6 +201,20 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     const res = await controller.run({ dir: "/backup", allowPlaintext: true });
     assert.equal(res.data.filename, "backup.zip");
     assert.equal(calls.length, 1);
+  });
+
+  it("备份目录配置接口需要2FA并记录审计", async () => {
+    const { controller, calls } = createController();
+    const audit: any[] = [];
+    controller.auditLog = async (bean: any) => audit.push(bean);
+    const dirRes = await controller.getDir();
+    assert.equal(dirRes.data.dir, "certd_backup");
+    await assert.rejects(() => controller.saveDir({ dir: "/data/backups" }), /请重新完成 2FA/);
+    issueToken("dir-token", 7);
+    const saved = await controller.saveDir({ dir: "/data/backups", verifyToken: "dir-token" });
+    assert.equal(saved.data.dir, "/data/backups");
+    assert.equal(calls.filter(item => item.method === "saveBackupDir").length, 1);
+    assert.match(audit[0].content, /修改数据库备份目录/);
   });
 
   it("查询数据库备份配置信息返回当前数据库类型与pg_dump状态", async () => {
