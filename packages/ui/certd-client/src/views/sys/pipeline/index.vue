@@ -8,6 +8,9 @@
         <a-tooltip :title="$t('certd.common.batchDelete')">
           <fs-button icon="DeleteOutlined" class="need-plus" @click="handleBatchDelete"></fs-button>
         </a-tooltip>
+        <a-tooltip title="批量清理用户数据">
+          <fs-button class="need-plus" @click="handleClearUserData">清理用户数据</fs-button>
+        </a-tooltip>
       </template>
     </fs-crud>
   </fs-page>
@@ -27,5 +30,6 @@ const context: any = {};
 const { t } = useI18n();
 const { crudBinding, crudRef, crudExpose } = useFs({ createCrudOptions, context });
 const handleBatchDelete = context.handleBatchDelete;
+const handleClearUserData = context.handleClearUserData;
 useMounted(() => crudExpose.doRefresh());
 </script>

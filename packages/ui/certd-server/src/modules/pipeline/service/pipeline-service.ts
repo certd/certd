@@ -1,10 +1,38 @@
 import { Config, Inject, Provide, Scope, ScopeEnum, sleep } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
-import { In, MoreThan, Repository } from "typeorm";
-import { AccessService, BaseService, isEnterprise, NeedSuiteException, NeedVIPException, PageReq, PermissionException, SysPublicSettings, SysSettingsService, SysSiteInfo, ValidateException } from "@certd/lib-server";
+import { And, In, MoreThan, Not, Repository } from "typeorm";
+import {
+  AccessEntity,
+  AccessService,
+  BaseService,
+  isEnterprise,
+  NeedSuiteException,
+  NeedVIPException,
+  PageReq,
+  PermissionException,
+  SysPublicSettings,
+  SysSettingsService,
+  SysSiteInfo,
+  ValidateException,
+} from "@certd/lib-server";
 import { PipelineEntity } from "../entity/pipeline.js";
 import { PipelineDetail } from "../entity/vo/pipeline-detail.js";
-import { AfterTask, Executor, IAccessService, ICnameProxyService, INotificationService, Notification, Pipeline, pluginRegistry, ResultType, RunHistory, RunnableCollection, Step, SysInfo, UserInfo } from "@certd/pipeline";
+import {
+  AfterTask,
+  Executor,
+  IAccessService,
+  ICnameProxyService,
+  INotificationService,
+  Notification,
+  Pipeline,
+  pluginRegistry,
+  ResultType,
+  RunHistory,
+  RunnableCollection,
+  Step,
+  SysInfo,
+  UserInfo,
+} from "@certd/pipeline";
 import { DbStorage } from "./db-storage.js";
 import { StorageService } from "./storage-service.js";
 import { Cron } from "../../cron/cron.js";
@@ -24,6 +52,7 @@ import { UrlService } from "./url-service.js";
 import { NotificationService } from "./notification-service.js";
 import { SecurityBanService, UserSuiteEntity, UserSuiteService } from "@certd/commercial-core";
 import { ApplyTaskInfo, CertInfoService } from "../../monitor/service/cert-info-service.js";
+import { SiteInfoService } from "../../monitor/service/site-info-service.js";
 import { TaskServiceBuilder } from "./getter/task-service-getter.js";
 import { nanoid } from "nanoid";
 import { applyRandomTimeToTriggers } from "./cron-random-time.js";
@@ -35,6 +64,10 @@ import { CertApplyStepInputPatch, updateCertApplyStepInputs } from "./pipeline-b
 import { calcNextSuiteCountUsed } from "./pipeline-suite-limit.js";
 import { CertApplyTemplateParams } from "../../cert/service/cert-apply-template-fields.js";
 import { UserSettingsService } from "../../mine/service/user-settings-service.js";
+import { SiteInfoEntity } from "../../monitor/entity/site-info.js";
+import { SiteIpEntity } from "../../monitor/entity/site-ip.js";
+import { JobHistoryEntity } from "../../monitor/entity/job-history.js";
+import { CertInfoEntity } from "../../monitor/entity/cert-info.js";
 const runningTasks: Map<string | number, Executor> = new Map();
 
 /**
@@ -92,6 +125,9 @@ export class PipelineService extends BaseService<PipelineEntity> {
 
   @Inject()
   certInfoService: CertInfoService;
+
+  @Inject()
+  siteInfoService: SiteInfoService;
 
   @Inject()
   projectService: ProjectService;
@@ -600,6 +636,85 @@ export class PipelineService extends BaseService<PipelineEntity> {
     await this.historyService.deleteByPipelineId(id);
     await this.historyLogService.deleteByPipelineId(id);
     await this.certInfoService.deleteByPipelineId(id);
+  }
+
+  async deleteUserData(req: { keepUserIds: number[]; currentUserId: number }) {
+    if (!Array.isArray(req.keepUserIds) || req.keepUserIds.some(id => !Number.isInteger(id) || id <= 0)) {
+      throw new ValidateException("保留用户ID必须为正整数");
+    }
+    if (!Number.isInteger(req.currentUserId) || req.currentUserId <= 0) {
+      throw new ValidateException("当前用户ID无效");
+    }
+
+    const protectedUserIds = Array.from(new Set([...req.keepUserIds, req.currentUserId, -1, 0]));
+    const targetUserId = And(MoreThan(0), Not(In(protectedUserIds)));
+    const activeHistories = await this.historyService.find({
+      where: {
+        userId: targetUserId,
+        status: In([ResultType.start, "running"]),
+      },
+      select: { id: true },
+    });
+    for (const history of activeHistories) {
+      await this.cancel(history.id);
+    }
+
+    const cleanup = (await this.transaction(async manager => {
+      const pipelineRepository = manager.getRepository(PipelineEntity);
+      const siteRepository = manager.getRepository(SiteInfoEntity);
+      const pipelines = await pipelineRepository.find({
+        where: { userId: targetUserId },
+        select: { id: true },
+      });
+      const pipelineIds = pipelines.map(pipeline => pipeline.id);
+      let retainedHistories: HistoryEntity[] = [];
+      if (pipelineIds.length > 0) {
+        retainedHistories = await manager.getRepository(HistoryEntity).find({
+          where: {
+            pipelineId: In(pipelineIds),
+            userId: In(protectedUserIds),
+          },
+          select: { pipelineId: true },
+        });
+      }
+      const sites = await siteRepository.find({
+        where: { userId: targetUserId },
+        select: { userId: true, projectId: true },
+      });
+
+      await manager.getRepository(HistoryLogEntity).delete({ userId: targetUserId });
+      await manager.getRepository(HistoryEntity).delete({ userId: targetUserId });
+      await manager.getRepository(JobHistoryEntity).delete({ userId: targetUserId });
+      await manager.getRepository(SiteIpEntity).delete({ userId: targetUserId });
+      await manager.getRepository(SiteInfoEntity).delete({ userId: targetUserId });
+      await manager.getRepository(CertInfoEntity).delete({ userId: targetUserId });
+      await manager.getRepository(AccessEntity).delete({ userId: targetUserId });
+      await pipelineRepository.delete({ userId: targetUserId });
+
+      return { pipelineIds, sites, retainedHistoryPipelineIds: retainedHistories.map(history => history.pipelineId) };
+    })) as { pipelineIds: number[]; sites: SiteInfoEntity[]; retainedHistoryPipelineIds: number[] };
+
+    const retainedHistoryPipelineIds = new Set(cleanup.retainedHistoryPipelineIds);
+    for (const pipelineId of cleanup.pipelineIds) {
+      const cronPrefix = `pipeline.${pipelineId}.trigger.`;
+      const taskNames = this.cron.queue.filter(task => task.name.startsWith(cronPrefix)).map(task => task.name);
+      for (const taskName of taskNames) {
+        this.cron.remove(taskName);
+      }
+      if (!retainedHistoryPipelineIds.has(pipelineId)) {
+        this.historyService.deleteFilesByPipelineId(pipelineId);
+      }
+    }
+
+    const siteScopes = new Set<string>();
+    for (const site of cleanup.sites) {
+      const key = `${site.userId}_${site.projectId || ""}`;
+      if (siteScopes.has(key)) {
+        continue;
+      }
+      siteScopes.add(key);
+      this.siteInfoService.clearSiteMonitorJob(site.userId, site.projectId);
+    }
   }
 
   async unregisterTriggers(id: number | PipelineEntity) {
@@ -1332,7 +1447,9 @@ export class PipelineService extends BaseService<PipelineEntity> {
       }
     }
     if (failed.length > 0) {
-      throw new ValidateException(`批量修改未完全成功（该操作不是数据库事务）：成功 ${succeeded.length} 条${succeeded.length ? `（${succeeded.join("、")}）` : ""}；失败 ${failed.length} 条（${failed.join("；")}）。请刷新后核对`);
+      throw new ValidateException(
+        `批量修改未完全成功（该操作不是数据库事务）：成功 ${succeeded.length} 条${succeeded.length ? `（${succeeded.join("、")}）` : ""}；失败 ${failed.length} 条（${failed.join("；")}）。请刷新后核对`
+      );
     }
     return list.length;
   }

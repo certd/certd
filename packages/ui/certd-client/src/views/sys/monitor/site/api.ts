@@ -1,6 +1,6 @@
 import { request } from "/src/api/service";
 
-const apiPrefix = "/sys/monitor/site";
+const apiPrefix = "/sys/user/monitor/site";
 
 export const sysSiteMonitorApi = {
   async GetList(query: any) {

@@ -1,10 +1,141 @@
 import assert from "node:assert/strict";
 import esmock from "esmock";
-import { executorQueue, ValidateException } from "@certd/lib-server";
+import { AccessEntity, executorQueue, ValidateException } from "@certd/lib-server";
 import { PipelineEntity } from "../entity/pipeline.js";
+import { HistoryEntity } from "../entity/history.js";
+import { HistoryLogEntity } from "../entity/history-log.js";
+import { SiteInfoEntity } from "../../monitor/entity/site-info.js";
+import { SiteIpEntity } from "../../monitor/entity/site-ip.js";
+import { JobHistoryEntity } from "../../monitor/entity/job-history.js";
+import { CertInfoEntity } from "../../monitor/entity/cert-info.js";
 import { PipelineService } from "./pipeline-service.js";
 
 describe("PipelineService", () => {
+  it("keeps selected users, the caller, enterprise data, and system data during user-data cleanup", async () => {
+    const service = new PipelineService();
+    const deleteQueries: Array<{ entity: string; where: any }> = [];
+    const cleanedPipelineFiles: number[] = [];
+    const cancelledHistoryIds: number[] = [];
+    let pipelineUserQuery: any;
+    let siteUserQuery: any;
+    let activeHistoryUserQuery: any;
+    let retainedHistoryUserQuery: any;
+    const manager = {
+      getRepository(entity: any) {
+        return {
+          async find(options: any) {
+            if (entity === PipelineEntity) {
+              pipelineUserQuery = options.where.userId;
+              return [{ id: 55 }];
+            }
+            if (entity === SiteInfoEntity) {
+              siteUserQuery = options.where.userId;
+              return [];
+            }
+            if (entity === HistoryEntity) {
+              retainedHistoryUserQuery = options.where.userId;
+              return [];
+            }
+            return [];
+          },
+          async delete(where: any) {
+            deleteQueries.push({ entity: entity.name, where });
+          },
+        };
+      },
+    };
+
+    service.transaction = async callback => await callback(manager as any);
+    service.cron = { queue: [], remove() {} } as any;
+    service.historyService = {
+      async find(options: any) {
+        activeHistoryUserQuery = options.where.userId;
+        return [{ id: 91 }];
+      },
+      deleteFilesByPipelineId(id: number) {
+        cleanedPipelineFiles.push(id);
+      },
+    } as any;
+    service.siteInfoService = {
+      clearSiteMonitorJob() {},
+    } as any;
+    service.cancel = async (historyId: number) => {
+      cancelledHistoryIds.push(historyId);
+    };
+
+    await service.deleteUserData({ keepUserIds: [22, 22, 1], currentUserId: 1 });
+
+    assert.deepEqual(cleanedPipelineFiles, [55]);
+    assert.deepEqual(cancelledHistoryIds, [91]);
+    for (const userQuery of [pipelineUserQuery, siteUserQuery, activeHistoryUserQuery, ...deleteQueries.filter(item => item.where.userId).map(item => item.where.userId)]) {
+      assert.equal(userQuery.type, "and");
+      const [positiveUserIds, excludedIds] = userQuery.value;
+      assert.equal(positiveUserIds.type, "moreThan");
+      assert.equal(positiveUserIds.value, 0);
+      assert.equal(excludedIds.type, "not");
+      assert.equal(excludedIds.child.type, "in");
+      assert.deepEqual(excludedIds.child.value, [22, 1, -1, 0]);
+    }
+    assert.equal(retainedHistoryUserQuery.type, "in");
+    assert.deepEqual(retainedHistoryUserQuery.value, [22, 1, -1, 0]);
+    const userOwnedTables = deleteQueries.filter(item => item.where.userId).map(item => item.entity);
+    assert.deepEqual(
+      Array.from(new Set(userOwnedTables)).sort(),
+      [AccessEntity, CertInfoEntity, HistoryEntity, HistoryLogEntity, JobHistoryEntity, PipelineEntity, SiteInfoEntity, SiteIpEntity].map(entity => entity.name).sort()
+    );
+  });
+
+  it("rejects invalid user ids before starting user-data cleanup", async () => {
+    const service = new PipelineService();
+    let repositoryRead = false;
+    service.repository = {
+      async find() {
+        repositoryRead = true;
+        return [];
+      },
+    } as any;
+
+    await assert.rejects(() => service.deleteUserData({ keepUserIds: [0, -1, 2.5] as any, currentUserId: 1 }), /保留用户ID/);
+    assert.equal(repositoryRead, false);
+  });
+
+  it("preserves files for a pipeline that still has a retained user history", async () => {
+    const service = new PipelineService();
+    const cleanedPipelineFiles: number[] = [];
+    const manager = {
+      getRepository(entity: any) {
+        return {
+          async find() {
+            if (entity === PipelineEntity) {
+              return [{ id: 55 }];
+            }
+            if (entity === HistoryEntity) {
+              return [{ pipelineId: 55 }];
+            }
+            return [];
+          },
+          async delete() {},
+        };
+      },
+    };
+
+    service.transaction = async callback => await callback(manager as any);
+    service.cron = { queue: [], remove() {} } as any;
+    service.historyService = {
+      async find() {
+        return [];
+      },
+      deleteFilesByPipelineId(id: number) {
+        cleanedPipelineFiles.push(id);
+      },
+    } as any;
+    service.siteInfoService = { clearSiteMonitorJob() {} } as any;
+
+    await service.deleteUserData({ keepUserIds: [22], currentUserId: 1 });
+
+    assert.deepEqual(cleanedPipelineFiles, []);
+  });
+
   it("blocks a pipeline when a matching security ban exists", async () => {
     const service = new PipelineService();
     let banQuery: any;

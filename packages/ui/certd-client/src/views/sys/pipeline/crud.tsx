@@ -7,10 +7,13 @@ import { statusUtil } from "/@/views/certd/pipeline/pipeline/utils/util.status";
 import { sysPipelineApi } from "./api";
 import { useSettingStore } from "/@/store/settings";
 import { useI18n } from "/@/locales";
+import createCrudOptionsUser from "/@/views/sys/authority/user/crud";
+import { useFormDialog } from "/@/use/use-dialog";
 
 export default function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
   const api = sysPipelineApi;
   const settingStore = useSettingStore();
+  const { openFormDialog } = useFormDialog();
   const { t } = useI18n();
   const pageRequest = async (query: UserPageQuery): Promise<UserPageRes> => {
     return await api.GetList(query);
@@ -110,6 +113,55 @@ export default function ({ crudExpose, context }: CreateCrudOptionsProps): Creat
     });
   };
   context.handleBatchDelete = handleBatchDelete;
+
+  const userDict = dict({
+    async getNodesByValues(ids: number[]) {
+      return await api.GetSimpleUserByIds(ids);
+    },
+    value: "id",
+    label: "nickName",
+  });
+
+  const handleClearUserData = async () => {
+    settingStore.checkPlus();
+    await openFormDialog({
+      title: "批量清理用户数据",
+      wrapper: {
+        width: 900,
+        okText: "确认清理",
+        okType: "danger",
+      },
+      initialForm: {
+        keepUserIds: [],
+      },
+      columns: {
+        keepUserIds: {
+          title: "保留用户",
+          type: "table-select",
+          dict: userDict,
+          form: {
+            col: { span: 24 },
+            helper: "将清理未选择用户的流水线、执行历史、授权、监控站点及 IP、证书仓库记录。当前账号、企业模式数据（userId = -1）和系统级授权（userId = 0）始终保留。",
+            component: {
+              crossPage: true,
+              multiple: true,
+              select: {
+                placeholder: "请选择要保留数据的用户",
+              },
+              createCrudOptions: createCrudOptionsUser,
+            },
+          },
+        },
+      },
+      async onSubmit(form: { keepUserIds?: number[] }) {
+        const keepUserIds = Array.from(new Set(form.keepUserIds || []));
+        await api.DeleteUserData(keepUserIds);
+        notification.success({ message: "用户数据清理完成" });
+        await crudExpose.doRefresh();
+      },
+    });
+  };
+  context.handleClearUserData = handleClearUserData;
 
   return {
     crudOptions: {

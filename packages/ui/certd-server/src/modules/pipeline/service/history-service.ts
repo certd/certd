@@ -268,6 +268,13 @@ export class HistoryService extends BaseService<HistoryEntity> {
       pipelineId: id,
     });
 
+    this.deleteFilesByPipelineId(id);
+  }
+
+  deleteFilesByPipelineId(id: number) {
+    if (id == null) {
+      return;
+    }
     try {
       const fileStore = new FileStore({
         rootDir: this.certdConfig.fileRootDir,
