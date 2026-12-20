@@ -15,14 +15,16 @@ export class SysDbBackupController extends BaseController {
   }
 
   private assertRestoreStepUp(verifyToken: string | undefined, action: string) {
-    const tokenUserId = verifyToken ? securityCache.get(`secret_access_2fa:${verifyToken}`) : undefined;
-    const issuedAt = verifyToken ? securityCache.get(`secret_access_2fa_ts:${verifyToken}`) : undefined;
-    const fresh = typeof issuedAt === "number" && Date.now() - issuedAt <= 10 * 1000;
-    if (!verifyToken || tokenUserId !== this.getUserId() || !fresh) {
+    if (!verifyToken) {
       throw new PermissionException(`为保障安全，${action}前请重新完成 2FA 或 Passkey 验证，并在验证后 10 秒内提交操作`);
     }
-    securityCache.delete(`secret_access_2fa:${verifyToken}`);
-    securityCache.delete(`secret_access_2fa_ts:${verifyToken}`);
+    // 原子 take：并发请求只有一个能取得令牌，避免一次性令牌被并发重放
+    const tokenUserId = securityCache.take(`secret_access_2fa:${verifyToken}`);
+    const issuedAt = securityCache.take(`secret_access_2fa_ts:${verifyToken}`);
+    const fresh = typeof issuedAt === "number" && Date.now() - issuedAt <= 10 * 1000;
+    if (tokenUserId !== this.getUserId() || !fresh) {
+      throw new PermissionException(`为保障安全，${action}前请重新完成 2FA 或 Passkey 验证，并在验证后 10 秒内提交操作`);
+    }
   }
 
   @Post("/list", { description: "sys:settings:view", summary: "查询数据库备份文件列表" })

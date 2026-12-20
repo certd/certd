@@ -95,16 +95,16 @@ function isNeedZipPasswordError(error: unknown) {
 async function verifyZipWithOptionalPassword(zipPath: string, password: string | undefined) {
   try {
     const manifest = await verifyBackupZip(zipPath);
-    return { needPassword: false as const, manifest };
+    return { needPassword: false as const, encrypted: false, manifest };
   } catch (e) {
     if (!isNeedZipPasswordError(e)) {
       throw e;
     }
     if (!password) {
-      return { needPassword: true as const, manifest: null };
+      return { needPassword: true as const, encrypted: true, manifest: null };
     }
     const manifest = await verifyBackupZip(zipPath, { password });
-    return { needPassword: false as const, manifest };
+    return { needPassword: false as const, encrypted: true, manifest };
   }
 }
 
@@ -147,7 +147,7 @@ export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise
   return {
     zipPath: opts.filePath,
     password: opts.password,
-    encryption: opts.password ? "password" : "plain",
+    encryption: zipResult.encrypted ? "password" : "plain",
     manifest: zipResult.manifest,
   };
 }
@@ -380,8 +380,15 @@ export async function restoreDatabaseFromBackup(opts: {
     if (!databaseFile) {
       throw new Error("备份包中未找到数据库导出文件");
     }
+    const manifestFile = opened.manifest.files.find(file => file.name === databaseFile);
+    if (!manifestFile) {
+      throw new Error("备份清单中缺少数据库导出文件信息");
+    }
     const dumpPath = path.join(tempDir, `restore_${opened.manifest.database_type === "sqlite" ? "db.sqlite" : "dump.sql"}`);
-    await extractBackupZipEntryToFile(opened.zipPath, databaseFile, dumpPath, { password: opened.password });
+    const extracted = await extractBackupZipEntryToFile(opened.zipPath, databaseFile, dumpPath, { password: opened.password });
+    if (extracted.size !== manifestFile.size || extracted.sha256 !== manifestFile.sha256) {
+      throw new Error("数据库导出文件校验失败，备份包可能已损坏或被篡改");
+    }
     if (opts.config.type === "sqlite") {
       await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
     } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {

@@ -217,6 +217,7 @@ const { openStepUp } = useStepUp();
 
 const DIR_STORAGE_KEY = "certd_db_backup_dir";
 const backupDir = ref(localStorage.getItem(DIR_STORAGE_KEY) || "certd_backup");
+const activeDir = ref(backupDir.value);
 const resolvedDir = ref("");
 const loading = ref(false);
 const files = ref<api.DbBackupFileItem[]>([]);
@@ -224,10 +225,10 @@ const files = ref<api.DbBackupFileItem[]>([]);
 async function loadFiles() {
   loading.value = true;
   try {
-    const res = await api.ListDbBackupFiles(backupDir.value);
+    const res = await api.ListDbBackupFiles(activeDir.value);
     resolvedDir.value = res?.resolvedDir || res?.dir || "";
     files.value = res?.files || [];
-    localStorage.setItem(DIR_STORAGE_KEY, backupDir.value);
+    localStorage.setItem(DIR_STORAGE_KEY, activeDir.value);
   } catch (e: any) {
     notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.listFailed") });
   } finally {
@@ -236,6 +237,8 @@ async function loadFiles() {
 }
 
 function onApplyDir() {
+  activeDir.value = String(backupDir.value || "").trim() || "certd_backup";
+  backupDir.value = activeDir.value;
   loadFiles();
 }
 
@@ -332,7 +335,7 @@ async function submitBackup() {
   backupRunning.value = true;
   try {
     const res = await api.RunDbBackup({
-      dir: backupDir.value,
+      dir: activeDir.value,
       filePrefix: backupForm.filePrefix,
       withUpload: backupForm.withUpload,
       backupPassword: backupForm.backupPassword || undefined,
@@ -471,7 +474,7 @@ async function runPreview() {
   restoreLoading.value = true;
   try {
     const res = await api.PreviewDbBackup({
-      dir: backupDir.value,
+      dir: activeDir.value,
       filename: restoreFile.value.name,
       password: restoreCreds.password || undefined,
       privateKey: restoreCreds.privateKey || undefined,
@@ -501,7 +504,7 @@ async function confirmRestore() {
     try {
       const verifyToken = getSecretAccessToken();
       const res = await api.RestoreDbBackup({
-        dir: backupDir.value,
+        dir: activeDir.value,
         filename,
         password: restoreCreds.password || undefined,
         privateKey: restoreCreds.privateKey || undefined,
@@ -598,7 +601,7 @@ onMounted(async () => {
 
   .db-backup-card-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
     gap: 12px;
   }
 
@@ -775,6 +778,25 @@ onMounted(async () => {
     justify-content: flex-end;
     gap: 8px;
     margin-top: 16px;
+  }
+}
+
+@media (max-width: 720px) {
+  .sys-settings-db-backup {
+    .db-backup-card-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .db-backup-dir-box {
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .db-backup-dir-input {
+      max-width: none;
+      flex: 1;
+      min-width: 180px;
+    }
   }
 }
 

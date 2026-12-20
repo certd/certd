@@ -69,6 +69,11 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(calls[0].password, "zip-pass");
     assert.equal(securityCache.get("secret_access_2fa:fresh-token"), undefined);
     assert.equal(securityCache.get("secret_access_2fa_ts:fresh-token"), undefined);
+    await assert.rejects(
+      () => controller.restore({ dir: "certd_backup", filename: "backup.zip", password: "zip-pass", verifyToken: "fresh-token" }),
+      /请重新完成 2FA 或 Passkey 验证/
+    );
+    assert.equal(calls.length, 1);
   });
 
   it("手动备份接口透传白名单参数并记录审计", async () => {
