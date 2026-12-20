@@ -1,5 +1,6 @@
 import parser from "cron-parser";
 import { ILogger, logger } from "@certd/basic";
+import { beginRestoreBackgroundTask, isRestoreMaintenanceActive } from "../db/backup/maintenance.js";
 
 export type CronTaskReq = {
   /**
@@ -66,9 +67,18 @@ export class Cron {
       const now = new Date().getTime();
       for (const task of this.queue) {
         if (task.nextTime <= now) {
-          task.job().catch(e => {
-            this.logger.error(`job execute error : [${task.name}]`, e);
-          });
+          if (isRestoreMaintenanceActive()) {
+            this.logger.warn(`[cron] 数据库恢复维护中，跳过执行：${task.name}`);
+            task.genNextTime();
+            continue;
+          }
+          const release = beginRestoreBackgroundTask();
+          task
+            .job()
+            .catch(e => {
+              this.logger.error(`job execute error : [${task.name}]`, e);
+            })
+            .finally(release);
           task.genNextTime();
         }
       }
@@ -78,9 +88,17 @@ export class Cron {
   register(req: CronTaskReq) {
     if (!req.cron) {
       this.logger.info(`[cron] register once : [${req.name}]`);
-      req.job().catch(e => {
-        this.logger.error(`job execute error : [${req.name}]`, e);
-      });
+      if (isRestoreMaintenanceActive()) {
+        this.logger.warn(`[cron] 数据库恢复维护中，跳过单次任务：${req.name}`);
+        return;
+      }
+      const release = beginRestoreBackgroundTask();
+      req
+        .job()
+        .catch(e => {
+          this.logger.error(`job execute error : [${req.name}]`, e);
+        })
+        .finally(release);
       return;
     }
     this.logger.info(`[cron] register cron : [${req.name}] ,${req.cron}`);

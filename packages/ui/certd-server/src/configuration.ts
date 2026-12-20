@@ -10,6 +10,7 @@ import * as cron from "./modules/cron/index.js";
 import * as flyway from "@certd/midway-flyway-js";
 import cors from "@koa/cors";
 import { GlobalExceptionMiddleware } from "./middleware/global-exception.js";
+import { RestoreMaintenanceMiddleware } from "./middleware/restore-maintenance.js";
 import { PreviewMiddleware } from "./middleware/preview.js";
 import { AuthorityMiddleware } from "./middleware/authority.js";
 import { AcmeAccessMiddleware } from "./middleware/acme-access.js";
@@ -111,6 +112,8 @@ export class MainConfiguration {
     this.app.useMiddleware([
       //统一异常处理
       GlobalExceptionMiddleware,
+      //数据库恢复维护态拦截
+      RestoreMaintenanceMiddleware,
       //站点隐藏
       HiddenMiddleware,
       //预览模式限制修改id<1000的数据

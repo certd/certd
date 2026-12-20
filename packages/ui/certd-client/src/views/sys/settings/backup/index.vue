@@ -1298,7 +1298,7 @@ onMounted(async () => {
 
   .db-backup-crud-wrap .fs-row-handle {
     flex-wrap: nowrap;
-    justify-content: center;
+    justify-content: flex-start;
   }
 
   .db-backup-crud-wrap .fs-row-handle > *:last-child {

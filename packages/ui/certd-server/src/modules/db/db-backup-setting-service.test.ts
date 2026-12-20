@@ -780,15 +780,67 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
         signingKey: key,
         logger,
       });
-      const missingDataDir = path.join(tempDir, "missing-data-dir");
+      const dataDir = path.join(tempDir, "data");
+      await fs.promises.mkdir(path.join(dataDir, "upload"), { recursive: true });
+      await fs.promises.writeFile(path.join(dataDir, "upload", "keep.txt"), "keep");
       const service = new DbBackupSettingService();
       (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
       (service as any).signingService = signingService;
-      service.dataDir = missingDataDir;
+      service.dataDir = dataDir;
       setServiceBackupDir(service, backupDir);
-      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "preflight.zip", overwriteUploads: true }), /数据目录不存在/);
+      const originalStatfs = fs.promises.statfs;
+      (fs.promises as any).statfs = async () => ({ bavail: 0, bfree: 0, bsize: 4096 });
+      try {
+        await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "preflight.zip", overwriteUploads: true }), /磁盘空间不足/);
+      } finally {
+        (fs.promises as any).statfs = originalStatfs;
+      }
       assert.equal(await fs.promises.readFile(currentDb, "utf8"), "before-preflight-database");
-      assert.equal(fs.existsSync(missingDataDir), false);
+      assert.equal(await fs.promises.readFile(path.join(dataDir, "upload", "keep.txt"), "utf8"), "keep");
+      assert.equal((await fs.promises.readdir(dataDir)).some(name => name.startsWith(".certd-restore-probe")), false);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("覆盖恢复时拒绝上传目录中的符号链接且不修改数据库", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-upload-symlink-test-"));
+    try {
+      const currentDb = path.join(tempDir, "current.sqlite");
+      await fs.promises.writeFile(currentDb, "before-symlink-restore");
+      const dataDir = path.join(tempDir, "data");
+      const currentUpload = path.join(dataDir, "upload");
+      await fs.promises.mkdir(currentUpload, { recursive: true });
+      const outsideDir = path.join(tempDir, "outside");
+      await fs.promises.mkdir(outsideDir, { recursive: true });
+      await fs.promises.symlink(outsideDir, path.join(currentUpload, "linked-dir"));
+      const sourceUpload = path.join(tempDir, "source-upload");
+      await fs.promises.mkdir(sourceUpload, { recursive: true });
+      await fs.promises.writeFile(path.join(sourceUpload, "a.txt"), "new");
+      const dumpPath = path.join(tempDir, "dump.sqlite");
+      await fs.promises.writeFile(dumpPath, "dummy-dump");
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      const { signingService } = createTestSigningService();
+      const key = await signingService.ensureSigningKey();
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "dump.sqlite",
+        dbType: "sqlite",
+        outputZipPath: path.join(backupDir, "symlink.zip"),
+        uploadDir: sourceUpload,
+        withUpload: true,
+        signingKey: key,
+        logger,
+      });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = signingService;
+      service.dataDir = dataDir;
+      setServiceBackupDir(service, backupDir);
+      await assert.rejects(() => service.restoreBackup({ dir: backupDir, filename: "symlink.zip", overwriteUploads: true }), /符号链接/);
+      assert.equal(await fs.promises.readFile(currentDb, "utf8"), "before-symlink-restore");
+      assert.equal((await fs.promises.lstat(path.join(currentUpload, "linked-dir"))).isSymbolicLink(), true);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

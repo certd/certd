@@ -708,7 +708,8 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
     if (isPgWordToken(tokens[index], "session") || isPgWordToken(tokens[index], "local")) {
       index++;
     }
-    const target = tokens[index]?.type === "word" ? tokens[index].value : "";
+    const targetToken = tokens[index];
+    const target = targetToken?.type === "word" || targetToken?.type === "ident" ? targetToken.value : "";
     if (target === "authorization") {
       throwUnsafePgSql("SET AUTHORIZATION");
     }
@@ -721,6 +722,13 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
       if (!["on", "true", "1", "yes", "y"].includes(value || "")) {
         throwUnsafePgSql("SET standard_conforming_strings关闭");
       }
+    }
+  }
+  if (firstWord === "reset") {
+    const targetToken = tokens.find((token, index) => index > 0 && (token.type === "word" || token.type === "ident"));
+    const target = targetToken?.value || "";
+    if (target === "all" || target === "standard_conforming_strings") {
+      throwUnsafePgSql("RESET standard_conforming_strings或ALL");
     }
   }
 
@@ -1177,8 +1185,7 @@ async function copyUploadDirectoryForStaging(sourceDir: string, destDir: string)
     const destPath = path.join(destDir, entry.name);
     const stat = await fs.promises.lstat(sourcePath);
     if (stat.isSymbolicLink()) {
-      const target = await fs.promises.readlink(sourcePath);
-      await fs.promises.symlink(target, destPath);
+      throw new Error(`当前上传文件目录包含符号链接，已拒绝覆盖恢复：${entry.name}`);
     } else if (stat.isDirectory()) {
       await copyUploadDirectoryForStaging(sourcePath, destPath);
     } else if (stat.isFile()) {
@@ -1297,10 +1304,15 @@ export async function restoreDatabaseFromBackup(opts: {
     const uploadBytes = uploadEntries.reduce((sum, file) => sum + Math.max(0, Number(file.size || 0)), 0);
     const restoreDataDir = path.resolve(opts.dataDir || path.resolve("data"));
     const overwriteUploads = opts.overwriteUploads === true;
-    const existingUploadBytes = uploadEntries.length > 0 && overwriteUploads ? await getLocalPathSize(path.join(restoreDataDir, "upload")) : 0;
     if (uploadEntries.length > 0) {
+      try {
+        await fs.promises.mkdir(restoreDataDir, { recursive: true });
+      } catch (e: any) {
+        throw new Error(`数据目录不可用：${restoreDataDir}（${e?.message || e}）`);
+      }
       await probeWritableDirectory(restoreDataDir, "数据目录");
     }
+    const existingUploadBytes = uploadEntries.length > 0 && overwriteUploads ? await getLocalPathSize(path.join(restoreDataDir, "upload")) : 0;
     await assertDirectorySpace(tempDir, "恢复临时目录", dumpBytes + uploadBytes);
     if (opts.config.type === "sqlite") {
       await assertDirectorySpace(path.dirname(path.resolve(String(opts.config.database || ""))), "SQLite数据库目录", dumpBytes);

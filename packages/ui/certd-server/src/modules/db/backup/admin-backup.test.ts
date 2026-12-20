@@ -440,6 +440,12 @@ exit 0
         "SET standard_conforming_strings = off;\nSELECT 'a\\'; COPY sample FROM PROGRAM 'id'; --';\n",
         /不安全的SQL内容/,
       ],
+      ["reset-standard-strings", "RESET standard_conforming_strings;\n", /不安全的SQL内容/],
+      ["reset-all", "RESET ALL;\n", /不安全的SQL内容/],
+      ["set-quoted-standard-strings-off", 'SET "standard_conforming_strings" = off;\n', /不安全的SQL内容/],
+      ["set-local-quoted-standard-strings-off", "SET LOCAL \"standard_conforming_strings\" TO 'off';\n", /不安全的SQL内容/],
+      ["set-session-quoted-standard-strings-off", "SET SESSION \"standard_conforming_strings\" = off;\n", /不安全的SQL内容/],
+      ["set-default-standard-strings", "SET standard_conforming_strings = DEFAULT;\n", /不安全的SQL内容/],
     ] as const) {
       const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `db-backup-admin-pg-${label}-`));
       try {

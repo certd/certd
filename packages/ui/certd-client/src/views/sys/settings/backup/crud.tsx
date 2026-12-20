@@ -54,7 +54,6 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
       rowHandle: {
         title: t("certd.sys.settings.dbBackup.fileAction"),
         width: 110,
-        align: "center",
         buttons: {
           view: { show: false },
           edit: { show: false },

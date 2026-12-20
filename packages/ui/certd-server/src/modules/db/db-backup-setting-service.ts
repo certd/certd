@@ -4,6 +4,7 @@ import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { cache, logger } from "@certd/basic";
 import { BaseSettings, EncryptService, SysSettingsService } from "@certd/lib-server";
 import { DbAdapter } from "./index.js";
+import { enterRestoreMaintenance, leaveRestoreMaintenance } from "./backup/maintenance.js";
 import {
   DEFAULT_BACKUP_DIR,
   DEFAULT_FILE_PREFIX,
@@ -394,6 +395,15 @@ export class DbBackupSettingService {
   }
 
   async restoreBackup(req: DbBackupRestoreRequest) {
+    await enterRestoreMaintenance();
+    try {
+      return await this.restoreBackupInternal(req);
+    } finally {
+      leaveRestoreMaintenance();
+    }
+  }
+
+  private async restoreBackupInternal(req: DbBackupRestoreRequest) {
     const config = this.getDbBackupConfig();
     const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
