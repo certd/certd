@@ -849,10 +849,18 @@ async function confirmRestore() {
         acceptInstanceMismatchRisk: acceptInstanceMismatchRisk.value === true,
         verifyToken,
       });
-      notification.success({
-        message: res?.message || t("certd.sys.settings.dbBackup.restoreSuccess"),
-        duration: 8,
-      });
+      const hasInstanceRisk = res?.instanceCheck?.requiresConfirmation === true || res?.preRestoreBackupRecoverable === false;
+      if (hasInstanceRisk) {
+        notification.warning({
+          message: res?.message || t("certd.sys.settings.dbBackup.restoreSuccess"),
+          duration: 15,
+        });
+      } else {
+        notification.success({
+          message: res?.message || t("certd.sys.settings.dbBackup.restoreSuccess"),
+          duration: 8,
+        });
+      }
       closeRestoreModal();
       await loadFiles();
     } catch (e: any) {

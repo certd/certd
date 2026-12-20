@@ -371,13 +371,17 @@ export default {
     restoreSuccess: "数据库恢复已完成，请重启 Certd 服务",
     restoreStepUpTitle: "恢复数据库验证",
     restoreStepUpDesc: "恢复数据库是高风险操作，将覆盖当前数据。请完成 2FA 或 Passkey 验证",
-    restoreStepUpMismatchDesc: "恢复数据库是高风险操作，且备份实例身份/密钥与当前实例不一致或无法确认，恢复前自动备份可能因当前实例密钥被覆盖而无法解密。请确认已知晓风险后完成 2FA 或 Passkey 验证",
+    restoreStepUpMismatchDesc:
+      "恢复数据库是高风险操作，且备份实例身份/密钥与当前实例不一致或无法确认。当前实例原有的系统加密密钥可能被备份数据库覆盖，恢复前自动备份可能无法再由当前数据库中的密钥解密。请确认已提前保存当前实例完整数据库、系统加密密钥和必要密钥材料后完成 2FA 或 Passkey 验证",
     instanceCheckDifferentTitle: "备份来自其他 Certd 实例",
-    instanceCheckDifferentDesc: "该备份的 instance_id 与当前实例不一致。恢复会覆盖当前数据库并替换当前实例签名密钥，恢复前自动生成的加密备份可能无法再次解密，请确认已妥善保存必要数据并知晓风险后再继续。",
+    instanceCheckDifferentDesc:
+      "该备份的 instance_id 与当前实例不一致。当前实例原有的系统加密密钥可能被源实例数据库覆盖。恢复成功后，本次生成的恢复前自动备份可能无法再由当前数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。",
     instanceCheckKeyChangedTitle: "同实例但签名密钥已变化",
-    instanceCheckKeyChangedDesc: "该备份的 instance_id 与当前实例一致，但签名密钥指纹不同。恢复可能替换当前实例签名密钥，导致恢复前自动生成的加密备份无法再次解密，请确认风险后再继续。",
+    instanceCheckKeyChangedDesc:
+      "该备份的 instance_id 与当前实例一致，但签名密钥指纹不同。当前实例原有的系统加密密钥可能被备份数据库覆盖。恢复成功后，本次生成的恢复前自动备份可能无法再由当前数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。",
     instanceCheckUnknownTitle: "无法确认备份来源或当前实例身份",
-    instanceCheckUnknownDesc: "当前实例尚未生成签名密钥，或旧备份缺少 instance_id/key_id 信息，无法确认备份与当前实例是否一致。继续恢复存在恢复前自动备份无法解密的风险，请确认后再继续。",
+    instanceCheckUnknownDesc:
+      "当前实例尚未生成签名密钥，或旧备份缺少 instance_id/key_id 信息，无法确认备份与当前实例是否一致。当前实例原有的系统加密密钥可能被备份数据库覆盖，恢复前自动备份可能无法再由当前数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。",
     acceptInstanceMismatchRisk: "我已了解实例不一致/身份未知风险，仍要确认继续恢复",
     encryptionKey: "RSA密钥加密",
     encryptionPassword: "ZIP密码加密",

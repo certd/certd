@@ -455,9 +455,22 @@ export class DbBackupSettingService {
       }
       throw e;
     }
+    const instanceCheck = result.instanceCheck;
+    const recoverableAfterRestore = instanceCheck?.status === "same";
+    let preRestoreBackupWarning: string | undefined;
+    if (preRestoreBackup && !recoverableAfterRestore) {
+      preRestoreBackupWarning = `备份实例身份与当前实例不一致（${instanceCheck?.status || "unknown"}），当前实例原有的系统加密密钥可能已被源实例数据库覆盖，本次恢复前自动备份可能无法再由恢复后的数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。`;
+      logger.warn(`[db-backup] 恢复成功但备份实例身份不一致：${preRestoreBackupWarning} 恢复前备份：${preRestoreBackup.filename}`);
+    }
     return {
       ...result,
-      preRestoreBackup,
+      preRestoreBackup: preRestoreBackup
+        ? {
+            ...preRestoreBackup,
+            recoverableAfterRestore,
+            warning: preRestoreBackupWarning,
+          }
+        : null,
     };
   }
 

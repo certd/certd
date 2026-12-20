@@ -127,6 +127,39 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(calls.length, 1);
   });
 
+  it("跨实例恢复成功时响应和审计明确提示恢复前备份可能无法独立解密", async () => {
+    const { controller } = createController();
+    const audit: any[] = [];
+    controller.auditLog = async (bean: any) => audit.push(bean);
+    controller.service.restoreBackup = async () => ({
+      manifest: { database_type: "sqlite" },
+      databaseFile: "dump.sqlite",
+      encryption: "none",
+      signature: { status: "valid", verified: true },
+      instanceCheck: { status: "different", requiresConfirmation: true, currentInstanceId: "inst-b", backupInstanceId: "inst-a" },
+      preRestoreBackup: {
+        filename: "Certd_db_backup_prerestore_test-encrypt.zip.enc",
+        path: "/tmp/pre.zip.enc",
+        encryption: "key",
+        recoverableAfterRestore: false,
+        warning: "跨实例恢复后恢复前备份可能无法独立解密",
+      },
+    });
+    issueToken("cross-instance-token", 7);
+    const res = await controller.restore({
+      dir: "certd_backup",
+      filename: "from-a.zip",
+      verifyToken: "cross-instance-token",
+      acceptInstanceMismatchRisk: true,
+    });
+    assert.equal(res.data.instanceCheck.status, "different");
+    assert.equal(res.data.preRestoreBackupRecoverable, false);
+    assert.match(res.data.message, /系统加密密钥可能已被源实例数据库覆盖/);
+    assert.match(res.data.message, /可能无法再由恢复后的数据库中的密钥解密/);
+    assert.match(audit[0].content, /实例身份:different/);
+    assert.match(audit[0].content, /跨实例恢复/);
+  });
+
   it("恢复接口透传显式实例不一致风险确认参数", async () => {
     const { controller, calls } = createController();
     issueToken("risk-token", 7);

@@ -11,6 +11,7 @@ import {
   DbBackupSigningService,
   buildBackupSigningKeyFromPrivate,
   canonicalizeManifestForSigning,
+  createBackupArchive,
   checkBackupInstanceIdentity,
   listLocalBackupFiles,
   restoreDatabaseFromBackup,
@@ -126,6 +127,8 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       assert.equal(result.instanceCheck.status, "same");
       assert.equal(result.instanceCheck.requiresConfirmation, false);
       assert.ok(result.preRestoreBackup);
+      assert.equal(result.preRestoreBackup.recoverableAfterRestore, true);
+      assert.equal(result.preRestoreBackup.warning, undefined);
       assert.match(result.preRestoreBackup.filename, /^Certd_db_backup_prerestore_.*-encrypt\.zip\.enc$/);
       assert.equal(result.preRestoreBackup.encryption, "key");
       assert.equal(result.signature.status, "valid");
@@ -326,6 +329,10 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       const restored: any = await serviceB.restoreBackup({ dir: backupDir, filename: sourceBackup.filename, acceptInstanceMismatchRisk: true });
       assert.equal(restored.signature.status, "valid");
       assert.equal(restored.instanceCheck.status, "different");
+      assert.ok(restored.preRestoreBackup);
+      assert.equal(restored.preRestoreBackup.recoverableAfterRestore, false);
+      assert.match(restored.preRestoreBackup.warning, /系统加密密钥可能已被源实例数据库覆盖/);
+      assert.match(restored.preRestoreBackup.warning, /可能无法再由恢复后的数据库中的密钥解密/);
       assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "from-instance-a");
 
       const removed = await serviceB.deleteTrustedSigningKey({ keyId: signingKeyA.keyId });
@@ -418,6 +425,52 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       const restored: any = await service.restoreBackup({ dir: backupDir, filename: sourceBackup.filename, acceptInstanceMismatchRisk: true });
       assert.equal(restored.instanceCheck.status, "key_changed");
       assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "rotated-key-backup");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("跨实例恢复失败时当前请求仍可使用内存私钥回滚恢复前备份", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-cross-fail-rollback-test-"));
+    try {
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const backupDir = path.join(tempDir, "backups");
+      createSqliteDb(currentDb, "instance-b-before");
+      const { signingService } = createTestSigningService();
+      const keyB = await signingService.ensureSigningKey();
+      const otherSigning = createTestSigningService().signingService;
+      const keyA = await otherSigning.ensureSigningKey();
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      const invalidDump = path.join(tempDir, "invalid.sqlite");
+      await fs.promises.writeFile(invalidDump, "this is not a sqlite database");
+      const badBackupPath = path.join(backupDir, "bad-cross-instance.zip");
+      await createBackupArchive({
+        dumpPath: invalidDump,
+        dumpFilename: "dump.sqlite",
+        dbType: "sqlite",
+        outputZipPath: badBackupPath,
+        withUpload: false,
+        signingKey: keyA,
+        logger,
+      });
+      const service = new DbBackupSettingService();
+      (service as any).dbAdapter = { getBackupConfig: () => ({ type: "sqlite", database: currentDb }) };
+      (service as any).signingService = signingService;
+      service.dataDir = path.join(tempDir, "data");
+      await service.importTrustedSigningKey({ publicKey: keyA.publicKeyPem, remark: "A" });
+      let error: any;
+      try {
+        await service.restoreBackup({ dir: backupDir, filename: "bad-cross-instance.zip", acceptInstanceMismatchRisk: true });
+      } catch (e) {
+        error = e;
+      }
+      assert.ok(error);
+      assert.match(String(error.message), /SQLite备份文件格式无效/);
+      assert.equal(String(error.message).includes("自动回滚失败"), false);
+      assert.equal(querySqlite(currentDb, "SELECT val FROM sample WHERE id=1"), "instance-b-before");
+      const files = await fs.promises.readdir(backupDir);
+      assert.ok(files.some(name => /^Certd_db_backup_prerestore_.*-encrypt\.zip\.enc$/.test(name)), "跨实例恢复失败后应保留恢复前自动备份");
+      assert.equal(keyB.keyId, (await signingService.loadExistingSigningKey())?.keyId);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
