@@ -62,6 +62,23 @@ export async function resolvePgDumpExecutable(configuredPath?: string): Promise<
   return "pg_dump";
 }
 
+export async function detectPgDumpAvailable(): Promise<boolean> {
+  try {
+    const cmd = await resolvePgDumpExecutable();
+    await runProcess({
+      cmd,
+      args: ["--version"],
+      env: buildIsolatedEnv(),
+      logger: { info() {}, warn() {}, error() {} } as any,
+      captureStdout: true,
+      timeoutMs: 5000,
+    });
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 export async function resolvePsqlExecutable(pgDumpPath?: string) {
   try {
     const pgDump = await resolvePgDumpExecutable(pgDumpPath);

@@ -33,23 +33,31 @@ export class SysDbBackupController extends BaseController {
     return this.ok(await this.service.listFiles({ dir: body?.dir }));
   }
 
+  @Post("/info", { description: "sys:settings:view", summary: "查询当前数据库备份配置信息" })
+  async info() {
+    return this.ok(await this.service.getBackupInfo());
+  }
+
   @Post("/run", { description: "sys:settings:edit", summary: "手动执行数据库备份" })
   async run(@Body(ALL) body: any) {
     const backupPassword = String(body?.backupPassword || "");
     const backupKey = String(body?.backupKey || "").trim();
+    if (body?.allowMysqlEngineCheckFailure === true) {
+      throw new ValidateException("手动备份不允许跳过MySQL一致性检查");
+    }
+    if (body?.retainDays != null && body?.retainDays !== "" && Number(body?.retainDays) !== 0) {
+      throw new ValidateException("手动备份不支持设置保留天数");
+    }
     if (!backupPassword && !backupKey && body?.allowPlaintext !== true) {
       throw new ValidateException("当前未配置ZIP密码或RSA公钥，将生成未加密备份；请配置加密或显式确认允许明文备份");
     }
-    this.assertStepUp(body?.verifyToken, "手动执行数据库备份");
     const res = await this.service.runBackup({
       dir: body?.dir,
       filePrefix: body?.filePrefix,
       withUpload: body?.withUpload,
       backupPassword,
       backupKey,
-      retainDays: body?.retainDays,
       pgDumpPath: body?.pgDumpPath,
-      allowMysqlEngineCheckFailure: body?.allowMysqlEngineCheckFailure === true,
     });
     await this.auditLog({ content: `手动执行数据库备份：${res.filename}（加密:${res.encryption}）` });
     return this.ok(res);
@@ -110,6 +118,7 @@ export class SysDbBackupController extends BaseController {
 
   @Post("/download", { description: "sys:settings:view", summary: "下载数据库备份文件" })
   async download(@Body(ALL) body: any) {
+    this.assertStepUp(body?.verifyToken, "下载数据库备份文件");
     const file = await this.service.prepareBackupDownload({ dir: body?.dir, filename: body?.filename });
     await this.auditLog({ content: `下载数据库备份文件：${file.filename}（加密:${file.encryption}）` });
     this.ctx.attachment(file.filename);

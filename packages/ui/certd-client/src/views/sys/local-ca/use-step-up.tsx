@@ -1,17 +1,19 @@
-import { Alert, Input, Modal, notification } from "ant-design-vue";
+import { Alert, notification } from "ant-design-vue";
 import { ref } from "vue";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
+import { useFormDialog } from "/@/use/use-dialog";
 import { useI18n } from "/src/locales";
 import { createAccessApi } from "/@/views/certd/access/api";
 import { buildPasskeyAuthenticationPublicKey, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 
 /**
- * 高危操作二次验证（TOTP 动态码 / Passkey），本地CA各页签共享。
+ * 高危操作二次验证（TOTP 动态验证码 / Passkey），使用公共表单弹窗样式。
  * 验证通过后执行 action 并签发 secret_access token；取消返回 false，不替换原表单对话框。
  */
 export function useStepUp() {
   const { t } = useI18n();
   const secretAccessApi = createAccessApi("user");
+  const { openFormDialog } = useFormDialog();
   let passkeyAbort: AbortController | null = null;
 
   function translatePasskeyError(e: any): string {
@@ -34,11 +36,9 @@ export function useStepUp() {
       await action();
       return true;
     }
-    // 使用Ant Modal叠加弹窗，不替换原表单对话框，取消后可继续编辑原表单
     return await new Promise<boolean>(resolve => {
       let settled = false;
-      const modalRef: { value: any } = { value: null };
-      const code = { value: "" };
+      let closeDialog: (() => void) | null = null;
       const passkeyLoading = ref(false);
       const finish = (ok: boolean) => {
         if (settled) {
@@ -46,7 +46,7 @@ export function useStepUp() {
         }
         settled = true;
         passkeyAbort?.abort();
-        modalRef.value?.destroy();
+        closeDialog?.();
         onClosed?.();
         resolve(ok);
       };
@@ -73,56 +73,84 @@ export function useStepUp() {
         await secretAccessApi.VerifyPasskeySecretAccess(serializePasskeyAuthenticationCredential(credential), options.challenge);
         await runAction();
       };
-      modalRef.value = Modal.confirm({
+      const handlePasskey = async () => {
+        passkeyLoading.value = true;
+        try {
+          await verifyPasskey();
+        } catch (e: any) {
+          notification.error({ message: e?.message || t("certd.localCa.passkeyFailed") });
+        } finally {
+          passkeyLoading.value = false;
+        }
+      };
+      const dialogPromise = openFormDialog({
         title,
-        icon: null,
-        width: 440,
         zIndex: 2000,
-        okText: t("certd.localCa.verifyAndContinue"),
-        cancelText: t("certd.common.cancel"),
-        content: () => (
-          <div>
-            <Alert type="warning" showIcon message={warning} class="mb-4" />
-            <div class="mb-2">{t("certd.localCa.dynamicCode")}</div>
-            <Input
-              size="large"
-              placeholder={t("certd.localCa.dynamicCodePlaceholder")}
-              onChange={(e: any) => {
-                code.value = e?.target?.value || "";
-              }}
-            />
-            <PasskeyVerifyButton
-              loading={passkeyLoading.value}
-              onClick={async () => {
-                passkeyLoading.value = true;
-                try {
-                  await verifyPasskey();
-                } catch (e: any) {
-                  notification.error({ message: e?.message || t("certd.localCa.passkeyFailed") });
-                } finally {
-                  passkeyLoading.value = false;
-                }
-              }}
-            />
-          </div>
-        ),
-        async onOk() {
-          if (!code.value) {
-            notification.warning({ message: t("certd.localCa.dynamicCodeRequired") });
-            throw new Error(t("certd.localCa.dynamicCodeRequired"));
-          }
+        body: () => <Alert type="warning" showIcon message={warning} class="mb-4" />,
+        wrapper: {
+          width: 420,
+          slots: {
+            "form-body-bottom": () => <PasskeyVerifyButton loading={passkeyLoading.value} onClick={handlePasskey} />,
+          },
+          onClosed() {
+            if (!settled) {
+              settled = true;
+              passkeyAbort?.abort();
+              onClosed?.();
+              resolve(false);
+            }
+          },
+        },
+        initialForm: { verifyCode: "" },
+        columns: {
+          verifyCode: {
+            title: t("certd.localCa.dynamicCode"),
+            type: "text",
+            form: {
+              component: { placeholder: t("certd.localCa.dynamicCodePlaceholder"), autocomplete: "one-time-code" },
+              rules: [{ required: true, message: t("certd.localCa.dynamicCodeRequired") }],
+              col: { span: 24 },
+              helper: {
+                render: () => (
+                  <div>
+                    {t("certd.localCa.twoFactorRequiredPrefix")}
+                    <a target="_blank" href="/#/cert/mine/security">
+                      {t("certd.localCa.twoFactorRequiredLink")}
+                    </a>
+                    {t("certd.localCa.twoFactorRequiredSuffix")}
+                  </div>
+                ),
+              },
+            },
+          },
+        },
+        async onSubmit(form: any) {
           try {
-            await secretAccessApi.VerifySecretAccess(code.value);
-            await runAction();
+            await secretAccessApi.VerifySecretAccess(String(form.verifyCode || "").trim());
+            await action();
+            settled = true;
+            onClosed?.();
+            resolve(true);
           } catch (e: any) {
             notification.error({ message: e?.message || t("certd.localCa.passkeyFailed") });
             throw e;
           }
         },
-        onCancel() {
-          finish(false);
-        },
       });
+      Promise.resolve(dialogPromise)
+        .then((dialog: any) => {
+          closeDialog = () => dialog?.close?.();
+          if (settled) {
+            closeDialog();
+          }
+        })
+        .catch(() => {
+          if (!settled) {
+            settled = true;
+            onClosed?.();
+            resolve(false);
+          }
+        });
     });
   }
 

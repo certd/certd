@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import { securityCache } from "@certd/basic";
 import { SysDbBackupController } from "./db-backup-controller.js";
 
@@ -28,6 +29,10 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       async previewBackup(req: any) {
         return { needCredential: false, encryption: "plain", manifest: { format_version: 1, database_type: "sqlite", created_at: "", files: [] }, databaseFile: "dump.sqlite" };
       },
+      async getBackupInfo() {
+        calls.push({ method: "getBackupInfo" });
+        return { dbType: "sqlite", pgDumpAvailable: true, pgDumpPathRequired: false };
+      },
       async getSigningKeys() {
         calls.push({ method: "getSigningKeys" });
         return { local: { keyId: "local-key", signer: "CN=Certd", publicKeyPem: "PUB", source: "local" }, imported: [] };
@@ -50,7 +55,7 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       },
       async prepareBackupDownload(req: any) {
         calls.push({ method: "prepareBackupDownload", req });
-        return { filename: req.filename, filePath: "/tmp/none", encryption: "key" };
+        return { filename: req.filename, filePath: path.resolve("package.json"), encryption: "key" };
       },
     };
     controller.auditLog = async () => {};
@@ -105,24 +110,20 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(calls.length, 1);
   });
 
-  it("手动备份接口要求2FA并透传白名单参数、记录审计", async () => {
+  it("手动备份接口无需2FA并透传白名单参数、记录审计", async () => {
     const { controller, calls } = createController();
     const audit: any[] = [];
     controller.auditLog = async (bean: any) => {
       audit.push(bean);
     };
-    issueToken("run-token", 7);
     const res = await controller.run({
       dir: "/backup",
       filePrefix: "MyBackup",
       withUpload: false,
       backupPassword: "secret",
       backupKey: "",
-      retainDays: 7,
       pgDumpPath: "/usr/bin/pg_dump",
-      allowMysqlEngineCheckFailure: true,
       ignoredField: "should-not-pass",
-      verifyToken: "run-token",
     });
     assert.equal(res.data.filename, "backup.zip");
     assert.equal(calls.length, 1);
@@ -131,34 +132,66 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(calls[0].req.filePrefix, "MyBackup");
     assert.equal(calls[0].req.withUpload, false);
     assert.equal(calls[0].req.backupPassword, "secret");
-    assert.equal(calls[0].req.retainDays, 7);
-    assert.equal(calls[0].req.allowMysqlEngineCheckFailure, true);
+    assert.equal(calls[0].req.pgDumpPath, "/usr/bin/pg_dump");
+    assert.equal("retainDays" in calls[0].req, false);
+    assert.equal("allowMysqlEngineCheckFailure" in calls[0].req, false);
     assert.equal("ignoredField" in calls[0].req, false);
     assert.equal(audit.length, 1);
     assert.match(audit[0].content, /手动执行数据库备份/);
   });
 
-  it("手动备份缺少2FA令牌时拒绝执行", async () => {
+  it("手动备份禁止跳过MySQL一致性检查及设置保留天数", async () => {
     const { controller, calls } = createController();
     await assert.rejects(
-      () => controller.run({ dir: "/backup", backupPassword: "secret" }),
-      /请重新完成 2FA 或 Passkey 验证/
+      () => controller.run({ dir: "/backup", backupPassword: "secret", allowMysqlEngineCheckFailure: true }),
+      /手动备份不允许跳过MySQL一致性检查/
+    );
+    await assert.rejects(
+      () => controller.run({ dir: "/backup", backupPassword: "secret", retainDays: 7 }),
+      /手动备份不支持设置保留天数/
     );
     assert.equal(calls.length, 0);
   });
 
   it("手动备份未配置加密时必须显式确认允许明文备份", async () => {
     const { controller, calls } = createController();
-    issueToken("plain-token-1", 7);
     await assert.rejects(
-      () => controller.run({ dir: "/backup", verifyToken: "plain-token-1" }),
+      () => controller.run({ dir: "/backup" }),
       /将生成未加密备份/
     );
     assert.equal(calls.length, 0);
-    issueToken("plain-token-2", 7);
-    const res = await controller.run({ dir: "/backup", allowPlaintext: true, verifyToken: "plain-token-2" });
+    const res = await controller.run({ dir: "/backup", allowPlaintext: true });
     assert.equal(res.data.filename, "backup.zip");
     assert.equal(calls.length, 1);
+  });
+
+  it("查询数据库备份配置信息返回当前数据库类型与pg_dump状态", async () => {
+    const { controller, calls } = createController();
+    const res = await controller.info();
+    assert.equal(res.data.dbType, "sqlite");
+    assert.equal(res.data.pgDumpPathRequired, false);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "getBackupInfo");
+  });
+
+  it("下载备份文件接口要求2FA并记录审计", async () => {
+    const { controller, calls } = createController();
+    const audit: any[] = [];
+    controller.auditLog = async (bean: any) => audit.push(bean);
+    controller.ctx.attachment = () => {};
+    controller.ctx.set = () => {};
+    await assert.rejects(() => controller.download({ dir: "certd_backup", filename: "backup.zip.enc" }), /请重新完成 2FA/);
+    assert.equal(calls.length, 0);
+    issueToken("download-token", 7);
+    const res = await controller.download({ dir: "certd_backup", filename: "backup.zip.enc", verifyToken: "download-token" });
+    assert.ok(res);
+    if (typeof res.destroy === "function") {
+      res.destroy();
+    }
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "prepareBackupDownload");
+    assert.equal(calls[0].req.filename, "backup.zip.enc");
+    assert.match(audit[0].content, /下载数据库备份文件/);
   });
 
   it("签名公钥管理接口要求2FA并记录审计", async () => {

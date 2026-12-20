@@ -25,11 +25,14 @@ export type DbBackupRunOptions = {
   withUpload?: boolean;
   backupPassword?: string;
   backupKey?: string;
-  retainDays?: number;
   pgDumpPath?: string;
-  allowMysqlEngineCheckFailure?: boolean;
   allowPlaintext?: boolean;
-  verifyToken?: string;
+};
+
+export type DbBackupInfo = {
+  dbType: "sqlite" | "mysql" | "mariadb" | "postgres";
+  pgDumpAvailable: boolean;
+  pgDumpPathRequired: boolean;
 };
 
 export type DbBackupRunResult = {
@@ -83,11 +86,21 @@ export type DbBackupSigningKeysResult = {
   imported: DbBackupSigningKeyInfo[];
 };
 
+export async function GetDbBackupInfo(): Promise<DbBackupInfo> {
+  return await request({
+    url: `${apiPrefix}/info`,
+    method: "post",
+    data: {},
+    showErrorNotify: false,
+  });
+}
+
 export async function ListDbBackupFiles(dir: string): Promise<DbBackupListResult> {
   return await request({
     url: `${apiPrefix}/list`,
     method: "post",
     data: { dir },
+    showErrorNotify: false,
   });
 }
 
@@ -97,6 +110,7 @@ export async function RunDbBackup(data: DbBackupRunOptions): Promise<DbBackupRun
     method: "post",
     data,
     timeout: 30 * 60 * 1000,
+    showErrorNotify: false,
   });
 }
 
@@ -106,6 +120,7 @@ export async function PreviewDbBackup(data: DbBackupCredential): Promise<DbBacku
     method: "post",
     data,
     timeout: 10 * 60 * 1000,
+    showErrorNotify: false,
   });
 }
 
@@ -115,6 +130,7 @@ export async function RestoreDbBackup(data: DbBackupCredential & { verifyToken: 
     method: "post",
     data,
     timeout: 30 * 60 * 1000,
+    showErrorNotify: false,
   });
 }
 
@@ -123,6 +139,7 @@ export async function GetDbBackupSigningKeys(): Promise<DbBackupSigningKeysResul
     url: `${apiPrefix}/signingKey/get`,
     method: "post",
     data: {},
+    showErrorNotify: false,
   });
 }
 
@@ -131,6 +148,7 @@ export async function ImportDbBackupSigningKey(data: { publicKey: string; remark
     url: `${apiPrefix}/signingKey/import`,
     method: "post",
     data,
+    showErrorNotify: false,
   });
 }
 
@@ -139,6 +157,7 @@ export async function DeleteDbBackupSigningKey(data: { keyId: string; verifyToke
     url: `${apiPrefix}/signingKey/delete`,
     method: "post",
     data,
+    showErrorNotify: false,
   });
 }
 
@@ -147,6 +166,7 @@ export async function UpdateDbBackupSigningKeyRemark(data: { keyId: string; rema
     url: `${apiPrefix}/signingKey/update`,
     method: "post",
     data,
+    showErrorNotify: false,
   });
 }
 
@@ -155,15 +175,17 @@ export async function DeleteDbBackupFile(data: { dir?: string; filename: string;
     url: `${apiPrefix}/delete`,
     method: "post",
     data,
+    showErrorNotify: false,
   });
 }
 
-export async function DownloadDbBackupFile(data: { dir?: string; filename: string }): Promise<any> {
+export async function DownloadDbBackupFile(data: { dir?: string; filename: string; verifyToken: string }): Promise<any> {
   return await request({
     url: `${apiPrefix}/download`,
     method: "post",
     data,
     responseType: "blob",
     timeout: 30 * 60 * 1000,
+    showErrorNotify: false,
   });
 }

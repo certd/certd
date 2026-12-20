@@ -8,6 +8,7 @@ import {
   DEFAULT_FILE_PREFIX,
   DbBackupSigningService,
   detectLocalBackupEncryption,
+  detectPgDumpAvailable,
   inferBackupSourceFromFilename,
   listLocalBackupFiles,
   previewBackupArchive,
@@ -25,9 +26,7 @@ export type DbBackupRunRequest = {
   withUpload?: boolean;
   backupPassword?: string;
   backupKey?: string;
-  retainDays?: number;
   pgDumpPath?: string;
-  allowMysqlEngineCheckFailure?: boolean;
 };
 
 export type DbBackupPreviewRequest = {
@@ -203,6 +202,19 @@ export class DbBackupSettingService {
     return { filename: file.filename };
   }
 
+  async getBackupInfo() {
+    const config = this.getDbBackupConfig();
+    let pgDumpAvailable = true;
+    if (config.type === "postgres") {
+      pgDumpAvailable = await detectPgDumpAvailable();
+    }
+    return {
+      dbType: config.type,
+      pgDumpAvailable,
+      pgDumpPathRequired: config.type === "postgres" && !pgDumpAvailable,
+    };
+  }
+
   async runBackup(req: DbBackupRunRequest) {
     const config = this.getDbBackupConfig();
     const backupDir = await this.validateBackupDir(req.dir || DEFAULT_BACKUP_DIR);
@@ -213,9 +225,9 @@ export class DbBackupSettingService {
       withUpload: req.withUpload,
       backupPassword: req.backupPassword,
       backupKey: req.backupKey,
-      retainDays: req.retainDays,
+      retainDays: 0,
       pgDumpPath: req.pgDumpPath,
-      allowMysqlEngineCheckFailure: req.allowMysqlEngineCheckFailure,
+      allowMysqlEngineCheckFailure: false,
       backupSource: "manual",
       signManifest: manifest => this.signingService.signManifest(manifest),
       logger,

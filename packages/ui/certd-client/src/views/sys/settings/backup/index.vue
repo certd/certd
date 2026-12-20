@@ -1,5 +1,5 @@
 <template>
-  <div class="sys-settings-form sys-settings-db-backup">
+  <div class="sys-settings-form sys-settings-db-backup db-backup-page">
     <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.pageTip')" />
 
     <div class="db-backup-dir-panel">
@@ -23,58 +23,11 @@
 
     <div class="db-backup-list-head">
       <span class="db-backup-list-title">{{ t("certd.sys.settings.dbBackup.fileCount", { count: files.length }) }}</span>
-      <span class="db-backup-list-tip">{{ t("certd.sys.settings.dbBackup.clickCardTip") }}</span>
+      <span class="db-backup-list-tip">{{ t("certd.sys.settings.dbBackup.listTip") }}</span>
     </div>
-    <a-spin :spinning="loading">
-      <div v-if="files.length" class="db-backup-card-grid">
-        <div v-for="file in files" :key="file.name" class="db-backup-file-card" tabindex="0" @click="openRestoreDialog(file)" @keyup.enter="openRestoreDialog(file)">
-          <div class="db-backup-card-head">
-            <div class="db-backup-card-icon" :class="'is-' + getFileEncryption(file)">
-              <fs-icon :icon="getFileEncryptionIcon(file)" />
-            </div>
-            <div class="db-backup-card-title" :title="file.name">{{ file.name }}</div>
-            <a-tag class="db-backup-card-tag" :color="getFileEncryptionColor(file)">{{ getFileEncryptionLabel(file) }}</a-tag>
-          </div>
-          <div v-if="file.filenameModified" class="db-backup-card-warning">
-            <fs-icon icon="ion:warning-outline" />
-            <span>{{ t("certd.sys.settings.dbBackup.filenameModifiedHint") }}</span>
-          </div>
-          <div class="db-backup-card-meta">
-            <div class="db-backup-card-meta-row">
-              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.fileSize") }}</span>
-              <span class="meta-value">{{ formatSize(file.size) }}</span>
-            </div>
-            <div class="db-backup-card-meta-row">
-              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.fileMtime") }}</span>
-              <span class="meta-value">{{ formatTime(file.mtime) }}</span>
-            </div>
-            <div class="db-backup-card-meta-row">
-              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.encryption") }}</span>
-              <span class="meta-value">{{ getFileEncryptionLabel(file) }}</span>
-            </div>
-            <div class="db-backup-card-meta-row">
-              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.backupSource") }}</span>
-              <a-tag class="db-backup-source-tag" :color="getFileBackupSourceColor(file)">{{ getFileBackupSourceLabel(file) }}</a-tag>
-            </div>
-            <div class="db-backup-card-meta-row">
-              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.signatureSource") }}</span>
-              <a-tag class="db-backup-source-tag" :color="getFileSourceColor(file)">{{ getFileSourceLabel(file) }}</a-tag>
-            </div>
-          </div>
-          <div class="db-backup-card-footer">
-            <span class="db-backup-card-tip">{{ t("certd.sys.settings.dbBackup.clickCardTip") }}</span>
-            <div class="db-backup-card-actions">
-              <a-button v-if="canExportBackup(file)" size="small" :loading="exportingFile === file.name" @click.stop="onExportBackupFile(file)">
-                {{ t("certd.sys.settings.dbBackup.exportEncrypted") }}
-              </a-button>
-              <a-button danger size="small" @click.stop="onDeleteBackupFile(file)">{{ t("certd.sys.settings.dbBackup.deleteFile") }}</a-button>
-              <a-button type="primary" size="small" @click.stop="openRestoreDialog(file)">{{ t("certd.sys.settings.dbBackup.openPreview") }}</a-button>
-            </div>
-          </div>
-        </div>
-      </div>
-      <a-empty v-else class="db-backup-empty" :description="t('certd.sys.settings.dbBackup.noBackupFiles')" />
-    </a-spin>
+    <div class="db-backup-crud-wrap">
+      <fs-crud ref="crudRef" v-bind="crudBinding" class="db-backup-crud" />
+    </div>
 
     <a-modal
       v-model:open="backupModalOpen"
@@ -85,235 +38,297 @@
       width="720px"
       @ok="submitBackup"
     >
-      <a-form layout="vertical">
-        <a-form-item :label="t('certd.sys.settings.dbBackup.backupDir')">
-          <span class="path-value">{{ resolvedDir || backupDir }}</span>
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.filePrefix')">
-          <a-input v-model:value="backupForm.filePrefix" />
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.withUpload')">
-          <a-switch v-model:checked="backupForm.withUpload" />
-          <span class="helper ml-2">{{ t("certd.sys.settings.dbBackup.withUploadHelper") }}</span>
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.zipPassword')">
-          <a-input-password v-model:value="backupForm.backupPassword" autocomplete="new-password" :placeholder="t('certd.sys.settings.dbBackup.zipPasswordPlaceholder')" />
-          <div class="helper">{{ t("certd.sys.settings.dbBackup.zipPasswordHelper") }}</div>
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.rsaPublicKey')">
-          <RsaKeyGenerator v-model:value="backupForm.backupKey" verify-url="/sys/settings/db-backup/verifyKeyPair" />
-          <div class="helper">{{ t("certd.sys.settings.dbBackup.rsaPublicKeyHelper") }}</div>
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.pgDumpPath')">
-          <a-input v-model:value="backupForm.pgDumpPath" :placeholder="t('certd.sys.settings.dbBackup.pgDumpPathPlaceholder')" />
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.allowMysqlEngineCheckFailure')">
-          <a-switch v-model:checked="backupForm.allowMysqlEngineCheckFailure" />
-          <span class="helper ml-2">{{ t("certd.sys.settings.dbBackup.allowMysqlEngineCheckFailureHelper") }}</span>
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.dbBackup.retainDays')">
-          <a-input-number v-model:value="backupForm.retainDays" :min="0" :precision="0" class="db-backup-number-input" />
-          <div class="helper">{{ t("certd.sys.settings.dbBackup.retainDaysHelper") }}</div>
-        </a-form-item>
-      </a-form>
+      <div class="sys-settings-db-backup">
+        <div class="db-backup-manual-content">
+          <a-spin :spinning="backupInfoLoading">
+            <a-descriptions class="db-backup-descriptions db-backup-manual-info" bordered :column="2" size="small">
+              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.currentDatabase')">{{ backupDbTypeLabel }}</a-descriptions-item>
+              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.pgDumpStatus')">{{ pgDumpStatusLabel }}</a-descriptions-item>
+            </a-descriptions>
+          </a-spin>
+          <a-form layout="vertical">
+            <a-form-item :label="t('certd.sys.settings.dbBackup.backupDir')">
+              <span class="path-value">{{ resolvedDir || backupDir }}</span>
+            </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.filePrefix')">
+              <a-input v-model:value="backupForm.filePrefix" />
+            </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.withUpload')">
+              <a-switch v-model:checked="backupForm.withUpload" />
+              <span class="helper ml-2">{{ t("certd.sys.settings.dbBackup.withUploadHelper") }}</span>
+            </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.zipPassword')">
+              <a-input-password v-model:value="backupForm.backupPassword" autocomplete="new-password" :placeholder="t('certd.sys.settings.dbBackup.zipPasswordPlaceholder')" />
+              <div class="helper">{{ t("certd.sys.settings.dbBackup.zipPasswordHelper") }}</div>
+            </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.rsaPublicKey')">
+              <RsaKeyGenerator v-model:value="backupForm.backupKey" verify-url="/sys/settings/db-backup/verifyKeyPair" />
+              <div class="helper">{{ t("certd.sys.settings.dbBackup.rsaPublicKeyHelper") }}</div>
+            </a-form-item>
+            <a-form-item v-if="backupInfo?.pgDumpPathRequired" :label="t('certd.sys.settings.dbBackup.pgDumpPath')">
+              <a-input v-model:value="backupForm.pgDumpPath" :placeholder="t('certd.sys.settings.dbBackup.pgDumpPathPlaceholder')" />
+              <div class="helper">{{ t("certd.sys.settings.dbBackup.pgDumpNotFound") }}</div>
+            </a-form-item>
+          </a-form>
+        </div>
+      </div>
     </a-modal>
 
-    <a-modal v-model:open="signingKeyModalOpen" :title="t('certd.sys.settings.dbBackup.signingKeysTitle')" width="760px" :footer="null">
-      <div class="db-backup-signing-content">
-        <a-spin :spinning="signingKeysLoading">
-          <template v-if="signingKeys.local">
-            <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.localSigningKey") }}</div>
-            <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.keyId')">
-                <span class="path-value">{{ signingKeys.local.keyId }}</span>
-              </a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signer')">{{ signingKeys.local.signer }}</a-descriptions-item>
-            </a-descriptions>
-            <a-textarea class="mt-2" :value="signingKeys.local.publicKeyPem" :rows="5" readonly spellcheck="false" />
-            <div class="db-backup-signing-actions">
-              <a-button size="small" @click="copyPublicKey(signingKeys.local.publicKeyPem)">{{ t("certd.sys.settings.dbBackup.copyPublicKey") }}</a-button>
-              <a-button size="small" @click="downloadPublicKey(signingKeys.local)">{{ t("certd.sys.settings.dbBackup.exportPublicKey") }}</a-button>
-            </div>
-            <div class="helper db-backup-signing-helper">{{ t("certd.sys.settings.dbBackup.localSigningKeyHelper") }}</div>
-          </template>
-          <a-alert v-else class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.localSigningKeyNotGenerated')" />
-
-          <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.trustedSigningKeys") }} ({{ signingKeys.imported.length }})</div>
-          <div v-if="signingKeys.imported.length" class="db-backup-trusted-key-list">
-            <div v-for="item in signingKeys.imported" :key="item.keyId" class="db-backup-trusted-key-item">
-              <div class="trusted-key-meta">
-                <div class="trusted-key-id">{{ item.keyId }}</div>
-                <template v-if="editingTrustedKeyId === item.keyId">
-                  <div class="trusted-key-remark-edit">
-                    <a-input
-                      v-model:value="editingTrustedKeyRemark"
-                      size="small"
-                      :maxlength="200"
-                      :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyRemarkPlaceholder')"
-                      @press-enter="onSaveTrustedKeyRemark(item)"
-                    />
-                    <a-button type="primary" size="small" @click="onSaveTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.saveRemark") }}</a-button>
-                    <a-button size="small" @click="cancelEditTrustedKeyRemark">{{ t("certd.sys.settings.dbBackup.cancelRemark") }}</a-button>
-                  </div>
-                </template>
-                <template v-else>
-                  <div class="trusted-key-signer">
-                    {{ item.signer }}
-                    <span v-if="item.remark"> · {{ item.remark }}</span>
-                    <span v-else class="trusted-key-no-remark"> · {{ t("certd.sys.settings.dbBackup.noRemark") }}</span>
-                  </div>
-                </template>
+    <a-modal v-model:open="signingKeyModalOpen" :title="t('certd.sys.settings.dbBackup.signingKeysTitle')" width="800px" :footer="null">
+      <div class="sys-settings-db-backup">
+        <div class="db-backup-signing-content">
+          <a-spin :spinning="signingKeysLoading">
+            <div class="db-backup-panel">
+              <div class="db-backup-panel-head">
+                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.localSigningKey") }}</div>
+                <div class="db-backup-panel-desc">{{ t("certd.sys.settings.dbBackup.localSigningKeyHelper") }}</div>
               </div>
-              <div v-if="editingTrustedKeyId !== item.keyId" class="trusted-key-actions">
-                <a-button size="small" @click="startEditTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.editRemark") }}</a-button>
-                <a-button danger size="small" @click="onDeleteTrustedKey(item)">{{ t("common.delete") }}</a-button>
+              <template v-if="signingKeys.local">
+                <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.keyId')">
+                    <span class="path-value">{{ signingKeys.local.keyId }}</span>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signer')">{{ signingKeys.local.signer }}</a-descriptions-item>
+                </a-descriptions>
+                <a-textarea class="db-backup-pem-input mt-3" :value="signingKeys.local.publicKeyPem" :rows="5" readonly spellcheck="false" />
+                <div class="db-backup-signing-actions">
+                  <a-button size="small" @click="copyPublicKey(signingKeys.local.publicKeyPem)">{{ t("certd.sys.settings.dbBackup.copyPublicKey") }}</a-button>
+                  <a-button size="small" @click="downloadPublicKey(signingKeys.local)">{{ t("certd.sys.settings.dbBackup.exportPublicKey") }}</a-button>
+                </div>
+              </template>
+              <a-alert v-else type="info" show-icon :message="t('certd.sys.settings.dbBackup.localSigningKeyNotGenerated')" />
+            </div>
+
+            <div class="db-backup-panel">
+              <div class="db-backup-panel-head">
+                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.trustedSigningKeys") }} ({{ signingKeys.imported.length }})</div>
+              </div>
+              <div v-if="signingKeys.imported.length" class="db-backup-trusted-key-list">
+                <div v-for="item in signingKeys.imported" :key="item.keyId" class="db-backup-trusted-key-item">
+                  <div class="trusted-key-meta">
+                    <div class="trusted-key-id">{{ item.keyId }}</div>
+                    <template v-if="editingTrustedKeyId === item.keyId">
+                      <div class="trusted-key-remark-edit">
+                        <a-input
+                          v-model:value="editingTrustedKeyRemark"
+                          size="small"
+                          :maxlength="200"
+                          :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyRemarkPlaceholder')"
+                          @press-enter="onSaveTrustedKeyRemark(item)"
+                        />
+                        <a-button type="primary" size="small" @click="onSaveTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.saveRemark") }}</a-button>
+                        <a-button size="small" @click="cancelEditTrustedKeyRemark">{{ t("certd.sys.settings.dbBackup.cancelRemark") }}</a-button>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <div class="trusted-key-signer">
+                        {{ item.signer }}
+                        <span v-if="item.remark"> · {{ item.remark }}</span>
+                        <span v-else class="trusted-key-no-remark"> · {{ t("certd.sys.settings.dbBackup.noRemark") }}</span>
+                      </div>
+                    </template>
+                  </div>
+                  <div v-if="editingTrustedKeyId !== item.keyId" class="trusted-key-actions">
+                    <a-button size="small" @click="startEditTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.editRemark") }}</a-button>
+                    <a-button danger size="small" @click="onDeleteTrustedKey(item)">{{ t("common.delete") }}</a-button>
+                  </div>
+                </div>
+              </div>
+              <a-empty v-else :description="t('certd.sys.settings.dbBackup.noTrustedSigningKeys')" />
+            </div>
+
+            <div class="db-backup-panel">
+              <div class="db-backup-panel-head">
+                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.importSigningKeyTitle") }}</div>
+                <div class="db-backup-panel-desc">{{ t("certd.sys.settings.dbBackup.importSigningKeyHelper") }}</div>
+              </div>
+              <a-textarea v-model:value="importPublicKey" class="db-backup-pem-input" :rows="5" spellcheck="false" :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyPlaceholder')" />
+              <a-input v-model:value="importPublicKeyRemark" class="mt-3" :maxlength="200" show-count :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyRemarkPlaceholder')" />
+              <div class="db-backup-signing-actions">
+                <a-button type="primary" :loading="signingKeyImporting" @click="onImportTrustedKey">{{ t("certd.sys.settings.dbBackup.importSigningKey") }}</a-button>
               </div>
             </div>
-          </div>
-          <a-empty v-else :description="t('certd.sys.settings.dbBackup.noTrustedSigningKeys')" />
-
-          <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.importSigningKeyTitle") }}</div>
-          <a-textarea v-model:value="importPublicKey" :rows="5" spellcheck="false" :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyPlaceholder')" />
-          <a-input v-model:value="importPublicKeyRemark" class="mt-2" :maxlength="200" show-count :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyRemarkPlaceholder')" />
-          <div class="helper db-backup-signing-helper">{{ t("certd.sys.settings.dbBackup.importSigningKeyHelper") }}</div>
-          <div class="db-backup-signing-actions">
-            <a-button type="primary" :loading="signingKeyImporting" @click="onImportTrustedKey">{{ t("certd.sys.settings.dbBackup.importSigningKey") }}</a-button>
-          </div>
-        </a-spin>
+          </a-spin>
+        </div>
       </div>
     </a-modal>
 
     <a-modal v-model:open="restoreModalOpen" :title="t('certd.sys.settings.dbBackup.restoreTitle', { name: restoreFile?.name || '' })" width="880px" :footer="null" :mask-closable="false" @cancel="closeRestoreModal">
-      <div class="db-backup-restore-content">
-        <a-spin :spinning="restoreLoading">
-          <div v-if="restoreLoading" class="db-backup-restore-loading">{{ t("certd.sys.settings.dbBackup.previewing") }}</div>
+      <div class="sys-settings-db-backup">
+        <div class="db-backup-restore-content">
+          <a-spin :spinning="restoreLoading">
+            <div v-if="restoreLoading" class="db-backup-restore-loading">{{ t("certd.sys.settings.dbBackup.previewing") }}</div>
 
-          <template v-else-if="restoreNeedEncryption === 'password'">
-            <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.detectedPasswordEncryption')" :description="t('certd.sys.settings.dbBackup.detectedPasswordEncryptionDesc')" />
-            <a-form layout="vertical">
-              <a-form-item :label="t('certd.sys.settings.dbBackup.zipPassword')">
-                <a-input-password v-model:value="restoreCreds.password" autocomplete="off" :placeholder="t('certd.sys.settings.dbBackup.zipPasswordPlaceholder')" />
-              </a-form-item>
-              <a-form-item>
-                <a-button type="primary" :loading="restoreLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.decryptPreview") }}</a-button>
-                <a-button class="ml-2" @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-              </a-form-item>
-            </a-form>
-          </template>
-
-          <template v-else-if="restoreNeedEncryption === 'key'">
-            <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.detectedKeyEncryption')" :description="t('certd.sys.settings.dbBackup.detectedKeyEncryptionDesc')" />
-            <a-form layout="vertical">
-              <a-form-item :label="t('certd.sys.settings.dbBackup.privateKey')">
-                <a-textarea v-model:value="restoreCreds.privateKey" :rows="6" spellcheck="false" :placeholder="t('certd.sys.settings.dbBackup.privateKeyPlaceholder')" />
-                <div class="helper">{{ t("certd.sys.settings.dbBackup.privateKeyHelper") }}</div>
-              </a-form-item>
-              <a-form-item :label="t('certd.sys.settings.dbBackup.privateKeyPassphrase')">
-                <a-input-password v-model:value="restoreCreds.privateKeyPassphrase" autocomplete="off" :placeholder="t('certd.sys.settings.dbBackup.privateKeyPassphrasePlaceholder')" />
-              </a-form-item>
-              <a-form-item>
-                <a-button type="primary" :loading="restoreLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.decryptPreview") }}</a-button>
-                <a-button class="ml-2" @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-              </a-form-item>
-            </a-form>
-          </template>
-
-          <template v-else-if="restorePreview">
-            <a-alert
-              v-if="restorePreview.filenameModified"
-              class="mb-4"
-              type="warning"
-              show-icon
-              :message="t('certd.sys.settings.dbBackup.filenameModifiedTitle')"
-              :description="t('certd.sys.settings.dbBackup.filenameModifiedDesc')"
-            />
-            <template v-if="untrustedSignature">
-              <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.untrustedKeyTitle')" :description="t('certd.sys.settings.dbBackup.untrustedKeyDesc')" />
-              <div class="db-backup-untrusted-panel">
-                <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.untrustedKeyInfo") }}</div>
+            <template v-else-if="restoreNeedEncryption === 'password'">
+              <div class="db-backup-basic-info">
+                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.basicInfoTitle") }}</div>
                 <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
-                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.keyId')">
-                    <span class="path-value">{{ untrustedSignature.keyId || "-" }}</span>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.fileName')" :span="2">
+                    <span class="file-name">{{ restoreFile?.name }}</span>
                   </a-descriptions-item>
-                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signer')">{{ untrustedSignature.signer || "-" }}</a-descriptions-item>
-                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.instanceId')">{{ untrustedSignature.instanceId || "-" }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.fileSize')">{{ formatSize(restoreFile?.size) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.fileMtime')">{{ formatTime(restoreFile?.mtime) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.encryption')">
+                    <a-tag :color="getEncryptionColor(restoreFileEncryption)">{{ getEncryptionLabel(t, restoreFileEncryption) }}</a-tag>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.backupSource')">
+                    <a-tag :color="getBackupSourceColor(restoreFile?.backupSource)">{{ getBackupSourceLabel(t, restoreFile?.backupSource) }}</a-tag>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signatureSource')" :span="2">
+                    <a-tag :color="getSignatureSourceColor(restoreFile?.source)">{{ getSignatureSourceLabel(t, restoreFile?.source) }}</a-tag>
+                  </a-descriptions-item>
                 </a-descriptions>
-                <template v-if="untrustedSignature.publicKeyPem">
-                  <a-textarea class="mt-2" :value="untrustedSignature.publicKeyPem" :rows="4" readonly spellcheck="false" />
-                  <a-input v-model:value="trustKeyRemark" class="mt-2" :maxlength="200" :placeholder="t('certd.sys.settings.dbBackup.trustKeyRemarkPlaceholder')" />
-                  <div class="db-backup-untrusted-actions">
-                    <span v-if="trustCountdown > 0" class="trust-countdown">{{ t("certd.sys.settings.dbBackup.trustCountdown", { seconds: trustCountdown }) }}</span>
-                    <a-button type="primary" :disabled="trustCountdown > 0" :loading="trustKeyAdding" @click="onTrustUntrustedKey">{{ t("certd.sys.settings.dbBackup.addTrustedKey") }}</a-button>
+              </div>
+              <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.detectedPasswordEncryption')" :description="t('certd.sys.settings.dbBackup.detectedPasswordEncryptionDesc')" />
+              <div class="db-backup-credential-panel">
+                <a-form layout="vertical">
+                  <a-form-item :label="t('certd.sys.settings.dbBackup.zipPassword')">
+                    <a-input-password v-model:value="restoreCreds.password" autocomplete="off" :placeholder="t('certd.sys.settings.dbBackup.zipPasswordPlaceholder')" />
+                  </a-form-item>
+                  <div class="db-backup-credential-actions">
+                    <a-button type="primary" :loading="restoreLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.decryptPreview") }}</a-button>
+                    <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
                   </div>
-                </template>
-                <div v-else class="helper">{{ t("certd.sys.settings.dbBackup.untrustedKeyMissing") }}</div>
+                </a-form>
               </div>
             </template>
-            <div class="db-backup-preview-header">
-              <a-tag :color="encryptionColor">{{ encryptionLabel }}</a-tag>
-              <span class="file-name">{{ restoreFile?.name }}</span>
-            </div>
-            <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseType')">{{ databaseTypeLabel }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.createdAt')">{{ formatTime(manifest?.created_at) }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdVersion')">{{ manifest?.certd_version || "-" }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdCommit')">{{ manifest?.certd_commit || "-" }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.backupSource')">{{ backupSourceLabel }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.encryption')">{{ encryptionLabel }}</a-descriptions-item>
-              <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseFile')">{{ restorePreview.databaseFile || "-" }}</a-descriptions-item>
-            </a-descriptions>
 
-            <template v-if="summary">
-              <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.summaryTitle") }}</div>
-              <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.systemMode')">{{ adminModeLabel }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseVersion')">{{ summary.database_version || "-" }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.userCount')">{{ formatCount(summary.user_count) }} / {{ formatCount(summary.user_enabled_count) }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.projectCount')">{{ formatCount(summary.project_count) }} / {{ formatCount(summary.project_enabled_count) }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.pipelineCount')">{{ formatCount(summary.pipeline_count) }} / {{ formatCount(summary.pipeline_enabled_count) }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.lastPipelineSuccessTime')">{{ formatTime(summary.last_pipeline_success_time) }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certCount')">{{ formatCount(summary.cert_count) }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certStatusCount')">
-                  {{ t("certd.sys.settings.dbBackup.certActive") }} {{ formatCount(summary.cert_active_count) }} / {{ t("certd.sys.settings.dbBackup.certInactive") }} {{ formatCount(summary.cert_inactive_count) }} /
-                  {{ t("certd.sys.settings.dbBackup.certRevoked") }} {{ formatCount(summary.cert_revoked_count) }}
-                </a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certExpiring30d')">{{ formatCount(summary.cert_expiring_30d_count) }}</a-descriptions-item>
-              </a-descriptions>
+            <template v-else-if="restoreNeedEncryption === 'key'">
+              <div class="db-backup-basic-info">
+                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.basicInfoTitle") }}</div>
+                <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.fileName')" :span="2">
+                    <span class="file-name">{{ restoreFile?.name }}</span>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.fileSize')">{{ formatSize(restoreFile?.size) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.fileMtime')">{{ formatTime(restoreFile?.mtime) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.encryption')">
+                    <a-tag :color="getEncryptionColor(restoreFileEncryption)">{{ getEncryptionLabel(t, restoreFileEncryption) }}</a-tag>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.backupSource')">
+                    <a-tag :color="getBackupSourceColor(restoreFile?.backupSource)">{{ getBackupSourceLabel(t, restoreFile?.backupSource) }}</a-tag>
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signatureSource')" :span="2">
+                    <a-tag :color="getSignatureSourceColor(restoreFile?.source)">{{ getSignatureSourceLabel(t, restoreFile?.source) }}</a-tag>
+                  </a-descriptions-item>
+                </a-descriptions>
+              </div>
+              <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.detectedKeyEncryption')" :description="t('certd.sys.settings.dbBackup.detectedKeyEncryptionDesc')" />
+              <div class="db-backup-credential-panel">
+                <a-form layout="vertical">
+                  <a-form-item :label="t('certd.sys.settings.dbBackup.privateKey')">
+                    <a-textarea v-model:value="restoreCreds.privateKey" class="db-backup-pem-input" :rows="6" spellcheck="false" :placeholder="t('certd.sys.settings.dbBackup.privateKeyPlaceholder')" />
+                    <div class="helper">{{ t("certd.sys.settings.dbBackup.privateKeyHelper") }}</div>
+                  </a-form-item>
+                  <a-form-item :label="t('certd.sys.settings.dbBackup.privateKeyPassphrase')">
+                    <a-input-password v-model:value="restoreCreds.privateKeyPassphrase" autocomplete="off" :placeholder="t('certd.sys.settings.dbBackup.privateKeyPassphrasePlaceholder')" />
+                    <div class="helper">{{ t("certd.sys.settings.dbBackup.privateKeyPassphraseHelper") }}</div>
+                  </a-form-item>
+                  <div class="db-backup-credential-actions">
+                    <a-button type="primary" :loading="restoreLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.decryptPreview") }}</a-button>
+                    <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
+                  </div>
+                </a-form>
+              </div>
             </template>
 
-            <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.archiveFiles") }}</div>
-            <a-table class="db-backup-preview-files" :columns="previewFileColumns" :data-source="previewFiles" :pagination="false" row-key="name" size="small">
-              <template #bodyCell="{ column, record }">
-                <template v-if="column.key === 'name'">
-                  <span class="file-name">{{ record.name }}</span>
-                </template>
-                <template v-else-if="column.key === 'size'">
-                  <span>{{ formatSize(record.size) }}</span>
-                </template>
+            <template v-else-if="restorePreview">
+              <a-alert
+                v-if="restorePreview.filenameModified"
+                class="mb-4"
+                type="warning"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.filenameModifiedTitle')"
+                :description="t('certd.sys.settings.dbBackup.filenameModifiedDesc')"
+              />
+              <template v-if="untrustedSignature">
+                <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.untrustedKeyTitle')" :description="t('certd.sys.settings.dbBackup.untrustedKeyDesc')" />
+                <div class="db-backup-untrusted-panel">
+                  <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.untrustedKeyInfo") }}</div>
+                  <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
+                    <a-descriptions-item :label="t('certd.sys.settings.dbBackup.keyId')">
+                      <span class="path-value">{{ untrustedSignature.keyId || "-" }}</span>
+                    </a-descriptions-item>
+                    <a-descriptions-item :label="t('certd.sys.settings.dbBackup.signer')">{{ untrustedSignature.signer || "-" }}</a-descriptions-item>
+                    <a-descriptions-item :label="t('certd.sys.settings.dbBackup.instanceId')">{{ untrustedSignature.instanceId || "-" }}</a-descriptions-item>
+                  </a-descriptions>
+                  <template v-if="untrustedSignature.publicKeyPem">
+                    <a-textarea class="db-backup-pem-input mt-3" :value="untrustedSignature.publicKeyPem" :rows="4" readonly spellcheck="false" />
+                    <a-input v-model:value="trustKeyRemark" class="mt-3" :maxlength="200" :placeholder="t('certd.sys.settings.dbBackup.trustKeyRemarkPlaceholder')" />
+                    <div class="db-backup-untrusted-actions">
+                      <span v-if="trustCountdown > 0" class="trust-countdown">{{ t("certd.sys.settings.dbBackup.trustCountdown", { seconds: trustCountdown }) }}</span>
+                      <a-button type="primary" :disabled="trustCountdown > 0" :loading="trustKeyAdding" @click="onTrustUntrustedKey">{{ t("certd.sys.settings.dbBackup.addTrustedKey") }}</a-button>
+                    </div>
+                  </template>
+                  <div v-else class="helper">{{ t("certd.sys.settings.dbBackup.untrustedKeyMissing") }}</div>
+                </div>
               </template>
-            </a-table>
+              <div class="db-backup-preview-header">
+                <a-tag :color="encryptionColor">{{ encryptionLabel }}</a-tag>
+                <span class="file-name">{{ restoreFile?.name }}</span>
+              </div>
+              <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseType')">{{ databaseTypeLabel }}</a-descriptions-item>
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.createdAt')">{{ formatTime(manifest?.created_at) }}</a-descriptions-item>
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdVersion')">{{ manifest?.certd_version || "-" }}</a-descriptions-item>
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdCommit')">{{ manifest?.certd_commit || "-" }}</a-descriptions-item>
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.backupSource')">{{ backupSourceLabel }}</a-descriptions-item>
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.encryption')">{{ encryptionLabel }}</a-descriptions-item>
+                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseFile')">{{ restorePreview.databaseFile || "-" }}</a-descriptions-item>
+              </a-descriptions>
 
-            <div class="db-backup-upload-option">
-              <div class="db-backup-upload-option-title">{{ t("certd.sys.settings.dbBackup.uploadRestoreTitle") }}</div>
-              <a-switch v-model:checked="overwriteUploads" />
-              <span class="db-backup-upload-option-label">{{ t("certd.sys.settings.dbBackup.overwriteUploads") }}</span>
-              <div class="helper">{{ t("certd.sys.settings.dbBackup.uploadRestoreHelper") }}</div>
-            </div>
-            <a-alert class="mt-4" type="error" show-icon :message="t('certd.sys.settings.dbBackup.restoreWarningTitle')" :description="t('certd.sys.settings.dbBackup.restoreWarningDesc')" />
-            <div class="db-backup-restore-actions">
-              <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-              <a-button type="primary" danger :loading="restoreRunning" :disabled="untrustedSignature != null" @click="confirmRestore">{{ t("certd.sys.settings.dbBackup.confirmRestore") }}</a-button>
-            </div>
-          </template>
+              <template v-if="summary">
+                <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.summaryTitle") }}</div>
+                <a-descriptions class="db-backup-descriptions" bordered :column="2" size="small">
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.systemMode')">{{ adminModeLabel }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseVersion')">{{ summary.database_version || "-" }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.userCount')">{{ formatCount(summary.user_count) }} / {{ formatCount(summary.user_enabled_count) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.projectCount')">{{ formatCount(summary.project_count) }} / {{ formatCount(summary.project_enabled_count) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.pipelineCount')">{{ formatCount(summary.pipeline_count) }} / {{ formatCount(summary.pipeline_enabled_count) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.lastPipelineSuccessTime')">{{ formatTime(summary.last_pipeline_success_time) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certCount')">{{ formatCount(summary.cert_count) }}</a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certStatusCount')">
+                    {{ t("certd.sys.settings.dbBackup.certActive") }} {{ formatCount(summary.cert_active_count) }} / {{ t("certd.sys.settings.dbBackup.certInactive") }} {{ formatCount(summary.cert_inactive_count) }} /
+                    {{ t("certd.sys.settings.dbBackup.certRevoked") }} {{ formatCount(summary.cert_revoked_count) }}
+                  </a-descriptions-item>
+                  <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certExpiring30d')">{{ formatCount(summary.cert_expiring_30d_count) }}</a-descriptions-item>
+                </a-descriptions>
+              </template>
 
-          <template v-else>
-            <a-empty :description="t('certd.sys.settings.dbBackup.previewEmpty')" />
-            <div class="db-backup-restore-actions">
-              <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-              <a-button type="primary" :loading="restoreLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.retryPreview") }}</a-button>
-            </div>
-          </template>
-        </a-spin>
+              <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.archiveFiles") }}</div>
+              <a-table class="db-backup-preview-files" :columns="previewFileColumns" :data-source="previewFiles" :pagination="false" row-key="name" size="small">
+                <template #bodyCell="{ column, record }">
+                  <template v-if="column.key === 'name'">
+                    <span class="file-name">{{ record.name }}</span>
+                  </template>
+                  <template v-else-if="column.key === 'size'">
+                    <span>{{ formatSize(record.size) }}</span>
+                  </template>
+                </template>
+              </a-table>
+
+              <div class="db-backup-upload-option">
+                <div class="db-backup-upload-option-title">{{ t("certd.sys.settings.dbBackup.uploadRestoreTitle") }}</div>
+                <a-switch v-model:checked="overwriteUploads" />
+                <span class="db-backup-upload-option-label">{{ t("certd.sys.settings.dbBackup.overwriteUploads") }}</span>
+                <div class="helper">{{ t("certd.sys.settings.dbBackup.uploadRestoreHelper") }}</div>
+              </div>
+              <a-alert class="mt-4" type="error" show-icon :message="t('certd.sys.settings.dbBackup.restoreWarningTitle')" :description="t('certd.sys.settings.dbBackup.restoreWarningDesc')" />
+              <div class="db-backup-restore-actions">
+                <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
+                <a-button type="primary" danger :loading="restoreRunning" :disabled="untrustedSignature != null" @click="confirmRestore">{{ t("certd.sys.settings.dbBackup.confirmRestore") }}</a-button>
+              </div>
+            </template>
+
+            <template v-else>
+              <a-empty :description="t('certd.sys.settings.dbBackup.previewEmpty')" />
+              <div class="db-backup-restore-actions">
+                <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
+                <a-button type="primary" :loading="restoreLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.retryPreview") }}</a-button>
+              </div>
+            </template>
+          </a-spin>
+        </div>
       </div>
     </a-modal>
   </div>
@@ -322,11 +337,14 @@
 <script setup lang="tsx">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { Modal, notification } from "ant-design-vue";
+import { useFs } from "@fast-crud/fast-crud";
 import { useI18n } from "/src/locales";
 import RsaKeyGenerator from "/@/components/plugins/common/rsa-key-generator.vue";
 import { useStepUp } from "/@/views/sys/local-ca/use-step-up";
 import { getSecretAccessToken } from "/@/views/certd/access/api";
 import * as api from "./api";
+import createCrudOptions from "./crud";
+import { canExportBackup, formatSize, formatTime, getBackupSourceColor, getBackupSourceLabel, getEncryptionColor, getEncryptionLabel, getSignatureSourceColor, getSignatureSourceLabel } from "./display";
 
 defineOptions({
   name: "SettingDbBackup",
@@ -342,6 +360,14 @@ const resolvedDir = ref("");
 const loading = ref(false);
 const files = ref<api.DbBackupFileItem[]>([]);
 
+const crudContext = {
+  getFiles: () => files.value,
+  openRestore: (file: api.DbBackupFileItem) => openRestoreDialog(file),
+  deleteFile: (file: api.DbBackupFileItem) => onDeleteBackupFile(file),
+  exportFile: (file: api.DbBackupFileItem) => onExportBackupFile(file),
+};
+const { crudBinding, crudRef, crudExpose } = useFs({ createCrudOptions, context: crudContext });
+
 async function loadFiles() {
   loading.value = true;
   try {
@@ -349,6 +375,7 @@ async function loadFiles() {
     resolvedDir.value = res?.resolvedDir || res?.dir || "";
     files.value = res?.files || [];
     localStorage.setItem(DIR_STORAGE_KEY, activeDir.value);
+    crudExpose.doRefresh();
   } catch (e: any) {
     notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.listFailed") });
   } finally {
@@ -362,174 +389,20 @@ function onApplyDir() {
   loadFiles();
 }
 
-function formatSize(size: number) {
-  if (size == null) {
-    return "-";
-  }
-  if (size < 1024) {
-    return `${size} B`;
-  }
-  if (size < 1024 * 1024) {
-    return `${(size / 1024).toFixed(2)} KB`;
-  }
-  if (size < 1024 * 1024 * 1024) {
-    return `${(size / 1024 / 1024).toFixed(2)} MB`;
-  }
-  return `${(size / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function formatTime(value: any) {
-  if (!value) {
-    return "-";
-  }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return String(value);
-  }
-  return date.toLocaleString();
-}
-
-function getFileEncryption(file: api.DbBackupFileItem) {
-  return file.encryption || "unknown";
-}
-
-function getFileEncryptionLabel(file: api.DbBackupFileItem) {
-  const encryption = getFileEncryption(file);
-  if (encryption === "key") {
-    return t("certd.sys.settings.dbBackup.encryptionKey");
-  }
-  if (encryption === "password") {
-    return t("certd.sys.settings.dbBackup.encryptionPassword");
-  }
-  if (encryption === "none") {
-    return t("certd.sys.settings.dbBackup.encryptionPlain");
-  }
-  return t("certd.sys.settings.dbBackup.encryptionUnknown");
-}
-
-function getFileEncryptionColor(file: api.DbBackupFileItem) {
-  const encryption = getFileEncryption(file);
-  if (encryption === "key") {
-    return "green";
-  }
-  if (encryption === "password") {
-    return "purple";
-  }
-  if (encryption === "none") {
-    return "orange";
-  }
-  return "default";
-}
-
-function getFileEncryptionIcon(file: api.DbBackupFileItem) {
-  const encryption = getFileEncryption(file);
-  if (encryption === "key") {
-    return "ion:key-outline";
-  }
-  if (encryption === "password") {
-    return "ion:lock-closed-outline";
-  }
-  if (encryption === "none") {
-    return "ion:document-text-outline";
-  }
-  return "ion:alert-circle-outline";
-}
-
-function getFileSource(file: api.DbBackupFileItem) {
-  return file.source || "unknown";
-}
-
-function getFileSourceLabel(file: api.DbBackupFileItem) {
-  const source = getFileSource(file);
-  if (source === "local") {
-    return t("certd.sys.settings.dbBackup.sourceLocal");
-  }
-  if (source === "trusted") {
-    return t("certd.sys.settings.dbBackup.sourceTrusted");
-  }
-  return t("certd.sys.settings.dbBackup.sourceUnknown");
-}
-
-function getFileSourceColor(file: api.DbBackupFileItem) {
-  const source = getFileSource(file);
-  if (source === "local") {
-    return "green";
-  }
-  if (source === "trusted") {
-    return "blue";
-  }
-  return "default";
-}
-
-function getFileBackupSource(file: api.DbBackupFileItem) {
-  return file.backupSource || null;
-}
-
-function getFileBackupSourceLabel(file: api.DbBackupFileItem) {
-  const source = getFileBackupSource(file);
-  if (source === "pipeline") {
-    return t("certd.sys.settings.dbBackup.sourcePipeline");
-  }
-  if (source === "manual") {
-    return t("certd.sys.settings.dbBackup.sourceManual");
-  }
-  if (source === "prerestore") {
-    return t("certd.sys.settings.dbBackup.sourcePrerestore");
-  }
-  return t("certd.sys.settings.dbBackup.sourceUnknown");
-}
-
-function getFileBackupSourceColor(file: api.DbBackupFileItem) {
-  const source = getFileBackupSource(file);
-  if (source === "pipeline") {
-    return "blue";
-  }
-  if (source === "manual") {
-    return "cyan";
-  }
-  if (source === "prerestore") {
-    return "gold";
-  }
-  return "default";
-}
-
-function canExportBackup(file: api.DbBackupFileItem) {
-  const encryption = getFileEncryption(file);
-  return encryption === "password" || encryption === "key";
-}
-
-const exportingFile = ref("");
-
-function renderBackupConfirmContent(file: api.DbBackupFileItem, desc: string) {
+function renderBackupConfirmContent(file: api.DbBackupFileItem, desc: string, type: "warning" | "info") {
   return (
-    <div class="sys-settings-db-backup">
-      <div class="db-backup-confirm-info">
-        <div class="db-backup-confirm-desc">{desc}</div>
-        <div class="db-backup-confirm-row">
-          <span class="confirm-label">{t("certd.sys.settings.dbBackup.fileName")}</span>
-          <span class="confirm-value path-value">{file.name}</span>
-        </div>
-        <div class="db-backup-confirm-row">
-          <span class="confirm-label">{t("certd.sys.settings.dbBackup.fileSize")}</span>
-          <span class="confirm-value">{formatSize(file.size)}</span>
-        </div>
-        <div class="db-backup-confirm-row">
-          <span class="confirm-label">{t("certd.sys.settings.dbBackup.fileMtime")}</span>
-          <span class="confirm-value">{formatTime(file.mtime)}</span>
-        </div>
-        <div class="db-backup-confirm-row">
-          <span class="confirm-label">{t("certd.sys.settings.dbBackup.encryption")}</span>
-          <span class="confirm-value">{getFileEncryptionLabel(file)}</span>
-        </div>
-        <div class="db-backup-confirm-row">
-          <span class="confirm-label">{t("certd.sys.settings.dbBackup.backupSource")}</span>
-          <span class="confirm-value">{getFileBackupSourceLabel(file)}</span>
-        </div>
-        <div class="db-backup-confirm-row">
-          <span class="confirm-label">{t("certd.sys.settings.dbBackup.signatureSource")}</span>
-          <span class="confirm-value">{getFileSourceLabel(file)}</span>
-        </div>
-      </div>
+    <div class="sys-settings-db-backup db-backup-confirm-modal">
+      <a-alert type={type} show-icon message={desc} class="db-backup-confirm-alert" />
+      <a-descriptions class="db-backup-descriptions" bordered column={1} size="small">
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.fileName")}>
+          <span class="path-value">{file.name}</span>
+        </a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.fileSize")}>{formatSize(file.size)}</a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.fileMtime")}>{formatTime(file.mtime)}</a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.encryption")}>{getEncryptionLabel(t, file.encryption)}</a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.backupSource")}>{getBackupSourceLabel(t, file.backupSource)}</a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.signatureSource")}>{getSignatureSourceLabel(t, file.source)}</a-descriptions-item>
+      </a-descriptions>
     </div>
   );
 }
@@ -537,7 +410,8 @@ function renderBackupConfirmContent(file: api.DbBackupFileItem, desc: string) {
 function onDeleteBackupFile(file: api.DbBackupFileItem) {
   Modal.confirm({
     title: t("certd.sys.settings.dbBackup.deleteConfirmTitle"),
-    content: renderBackupConfirmContent(file, t("certd.sys.settings.dbBackup.deleteConfirmDesc")),
+    width: 560,
+    content: renderBackupConfirmContent(file, t("certd.sys.settings.dbBackup.deleteConfirmDesc"), "warning"),
     okText: t("certd.sys.settings.dbBackup.deleteFile"),
     cancelText: t("certd.common.cancel"),
     okButtonProps: { danger: true },
@@ -562,34 +436,40 @@ function onExportBackupFile(file: api.DbBackupFileItem) {
   }
   Modal.confirm({
     title: t("certd.sys.settings.dbBackup.exportConfirmTitle"),
-    content: renderBackupConfirmContent(file, t("certd.sys.settings.dbBackup.exportConfirmContent")),
+    width: 560,
+    content: renderBackupConfirmContent(file, t("certd.sys.settings.dbBackup.exportConfirmContent"), "warning"),
     okText: t("certd.sys.settings.dbBackup.exportEncrypted"),
     cancelText: t("certd.common.cancel"),
     async onOk() {
-      exportingFile.value = file.name;
-      try {
-        const res: any = await api.DownloadDbBackupFile({ dir: activeDir.value, filename: file.name });
-        const data = res?.data ?? res;
-        const blob = data instanceof Blob ? data : new Blob([data]);
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = file.name;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-        notification.success({ message: t("certd.sys.settings.dbBackup.exportSuccess", { filename: file.name }) });
-      } catch (e: any) {
-        notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.exportFailed") });
-      } finally {
-        exportingFile.value = "";
-      }
+      await openStepUp(t("certd.sys.settings.dbBackup.exportStepUpTitle"), t("certd.sys.settings.dbBackup.exportStepUpDesc"), async () => {
+        exportingFile.value = file.name;
+        try {
+          const verifyToken = getSecretAccessToken();
+          const res: any = await api.DownloadDbBackupFile({ dir: activeDir.value, filename: file.name, verifyToken });
+          const data = res?.data ?? res;
+          const blob = data instanceof Blob ? data : new Blob([data]);
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = file.name;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          URL.revokeObjectURL(url);
+          notification.success({ message: t("certd.sys.settings.dbBackup.exportSuccess", { filename: file.name }) });
+        } catch (e: any) {
+          notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.exportFailed") });
+        } finally {
+          exportingFile.value = "";
+        }
+      });
     },
   });
 }
 
 const backupModalOpen = ref(false);
+const backupInfoLoading = ref(false);
+const backupInfo = ref<api.DbBackupInfo | null>(null);
 const backupRunning = ref(false);
 const backupForm = reactive({
   filePrefix: "Certd_db_backup",
@@ -597,64 +477,95 @@ const backupForm = reactive({
   backupPassword: "",
   backupKey: "",
   pgDumpPath: "",
-  allowMysqlEngineCheckFailure: false,
-  retainDays: null as number | null,
 });
 
-function openBackupDialog() {
+function formatDbType(dbType?: string) {
+  if (dbType === "sqlite") {
+    return "SQLite";
+  }
+  if (dbType === "mysql") {
+    return "MySQL";
+  }
+  if (dbType === "mariadb") {
+    return "MariaDB";
+  }
+  if (dbType === "postgres") {
+    return "PostgreSQL";
+  }
+  return dbType || "-";
+}
+
+const backupDbTypeLabel = computed(() => formatDbType(backupInfo.value?.dbType));
+
+const pgDumpStatusLabel = computed(() => {
+  const info = backupInfo.value;
+  if (!info || info.dbType !== "postgres") {
+    return "-";
+  }
+  if (info.pgDumpAvailable) {
+    return t("certd.sys.settings.dbBackup.pgDumpDetected");
+  }
+  return t("certd.sys.settings.dbBackup.pgDumpNotFound");
+});
+
+async function loadBackupInfo() {
+  backupInfoLoading.value = true;
+  try {
+    backupInfo.value = await api.GetDbBackupInfo();
+  } catch (e: any) {
+    backupInfo.value = null;
+    notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.backupInfoLoadFailed") });
+  } finally {
+    backupInfoLoading.value = false;
+  }
+}
+
+async function openBackupDialog() {
   backupModalOpen.value = true;
+  await loadBackupInfo();
 }
 
 function getEncryptionModeLabel(mode?: string) {
-  if (mode === "key") {
-    return t("certd.sys.settings.dbBackup.encryptionKey");
-  }
-  if (mode === "password") {
-    return t("certd.sys.settings.dbBackup.encryptionPassword");
-  }
-  if (mode === "none") {
-    return t("certd.sys.settings.dbBackup.encryptionPlain");
-  }
-  return "-";
+  return getEncryptionLabel(t, mode);
 }
 
 async function executeBackup(allowPlaintext: boolean) {
-  const doBackup = async () => {
-    backupRunning.value = true;
-    try {
-      const verifyToken = getSecretAccessToken();
-      const res = await api.RunDbBackup({
-        dir: activeDir.value,
-        filePrefix: backupForm.filePrefix,
-        withUpload: backupForm.withUpload,
-        backupPassword: backupForm.backupPassword || undefined,
-        backupKey: backupForm.backupKey || undefined,
-        retainDays: backupForm.retainDays == null ? undefined : backupForm.retainDays,
-        pgDumpPath: backupForm.pgDumpPath || undefined,
-        allowMysqlEngineCheckFailure: backupForm.allowMysqlEngineCheckFailure,
-        allowPlaintext,
-        verifyToken,
-      });
-      notification.success({
-        message: t("certd.sys.settings.dbBackup.backupSuccessWithMode", {
-          filename: res.filename,
-          mode: getEncryptionModeLabel(res.encryption),
-        }),
-        duration: 6,
-      });
-      backupModalOpen.value = false;
-      backupForm.backupPassword = "";
-      await loadFiles();
-    } catch (e: any) {
-      notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.backupFailed") });
-    } finally {
-      backupRunning.value = false;
+  backupRunning.value = true;
+  try {
+    const options: api.DbBackupRunOptions = {
+      dir: activeDir.value,
+      filePrefix: backupForm.filePrefix,
+      withUpload: backupForm.withUpload,
+      backupPassword: backupForm.backupPassword || undefined,
+      backupKey: backupForm.backupKey || undefined,
+      allowPlaintext,
+    };
+    if (backupInfo.value?.pgDumpPathRequired) {
+      options.pgDumpPath = backupForm.pgDumpPath.trim() || undefined;
     }
-  };
-  await openStepUp(t("certd.sys.settings.dbBackup.backupStepUpTitle"), t("certd.sys.settings.dbBackup.backupStepUpDesc"), doBackup);
+    const res = await api.RunDbBackup(options);
+    notification.success({
+      message: t("certd.sys.settings.dbBackup.backupSuccessWithMode", {
+        filename: res.filename,
+        mode: getEncryptionModeLabel(res.encryption),
+      }),
+      duration: 6,
+    });
+    backupModalOpen.value = false;
+    backupForm.backupPassword = "";
+    await loadFiles();
+  } catch (e: any) {
+    notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.backupFailed") });
+  } finally {
+    backupRunning.value = false;
+  }
 }
 
 async function submitBackup() {
+  if (backupInfo.value?.pgDumpPathRequired && !backupForm.pgDumpPath.trim()) {
+    notification.warning({ message: t("certd.sys.settings.dbBackup.pgDumpNotFound") });
+    return;
+  }
   const hasEncryption = Boolean(backupForm.backupPassword || backupForm.backupKey.trim());
   if (!hasEncryption) {
     Modal.confirm({
@@ -698,6 +609,13 @@ const untrustedSignature = computed(() => {
   return null;
 });
 
+const restoreFileEncryption = computed(() => {
+  if (restoreNeedEncryption.value) {
+    return restoreNeedEncryption.value;
+  }
+  return restoreFile.value?.encryption || "unknown";
+});
+
 function clearTrustCountdown() {
   if (trustCountdownTimer) {
     clearInterval(trustCountdownTimer);
@@ -724,35 +642,14 @@ const previewFileColumns = computed(() => [
   { title: t("certd.sys.settings.dbBackup.fileSize"), dataIndex: "size", key: "size" },
 ]);
 
-const databaseTypeLabel = computed(() => {
-  const type = manifest.value?.database_type;
-  if (type === "sqlite") {
-    return "SQLite";
-  }
-  if (type === "mysql") {
-    return "MySQL";
-  }
-  if (type === "mariadb") {
-    return "MariaDB";
-  }
-  if (type === "postgres") {
-    return "PostgreSQL";
-  }
-  return type || "-";
-});
+const databaseTypeLabel = computed(() => formatDbType(manifest.value?.database_type));
 
 const backupSourceLabel = computed(() => {
   const source = manifest.value?.backup_source;
-  if (source === "pipeline") {
-    return t("certd.sys.settings.dbBackup.sourcePipeline");
+  if (!source) {
+    return "-";
   }
-  if (source === "manual") {
-    return t("certd.sys.settings.dbBackup.sourceManual");
-  }
-  if (source === "prerestore") {
-    return t("certd.sys.settings.dbBackup.sourcePrerestore");
-  }
-  return "-";
+  return getBackupSourceLabel(t, source);
 });
 
 const encryptionLabel = computed(() => {
@@ -768,13 +665,7 @@ const encryptionLabel = computed(() => {
 
 const encryptionColor = computed(() => {
   const encryption = restorePreview.value?.encryption;
-  if (encryption === "key") {
-    return "green";
-  }
-  if (encryption === "password") {
-    return "purple";
-  }
-  return "orange";
+  return getEncryptionColor(encryption);
 });
 
 const adminModeLabel = computed(() => {
@@ -844,11 +735,13 @@ async function runPreview() {
       clearTrustCountdown();
     }
     if (res.signatureSource && restoreFile.value) {
+      const targetName = restoreFile.value.name;
       restoreFile.value.source = res.signatureSource;
-      const target = files.value.find(item => item.name === restoreFile.value?.name);
+      const target = files.value.find(item => item.name === targetName);
       if (target) {
         target.source = res.signatureSource;
       }
+      crudExpose.doRefresh();
     }
   } catch (e: any) {
     notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.previewFailed") });
@@ -904,6 +797,8 @@ async function confirmRestore() {
       });
       closeRestoreModal();
       await loadFiles();
+    } catch (e: any) {
+      notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.restoreFailed") });
     } finally {
       restoreRunning.value = false;
     }
@@ -1027,10 +922,26 @@ async function onSaveTrustedKeyRemark(item: api.DbBackupSigningKeyInfo) {
   await openStepUp(t("certd.sys.settings.dbBackup.signingKeyStepUpTitle"), t("certd.sys.settings.dbBackup.signingKeyStepUpDesc"), doSave);
 }
 
+function renderSigningKeyDeleteContent(item: api.DbBackupSigningKeyInfo) {
+  return (
+    <div class="sys-settings-db-backup db-backup-confirm-modal">
+      <a-alert type="warning" show-icon message={t("certd.sys.settings.dbBackup.signingKeyDeleteContent")} class="db-backup-confirm-alert" />
+      <a-descriptions class="db-backup-descriptions" bordered column={1} size="small">
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.keyId")}>
+          <span class="path-value">{item.keyId}</span>
+        </a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.signer")}>{item.signer}</a-descriptions-item>
+        <a-descriptions-item label={t("certd.sys.settings.dbBackup.remark")}>{item.remark || t("certd.sys.settings.dbBackup.noRemark")}</a-descriptions-item>
+      </a-descriptions>
+    </div>
+  );
+}
+
 function onDeleteTrustedKey(item: api.DbBackupSigningKeyInfo) {
   Modal.confirm({
     title: t("certd.sys.settings.dbBackup.signingKeyDeleteTitle"),
-    content: t("certd.sys.settings.dbBackup.signingKeyDeleteContent"),
+    width: 520,
+    content: renderSigningKeyDeleteContent(item),
     okText: t("certd.common.confirm"),
     cancelText: t("certd.common.cancel"),
     okButtonProps: { danger: true },
@@ -1042,7 +953,7 @@ function onDeleteTrustedKey(item: api.DbBackupSigningKeyInfo) {
           applySigningKeysResult(res);
           notification.success({ message: t("certd.sys.settings.dbBackup.signingKeyDeleteSuccess") });
         } catch (e: any) {
-          notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.signingKeyImportFailed") });
+          notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.signingKeyDeleteFailed") });
         }
       };
       await openStepUp(t("certd.sys.settings.dbBackup.signingKeyStepUpTitle"), t("certd.sys.settings.dbBackup.signingKeyStepUpDesc"), doDelete);
@@ -1060,8 +971,19 @@ onMounted(async () => {
 </script>
 
 <style lang="less">
+.page-sys-settings .sys-settings-form.sys-settings-db-backup {
+  width: 1200px;
+}
+
 .sys-settings-db-backup {
+  .db-backup-page {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
   .db-backup-dir-panel {
+    flex: none;
     padding: 14px 16px;
     border: 1px solid #e5eaf1;
     border-radius: 10px;
@@ -1112,6 +1034,7 @@ onMounted(async () => {
 
   .db-backup-list-head {
     display: flex;
+    flex: none;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
@@ -1125,251 +1048,109 @@ onMounted(async () => {
   }
 
   .db-backup-list-tip {
+    max-width: 760px;
     color: #7b8794;
     font-size: 12px;
+    line-height: 18px;
   }
 
-  .db-backup-card-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-    gap: 12px;
-  }
-
-  .db-backup-file-card {
+  .db-backup-crud-wrap {
     display: flex;
-    min-width: 0;
-    flex-direction: column;
-    gap: 12px;
-    padding: 16px;
-    border: 1px solid #e5eaf1;
-    border-radius: 10px;
-    background: linear-gradient(180deg, #ffffff 0%, #fbfdff 100%);
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-    cursor: pointer;
-    transition:
-      border-color 160ms ease-out,
-      box-shadow 160ms ease-out,
-      transform 160ms ease-out;
-
-    &:hover {
-      border-color: #7dc4ff;
-      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
-      transform: translateY(-1px);
-    }
-
-    &:focus-visible {
-      outline: 2px solid rgba(0, 183, 255, 0.35);
-      outline-offset: 1px;
-    }
-  }
-
-  .db-backup-card-head {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-  }
-
-  .db-backup-card-icon {
-    display: flex;
-    width: 38px;
-    height: 38px;
-    flex: none;
-    align-items: center;
-    justify-content: center;
-    border-radius: 10px;
-    color: #8c8c8c;
-    background: rgba(140, 140, 140, 0.12);
-    font-size: 20px;
-
-    &.is-none {
-      color: #d48806;
-      background: rgba(250, 173, 20, 0.14);
-    }
-
-    &.is-password {
-      color: #722ed1;
-      background: rgba(114, 46, 209, 0.1);
-    }
-
-    &.is-key {
-      color: #389e0d;
-      background: rgba(82, 196, 26, 0.12);
-    }
-
-    &.is-unknown {
-      color: #8c8c8c;
-      background: rgba(140, 140, 140, 0.12);
-    }
-  }
-
-  .db-backup-card-title {
-    display: -webkit-box;
-    min-width: 0;
+    min-height: 0;
     flex: 1;
-    overflow: hidden;
-    color: #1f2937;
-    font-size: 14px;
-    font-weight: 600;
-    line-height: 21px;
-    word-break: break-all;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
+    flex-direction: column;
   }
 
-  .db-backup-card-tag {
+  .db-backup-crud {
+    height: calc(100vh - 360px);
+    min-height: 420px;
+  }
+
+  .db-backup-file-cell {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .db-backup-file-title {
+    min-width: 0;
+    overflow: hidden;
+    font-family: monospace;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .db-backup-modified-tag {
     flex: none;
     margin: 0;
-    border-radius: 6px;
   }
 
-  .db-backup-card-warning {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 8px;
-    border-radius: 6px;
-    color: #ad6800;
-    background: #fff7e6;
-    font-size: 12px;
-    line-height: 18px;
+  .db-backup-confirm-alert {
+    margin-bottom: 12px;
   }
 
-  .db-backup-card-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding-top: 10px;
-    border-top: 1px dashed #e8edf3;
-  }
-
-  .db-backup-card-meta-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 13px;
-
-    .meta-label {
-      color: #7b8794;
-    }
-
-    .meta-value {
-      min-width: 0;
-      color: #1f2937;
-      font-weight: 500;
-      text-align: right;
-      word-break: break-all;
-    }
-  }
-
-  .db-backup-card-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-top: auto;
-    padding-top: 10px;
-    border-top: 1px solid #f0f2f5;
-  }
-
-  .db-backup-card-actions {
-    display: flex;
-    flex: none;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .db-backup-confirm-info {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    margin-top: 8px;
-    padding: 12px;
+  .db-backup-basic-info,
+  .db-backup-credential-panel,
+  .db-backup-panel {
+    padding: 14px 16px;
     border: 1px solid #e5eaf1;
-    border-radius: 8px;
-    background: #fbfdff;
+    border-radius: 10px;
+    background: #ffffff;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   }
 
-  .db-backup-confirm-desc {
-    color: rgba(0, 0, 0, 0.65);
-    font-size: 13px;
-    line-height: 20px;
+  .db-backup-panel + .db-backup-panel {
+    margin-top: 14px;
   }
 
-  .db-backup-confirm-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    font-size: 13px;
-    line-height: 20px;
+  .db-backup-panel-head {
+    margin-bottom: 12px;
   }
 
-  .db-backup-confirm-row .confirm-label {
-    flex: none;
-    width: 76px;
-    color: rgba(0, 0, 0, 0.45);
+  .db-backup-panel-title {
+    color: #1f2937;
+    font-weight: 600;
   }
 
-  .db-backup-confirm-row .confirm-value {
-    min-width: 0;
-    color: rgba(0, 0, 0, 0.85);
-    word-break: break-all;
-  }
-
-  .db-backup-card-tip {
+  .db-backup-panel-desc {
+    margin-top: 4px;
     color: #7b8794;
     font-size: 12px;
     line-height: 18px;
   }
 
-  .db-backup-empty {
-    padding: 48px 0;
+  .db-backup-basic-info {
+    margin-bottom: 14px;
   }
 
-  .file-name {
-    word-break: break-all;
-    font-family: monospace;
+  .db-backup-basic-info .db-backup-panel-title {
+    margin-bottom: 10px;
   }
 
-  .db-backup-number-input {
-    width: 180px;
-  }
-}
-
-.db-backup-restore-content {
-  .db-backup-restore-loading {
-    padding: 24px 0;
-    text-align: center;
-    color: rgba(0, 0, 0, 0.45);
+  .db-backup-credential-panel {
+    padding-top: 16px;
   }
 
-  .db-backup-untrusted-panel {
-    margin-bottom: 16px;
-    padding: 12px 14px;
-    border: 1px solid #ffe58f;
-    border-radius: 10px;
-    background: #fffbe6;
-  }
-
-  .db-backup-untrusted-actions {
+  .db-backup-credential-actions {
     display: flex;
-    align-items: center;
     justify-content: flex-end;
-    gap: 10px;
-    margin-top: 10px;
+    gap: 8px;
+    margin-top: 4px;
   }
 
-  .trust-countdown {
-    color: #d48806;
+  .db-backup-pem-input {
+    font-family: monospace;
     font-size: 12px;
+    line-height: 18px;
   }
 
-  .db-backup-risk-accept {
-    margin: -8px 0 16px;
-    padding: 10px 12px;
-    border: 1px solid #ffe58f;
-    border-radius: 8px;
-    background: #fffbe6;
+  .db-backup-manual-info {
+    margin-bottom: 16px;
+  }
+
+  .db-backup-descriptions {
+    width: 100%;
   }
 
   .db-backup-signing-content {
@@ -1377,18 +1158,13 @@ onMounted(async () => {
       display: flex;
       justify-content: flex-end;
       gap: 8px;
-      margin-top: 10px;
-    }
-
-    .db-backup-signing-helper {
-      margin-top: 8px;
+      margin-top: 12px;
     }
 
     .db-backup-trusted-key-list {
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      margin-bottom: 16px;
+      gap: 10px;
     }
 
     .db-backup-trusted-key-item {
@@ -1410,13 +1186,13 @@ onMounted(async () => {
     .trusted-key-id {
       color: #1f2937;
       font-family: monospace;
-      font-size: 13px;
+      font-size: 12px;
       word-break: break-all;
     }
 
     .trusted-key-signer {
-      margin-top: 2px;
-      color: rgba(0, 0, 0, 0.45);
+      margin-top: 4px;
+      color: rgba(0, 0, 0, 0.55);
       font-size: 12px;
       word-break: break-all;
     }
@@ -1437,59 +1213,86 @@ onMounted(async () => {
       gap: 8px;
       margin-top: 6px;
     }
+  }
 
-    .db-backup-descriptions {
-      margin-bottom: 8px;
+  .db-backup-restore-content {
+    .db-backup-restore-loading {
+      padding: 24px 0;
+      text-align: center;
+      color: rgba(0, 0, 0, 0.45);
     }
-  }
 
-  .db-backup-preview-header {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 12px;
-  }
+    .db-backup-untrusted-panel {
+      margin-bottom: 16px;
+      padding: 14px 16px;
+      border: 1px solid #ffe58f;
+      border-radius: 10px;
+      background: #fffbe6;
+    }
 
-  .db-backup-section-title {
-    margin: 16px 0 8px;
-    font-weight: 600;
-  }
+    .db-backup-untrusted-panel .db-backup-panel-title {
+      margin-bottom: 10px;
+    }
 
-  .db-backup-descriptions {
-    width: 100%;
-  }
+    .db-backup-untrusted-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 12px;
+    }
 
-  .db-backup-upload-option {
-    margin-top: 16px;
-    padding: 12px 14px;
-    border: 1px solid #e8edf3;
-    border-radius: 8px;
-    background: #fafcff;
+    .trust-countdown {
+      color: #d48806;
+      font-size: 12px;
+    }
 
-    .db-backup-upload-option-title {
-      margin-bottom: 8px;
+    .db-backup-preview-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .db-backup-section-title {
+      margin: 16px 0 8px;
+      color: #1f2937;
       font-weight: 600;
     }
 
-    .db-backup-upload-option-label {
-      margin-left: 8px;
+    .db-backup-upload-option {
+      margin-top: 16px;
+      padding: 12px 14px;
+      border: 1px solid #e8edf3;
+      border-radius: 8px;
+      background: #fafcff;
+
+      .db-backup-upload-option-title {
+        margin-bottom: 8px;
+        font-weight: 600;
+      }
+
+      .db-backup-upload-option-label {
+        margin-left: 8px;
+      }
+    }
+
+    .db-backup-restore-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 16px;
     }
   }
 
-  .db-backup-restore-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 16px;
+  .file-name {
+    word-break: break-all;
+    font-family: monospace;
   }
 }
 
 @media (max-width: 720px) {
   .sys-settings-db-backup {
-    .db-backup-card-grid {
-      grid-template-columns: 1fr;
-    }
-
     .db-backup-dir-box {
       flex-wrap: wrap;
       min-width: 0;
@@ -1500,34 +1303,22 @@ onMounted(async () => {
       flex: 1;
       min-width: 180px;
     }
+
+    .db-backup-crud {
+      height: calc(100vh - 420px);
+      min-height: 360px;
+    }
   }
 }
 
 .dark .sys-settings-db-backup {
-  .db-backup-confirm-info {
-    border-color: rgba(148, 163, 184, 0.24);
-    background: rgba(31, 41, 55, 0.72);
-  }
-
-  .db-backup-confirm-desc,
-  .db-backup-confirm-row .confirm-value {
-    color: rgba(255, 255, 255, 0.88);
-  }
-
-  .db-backup-confirm-row .confirm-label {
-    color: rgba(255, 255, 255, 0.45);
-  }
-
   .db-backup-dir-panel,
-  .db-backup-file-card {
+  .db-backup-basic-info,
+  .db-backup-credential-panel,
+  .db-backup-panel {
     border-color: rgba(148, 163, 184, 0.24);
     background: linear-gradient(180deg, rgba(31, 41, 55, 0.96) 0%, rgba(24, 32, 45, 0.96) 100%);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  }
-
-  .db-backup-file-card:hover {
-    border-color: rgba(125, 196, 255, 0.7);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   }
 
   .db-backup-resolved-path {
@@ -1535,47 +1326,19 @@ onMounted(async () => {
   }
 
   .db-backup-list-title,
-  .db-backup-card-title,
-  .db-backup-source-tag {
-    margin: 0;
-    border-radius: 6px;
-  }
-
-  .db-backup-card-meta-row .meta-value {
+  .db-backup-panel-title,
+  .db-backup-section-title,
+  .db-backup-file-title,
+  .trusted-key-id {
     color: rgba(255, 255, 255, 0.88);
   }
 
   .db-backup-list-tip,
-  .db-backup-card-tip,
-  .db-backup-card-meta-row .meta-label {
+  .db-backup-panel-desc,
+  .trusted-key-signer {
     color: rgba(255, 255, 255, 0.45);
   }
 
-  .db-backup-card-warning {
-    color: #ffd591;
-    background: rgba(250, 173, 20, 0.16);
-  }
-
-  .db-backup-card-meta {
-    border-top-color: rgba(255, 255, 255, 0.12);
-  }
-
-  .db-backup-card-footer {
-    border-top-color: rgba(255, 255, 255, 0.1);
-  }
-}
-
-.dark .db-backup-restore-content {
-  .db-backup-restore-loading {
-    color: rgba(255, 255, 255, 0.45);
-  }
-
-  .db-backup-upload-option {
-    border-color: rgba(148, 163, 184, 0.24);
-    background: rgba(31, 41, 55, 0.72);
-  }
-
-  .db-backup-risk-accept,
   .db-backup-untrusted-panel {
     border-color: rgba(250, 173, 20, 0.35);
     background: rgba(250, 173, 20, 0.12);
@@ -1584,20 +1347,15 @@ onMounted(async () => {
   .trust-countdown {
     color: #ffd591;
   }
-}
 
-.dark .db-backup-signing-content {
-  .db-backup-trusted-key-item {
+  .db-backup-upload-option {
     border-color: rgba(148, 163, 184, 0.24);
     background: rgba(31, 41, 55, 0.72);
   }
 
-  .trusted-key-id {
-    color: rgba(255, 255, 255, 0.88);
-  }
-
-  .trusted-key-signer {
-    color: rgba(255, 255, 255, 0.45);
+  .db-backup-trusted-key-item {
+    border-color: rgba(148, 163, 184, 0.24);
+    background: rgba(31, 41, 55, 0.72);
   }
 
   .trusted-key-no-remark {
