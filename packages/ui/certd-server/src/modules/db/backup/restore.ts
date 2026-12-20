@@ -1,0 +1,1178 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import type { ILogger } from "@certd/basic";
+import type { DbBackupConfig, DbBackupType } from "./config.js";
+import { decryptBackupArchive } from "./encryption.js";
+import { writeMysqlCredentialsFile, writePgCredentialsFile } from "./credentials.js";
+import { buildMysqlRestoreArgs, detectMysqlClientFlavor, type MysqlClientFlavor } from "./mysql.js";
+import { buildPgDumpEnv, buildPgRestoreArgs, resolvePsqlExecutable } from "./postgres.js";
+import { buildIsolatedEnv, isCommandNotFound, runProcess } from "./process-runner.js";
+import { resolveLocalBackupDir } from "./runner.js";
+import { resolveSslConfig } from "./ssl.js";
+import { withTempDir } from "./temp.js";
+import { extractBackupZipEntryToFile, verifyBackupZip, type BackupZipLimits } from "./zip-verify.js";
+import { isStandardBackupFileName, type BackupManifest } from "./archive.js";
+import { verifyBackupManifestSignature, type BackupSignatureState } from "./signing.js";
+
+const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
+const SQLITE_FILE_MAGIC = Buffer.from("SQLite format 3\u0000", "ascii");
+
+export type BackupArchiveEncryption = "plain" | "password" | "key";
+
+export type BackupArchiveAccess = {
+  zipPath: string;
+  password?: string;
+  encryption: BackupArchiveEncryption;
+  manifest: BackupManifest;
+};
+
+export type BackupArchiveNeedCredential = {
+  needCredential: true;
+  encryption: "password" | "key";
+};
+
+export type BackupPreviewResult = {
+  needCredential?: false;
+  encryption: BackupArchiveEncryption;
+  manifest: BackupManifest;
+  databaseFile: string | null;
+  filenameModified: boolean;
+  signature: BackupSignatureState;
+};
+
+export type OpenBackupArchiveOptions = {
+  filePath: string;
+  tempDir: string;
+  password?: string;
+  fallbackPassword?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  zipLimits?: Partial<BackupZipLimits>;
+  timeoutMs?: number;
+  logger: ILogger;
+  signal?: AbortSignal;
+};
+
+export async function resolveBackupFile(backupDir: string | undefined, filename: string) {
+  const dir = resolveLocalBackupDir(backupDir);
+  const name = String(filename || "").trim();
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\") || path.basename(name) !== name) {
+    throw new Error("备份文件名不合法");
+  }
+  const filePath = path.resolve(dir, name);
+  if (path.dirname(filePath) !== dir) {
+    throw new Error("备份文件路径不合法");
+  }
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.lstat(filePath);
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      throw new Error("备份文件不存在");
+    }
+    throw e;
+  }
+  if (!stat.isFile()) {
+    throw new Error("备份文件不存在或不是普通文件");
+  }
+  return { dir, filename: name, filePath };
+}
+
+async function isKeyEncryptedArchive(filePath: string) {
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(KEY_ARCHIVE_MAGIC.length);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    if (bytesRead < buffer.length) {
+      return false;
+    }
+    return buffer.equals(KEY_ARCHIVE_MAGIC);
+  } finally {
+    await handle.close();
+  }
+}
+
+function isNeedZipPasswordError(error: unknown) {
+  const message = String((error as Error)?.message || error || "");
+  return message.includes("请提供ZIP密码") || message.includes("使用了不支持的加密格式");
+}
+
+async function verifyZipWithOptionalPassword(
+  zipPath: string,
+  password: string | undefined,
+  fallbackPassword?: string,
+  limits?: Partial<BackupZipLimits>,
+  timeoutMs?: number
+) {
+  try {
+    const manifest = await verifyBackupZip(zipPath, { limits, timeoutMs });
+    return { needPassword: false as const, encrypted: false, manifest, usedPassword: undefined as string | undefined };
+  } catch (e) {
+    if (!isNeedZipPasswordError(e)) {
+      throw e;
+    }
+    if (password) {
+      const manifest = await verifyBackupZip(zipPath, { password, limits, timeoutMs });
+      return { needPassword: false as const, encrypted: true, manifest, usedPassword: password };
+    }
+    if (fallbackPassword) {
+      try {
+        const manifest = await verifyBackupZip(zipPath, { password: fallbackPassword, limits, timeoutMs });
+        return { needPassword: false as const, encrypted: true, manifest, usedPassword: fallbackPassword };
+      } catch (fallbackError) {
+        // 非系统恢复前自动备份，继续提示用户输入密码
+      }
+    }
+    return { needPassword: true as const, encrypted: true, manifest: null, usedPassword: undefined as string | undefined };
+  }
+}
+
+/**
+ * 依据文件内容（而非文件名）识别加密方式并读取备份包：
+ * - 文件头为 CDBKKEY1：RSA公钥加密文件；
+ * - ZIP中央目录条目使用AES加密：ZIP密码加密；
+ * - 其余按普通ZIP校验。
+ */
+export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise<BackupArchiveAccess | BackupArchiveNeedCredential> {
+  const keyEncrypted = await isKeyEncryptedArchive(opts.filePath);
+  if (keyEncrypted) {
+    if (!opts.privateKey || !opts.privateKey.trim()) {
+      return { needCredential: true, encryption: "key" };
+    }
+    const zipPath = path.join(opts.tempDir, "decrypted_backup.zip");
+    await decryptBackupArchive({
+      inputPath: opts.filePath,
+      outputPath: zipPath,
+      privateKey: opts.privateKey,
+      privateKeyPassphrase: opts.privateKeyPassphrase,
+      signal: opts.signal,
+    });
+    const zipResult = await verifyZipWithOptionalPassword(zipPath, opts.password, opts.fallbackPassword, opts.zipLimits, opts.timeoutMs);
+    if (zipResult.needPassword) {
+      return { needCredential: true, encryption: "password" };
+    }
+    return {
+      zipPath,
+      password: zipResult.usedPassword,
+      encryption: "key",
+      manifest: zipResult.manifest,
+    };
+  }
+
+  const zipResult = await verifyZipWithOptionalPassword(opts.filePath, opts.password, opts.fallbackPassword, opts.zipLimits, opts.timeoutMs);
+  if (zipResult.needPassword) {
+    return { needCredential: true, encryption: "password" };
+  }
+  return {
+    zipPath: opts.filePath,
+    password: zipResult.usedPassword,
+    encryption: zipResult.encrypted ? "password" : "plain",
+    manifest: zipResult.manifest,
+  };
+}
+
+function isMysqlGroup(type: string) {
+  return type === "mysql" || type === "mariadb";
+}
+
+export function isCompatibleDatabaseType(backupType: DbBackupType, currentType: DbBackupType) {
+  if (backupType === currentType) {
+    return true;
+  }
+  return isMysqlGroup(backupType) && isMysqlGroup(currentType);
+}
+
+export function isUploadEntryName(name: string) {
+  return /^upload(?:-\d{8})?\//.test(name);
+}
+
+export function resolveDatabaseDumpFilename(manifest: BackupManifest, currentType: DbBackupType) {
+  const files = (manifest.files || []).filter(file => file.name !== "manifest.json" && !isUploadEntryName(file.name));
+  const expectedExt = currentType === "sqlite" ? ".sqlite" : ".sql";
+  const matched = files.find(file => file.name.toLowerCase().endsWith(expectedExt));
+  if (matched) {
+    return matched.name;
+  }
+  if (files.length === 1) {
+    return files[0].name;
+  }
+  return null;
+}
+
+export async function previewBackupArchive(opts: {
+  filePath: string;
+  filename?: string;
+  password?: string;
+  fallbackPassword?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  zipLimits?: Partial<BackupZipLimits>;
+  timeoutMs?: number;
+  currentDbType: DbBackupType;
+  trustedSigningPublicKeys?: string[];
+  logger: ILogger;
+  signal?: AbortSignal;
+}): Promise<BackupPreviewResult | BackupArchiveNeedCredential> {
+  return await withTempDir("certd_db_preview_", async tempDir => {
+    const opened = await openBackupArchive({
+      filePath: opts.filePath,
+      tempDir,
+      password: opts.password,
+      fallbackPassword: opts.fallbackPassword,
+      privateKey: opts.privateKey,
+      privateKeyPassphrase: opts.privateKeyPassphrase,
+      zipLimits: opts.zipLimits,
+      timeoutMs: opts.timeoutMs,
+      logger: opts.logger,
+      signal: opts.signal,
+    });
+    if ("needCredential" in opened) {
+      return opened;
+    }
+    const filename = opts.filename || path.basename(opts.filePath);
+    return {
+      needCredential: false,
+      encryption: opened.encryption,
+      manifest: opened.manifest,
+      databaseFile: resolveDatabaseDumpFilename(opened.manifest, opts.currentDbType),
+      filenameModified: !isStandardBackupFileName(filename),
+      signature: verifyBackupManifestSignature(opened.manifest, opts.trustedSigningPublicKeys || []),
+    };
+  });
+}
+
+function formatUploadDateLabel(date: Date) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}${month}${day}`;
+}
+
+function getUploadFolderName(entryName: string, manifest: BackupManifest) {
+  const match = entryName.match(/^(upload(?:-\d{8})?)\//);
+  if (!match) {
+    return null;
+  }
+  if (match[1] !== "upload") {
+    return match[1];
+  }
+  const createdAt = manifest.created_at ? new Date(manifest.created_at) : new Date();
+  const date = Number.isNaN(createdAt.getTime()) ? new Date() : createdAt;
+  return `upload-${formatUploadDateLabel(date)}`;
+}
+
+function getUploadRelativePath(entryName: string) {
+  const index = entryName.indexOf("/");
+  if (index < 0) {
+    return null;
+  }
+  return entryName.slice(index + 1);
+}
+
+async function createUniqueUploadStagingDir(dataDir: string, baseName: string) {
+  const safeBase = String(baseName || "upload-restore").replaceAll(/[^A-Za-z0-9._-]/g, "_");
+  await fs.promises.mkdir(dataDir, { recursive: true });
+  for (let index = 0; index < 100; index++) {
+    const name = index === 0 ? safeBase : `${safeBase}-${index}`;
+    const dir = path.join(dataDir, name);
+    try {
+      await fs.promises.mkdir(dir, { mode: 0o755 });
+      return dir;
+    } catch (e: any) {
+      if (e?.code === "EEXIST") {
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw new Error("无法创建唯一的上传文件恢复目录");
+}
+
+type SafeUploadTarget = {
+  targetPath: string;
+  dirProcPath: string;
+  fileName: string;
+  close: () => Promise<void>;
+};
+
+async function openSafeUploadTarget(rootDir: string, relativePath: string): Promise<SafeUploadTarget> {
+  const segments = relativePath.split("/");
+  const fileName = segments.pop();
+  if (!fileName || fileName === "." || fileName === ".." || segments.some(seg => !seg || seg === "." || seg === "..")) {
+    throw new Error("上传文件路径不合法");
+  }
+  const root = path.resolve(rootDir);
+  let rootStat: fs.Stats | null = null;
+  try {
+    rootStat = await fs.promises.lstat(root);
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") {
+      throw e;
+    }
+  }
+  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+    throw new Error("上传文件目标目录不安全");
+  }
+  await fs.promises.mkdir(root, { recursive: true });
+  const targetPath = path.resolve(root, ...segments, fileName);
+  if (!targetPath.startsWith(root + path.sep)) {
+    throw new Error("上传文件路径不合法");
+  }
+
+  if (process.platform === "linux" && fs.existsSync("/proc/self/fd")) {
+    const openDirFlags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0);
+    let currentFd = await fs.promises.open(root, openDirFlags);
+    const fds: fs.promises.FileHandle[] = [currentFd];
+    const closeAll = async () => {
+      for (const fd of fds.reverse()) {
+        await fd.close().catch(() => undefined);
+      }
+    };
+    try {
+      for (const segment of segments) {
+        if (!/^[A-Za-z0-9._ -]+$/.test(segment) || segment === "." || segment === "..") {
+          throw new Error("上传文件目标目录不安全");
+        }
+        const parentProcPath = `/proc/self/fd/${currentFd.fd}`;
+        let nextFd: fs.promises.FileHandle;
+        try {
+          nextFd = await fs.promises.open(`${parentProcPath}/${segment}`, openDirFlags);
+        } catch (e: any) {
+          if (e?.code !== "ENOENT") {
+            throw new Error("上传文件目标目录不安全");
+          }
+          await fs.promises.mkdir(`${parentProcPath}/${segment}`, { mode: 0o755 });
+          nextFd = await fs.promises.open(`${parentProcPath}/${segment}`, openDirFlags);
+        }
+        currentFd = nextFd;
+        fds.push(currentFd);
+      }
+      return {
+        targetPath,
+        dirProcPath: `/proc/self/fd/${currentFd.fd}`,
+        fileName,
+        close: closeAll,
+      };
+    } catch (e) {
+      await closeAll();
+      throw e;
+    }
+  }
+
+  // 非 Linux 环境的回退路径：逐级 lstat 拒绝符号链接目录
+  let current = root;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    let stat: fs.Stats | null = null;
+    try {
+      stat = await fs.promises.lstat(current);
+    } catch (e: any) {
+      if (e?.code !== "ENOENT") {
+        throw e;
+      }
+    }
+    if (stat) {
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error("上传文件目标目录不安全");
+      }
+    } else {
+      await fs.promises.mkdir(current);
+    }
+  }
+  return {
+    targetPath,
+    dirProcPath: path.dirname(targetPath),
+    fileName,
+    close: async () => undefined,
+  };
+}
+
+async function publishExtractedUploadFile(tempPath: string, target: SafeUploadTarget, overwrite: boolean) {
+  const targetPathInDir = `${target.dirProcPath}/${target.fileName}`;
+  if (overwrite) {
+    try {
+      await fs.promises.rename(tempPath, targetPathInDir);
+      return;
+    } catch (e: any) {
+      if (e?.code !== "EXDEV") {
+        throw e;
+      }
+    }
+    const partPath = `${target.dirProcPath}/.part-${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      await fs.promises.copyFile(tempPath, partPath, fs.constants.COPYFILE_EXCL);
+      await fs.promises.rename(partPath, targetPathInDir);
+      await fs.promises.rm(tempPath, { force: true });
+    } catch (e) {
+      await fs.promises.rm(partPath, { force: true }).catch(() => undefined);
+      throw e;
+    }
+    return;
+  }
+  try {
+    await fs.promises.link(tempPath, targetPathInDir);
+    await fs.promises.rm(tempPath, { force: true });
+    return;
+  } catch (e: any) {
+    if (e?.code === "EEXIST") {
+      throw new Error(`目标上传文件已存在，已阻止覆盖：${target.targetPath}`);
+    }
+    if (e?.code !== "EXDEV" && e?.code !== "EPERM" && e?.code !== "ENOSYS") {
+      throw e;
+    }
+  }
+  try {
+    await fs.promises.copyFile(tempPath, targetPathInDir, fs.constants.COPYFILE_EXCL);
+    await fs.promises.rm(tempPath, { force: true });
+  } catch (e: any) {
+    if (e?.code === "EEXIST") {
+      throw new Error(`目标上传文件已存在，已阻止覆盖：${target.targetPath}`);
+    }
+    throw e;
+  }
+}
+
+async function restoreSqliteDatabase(dumpPath: string, config: DbBackupConfig, logger: ILogger) {
+  const targetPath = config.database;
+  if (!targetPath || targetPath === ":memory:") {
+    throw new Error("SQLite数据库路径未配置或为内存数据库，无法恢复");
+  }
+  const headerHandle = await fs.promises.open(dumpPath, "r");
+  try {
+    const header = Buffer.alloc(SQLITE_FILE_MAGIC.length);
+    const { bytesRead } = await headerHandle.read(header, 0, header.length, 0);
+    if (bytesRead < header.length || !header.equals(SQLITE_FILE_MAGIC)) {
+      throw new Error("SQLite备份文件格式无效");
+    }
+  } finally {
+    await headerHandle.close();
+  }
+  let restored = false;
+  try {
+    const module = (await import("better-sqlite3")) as unknown as { default?: any };
+    if (module.default) {
+      const db = new module.default(dumpPath, { readonly: true, fileMustExist: true, timeout: 5000 });
+      try {
+        await db.backup(targetPath);
+        restored = true;
+      } finally {
+        try {
+          db.close();
+        } catch (e) {
+          // ignore close failure
+        }
+      }
+    }
+  } catch (e: any) {
+    const message = String(e?.message || e);
+    const nativeUnavailable =
+      e?.code === "ERR_DLOPEN_FAILED" ||
+      e?.code === "MODULE_NOT_FOUND" ||
+      message.includes("Could not locate the bindings file") ||
+      message.includes("Cannot find module 'better-sqlite3'");
+    if (!nativeUnavailable) {
+      throw e;
+    }
+    logger.warn("better-sqlite3不可用，尝试使用sqlite3命令行恢复数据库");
+  }
+  if (!restored) {
+    const escapedDumpPath = dumpPath.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+    try {
+      await runProcess({
+        cmd: "sqlite3",
+        args: [targetPath, `.restore "${escapedDumpPath}"`],
+        env: buildIsolatedEnv(),
+        logger,
+      });
+    } catch (e) {
+      if (isCommandNotFound(e)) {
+        throw new Error("SQLite恢复不可用：better-sqlite3加载失败且未找到sqlite3命令");
+      }
+      throw e;
+    }
+  }
+}
+
+async function restoreMysqlDatabase(opts: {
+  dumpPath: string;
+  config: DbBackupConfig;
+  tempDir: string;
+  timeoutMs?: number;
+  logger: ILogger;
+  signal?: AbortSignal;
+}) {
+  const { dumpPath, config, tempDir, logger, signal } = opts;
+  const candidates = config.type === "mariadb" ? ["mariadb", "mysql"] : ["mysql", "mariadb"];
+  const ssl = await resolveSslConfig(config.ssl, tempDir);
+  await withTempDir("certd_db_restore_cred_", async credentialsDir => {
+    const credentialsFile = await writeMysqlCredentialsFile(credentialsDir, config.password);
+    const env = buildIsolatedEnv();
+    for (const cmd of candidates) {
+      let flavor: MysqlClientFlavor;
+      try {
+        flavor = await detectMysqlClientFlavor(cmd, credentialsFile, env, {
+          config,
+          logger,
+          signal,
+        });
+      } catch (e) {
+        if (isCommandNotFound(e)) {
+          continue;
+        }
+        throw e;
+      }
+      const args = buildMysqlRestoreArgs({ config, credentialsFile, flavor, ssl });
+      await runProcess({
+        cmd,
+        args,
+        env,
+        logger,
+        stdinPath: dumpPath,
+        timeoutMs: opts.timeoutMs ?? 30 * 60 * 1000,
+        signal,
+        secrets: config.password ? [config.password] : [],
+      });
+      return;
+    }
+    throw new Error(`未找到可用的 MySQL 恢复命令（${candidates.join(" / ")}）`);
+  });
+}
+
+function parsePsqlVersion(versionText: string) {
+  const match = String(versionText || "").match(/psql\s*\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?/i);
+  if (!match) {
+    return null;
+  }
+  return { major: Number(match[1]), minor: Number(match[2] || 0) };
+}
+
+type PgSqlToken = {
+  type: "word" | "ident" | "string" | "punct";
+  value: string;
+};
+
+type PgSqlLexState = {
+  inSingleQuote: boolean;
+  singleQuoteBackslash: boolean;
+  inDoubleQuote: boolean;
+  doubleQuoteBuffer: string;
+  blockCommentDepth: number;
+  dollarTag: string | null;
+  lineComment: boolean;
+};
+
+const DANGEROUS_PG_FUNCTIONS = new Set([
+  "lo_import",
+  "lo_export",
+  "lo_create",
+  "lo_from_bytecode",
+  "pg_read_file",
+  "pg_read_binary_file",
+  "pg_write_file",
+  "pg_ls_dir",
+  "pg_stat_file",
+  "pg_execute_server_program",
+  "pg_read_log",
+  "pg_write_log",
+]);
+
+const PG_CREATE_MODIFIERS = new Set(["or", "replace", "temp", "temporary", "unlogged", "unique", "trusted", "procedural", "global", "local"]);
+
+function createPgSqlLexState(): PgSqlLexState {
+  return {
+    inSingleQuote: false,
+    singleQuoteBackslash: false,
+    inDoubleQuote: false,
+    doubleQuoteBuffer: "",
+    blockCommentDepth: 0,
+    dollarTag: null,
+    lineComment: false,
+  };
+}
+
+function isPgLexPlainState(state: PgSqlLexState) {
+  return !state.inSingleQuote && !state.inDoubleQuote && !state.dollarTag && state.blockCommentDepth === 0 && !state.lineComment;
+}
+
+function isPgWordStart(ch: string) {
+  return /[A-Za-z_]/.test(ch);
+}
+
+function isPgWordChar(ch: string) {
+  return /[A-Za-z0-9_$]/.test(ch);
+}
+
+function isPgPunctToken(token: PgSqlToken | undefined, value: string) {
+  return Boolean(token && token.type === "punct" && token.value === value);
+}
+
+function isPgWordToken(token: PgSqlToken | undefined, value: string) {
+  return Boolean(token && token.type === "word" && token.value === value);
+}
+
+function throwUnsafePgSql(label: string): never {
+  throw new Error(`PostgreSQL备份文件包含不安全的SQL内容（${label}），已拒绝恢复`);
+}
+
+function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
+  if (!tokens.length) {
+    return false;
+  }
+  const firstWord = tokens[0].type === "word" ? tokens[0].value : "";
+  if (firstWord === "do") {
+    throwUnsafePgSql("DO匿名代码块");
+  }
+  if (firstWord === "load") {
+    throwUnsafePgSql("LOAD动态库");
+  }
+  if (firstWord === "create") {
+    let index = 1;
+    while (index < tokens.length && tokens[index].type === "word" && PG_CREATE_MODIFIERS.has(tokens[index].value)) {
+      index++;
+    }
+    const target = tokens[index]?.type === "word" ? tokens[index].value : "";
+    if (target === "function" || target === "procedure" || target === "language" || target === "extension") {
+      throwUnsafePgSql("CREATE FUNCTION/PROCEDURE/LANGUAGE/EXTENSION");
+    }
+    if (target === "server") {
+      throwUnsafePgSql("CREATE SERVER");
+    }
+    if (target === "foreign" && isPgWordToken(tokens[index + 1], "data") && isPgWordToken(tokens[index + 2], "wrapper")) {
+      throwUnsafePgSql("CREATE FOREIGN DATA WRAPPER");
+    }
+    if (target === "user" && isPgWordToken(tokens[index + 1], "mapping")) {
+      throwUnsafePgSql("CREATE USER MAPPING");
+    }
+  }
+  if (firstWord === "alter") {
+    const next = tokens[1]?.type === "word" ? tokens[1].value : "";
+    if (next === "system") {
+      throwUnsafePgSql("ALTER SYSTEM");
+    }
+    if (next === "function" || next === "procedure" || next === "language") {
+      throwUnsafePgSql("ALTER FUNCTION/PROCEDURE/LANGUAGE");
+    }
+  }
+  if (firstWord === "set") {
+    let index = 1;
+    if (isPgWordToken(tokens[index], "session") || isPgWordToken(tokens[index], "local")) {
+      index++;
+    }
+    const target = tokens[index]?.type === "word" ? tokens[index].value : "";
+    if (target === "authorization") {
+      throwUnsafePgSql("SET AUTHORIZATION");
+    }
+    if (target === "role") {
+      throwUnsafePgSql("SET ROLE");
+    }
+  }
+
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token.type === "word" || token.type === "ident") {
+      if (DANGEROUS_PG_FUNCTIONS.has(token.value) && isPgPunctToken(tokens[index + 1], "(")) {
+        throwUnsafePgSql(`PostgreSQL服务端文件/命令函数 ${token.value}`);
+      }
+    }
+  }
+
+  if (firstWord === "copy") {
+    for (const token of tokens) {
+      if (token.type === "word" && token.value === "program") {
+        throwUnsafePgSql("COPY PROGRAM");
+      }
+    }
+    let copyFromStdin = false;
+    for (let index = 1; index < tokens.length; index++) {
+      const token = tokens[index];
+      if (token.type !== "word") {
+        continue;
+      }
+      if (token.value === "to") {
+        throwUnsafePgSql("COPY TO");
+      }
+      if (token.value === "from") {
+        const source = tokens[index + 1];
+        if (!isPgWordToken(source, "stdin")) {
+          throw new Error("PostgreSQL备份文件包含不支持的COPY来源，已拒绝恢复");
+        }
+        copyFromStdin = true;
+      }
+    }
+    if (!copyFromStdin) {
+      throw new Error("PostgreSQL备份文件包含不支持的COPY来源，已拒绝恢复");
+    }
+    return true;
+  }
+  return false;
+}
+
+function lexPostgresSqlLine(line: string, state: PgSqlLexState, tokens: PgSqlToken[], onToken: (token: PgSqlToken) => void, onStatement: () => void) {
+  let index = 0;
+  const length = line.length;
+  while (index < length) {
+    if (state.lineComment) {
+      if (line[index] === "\n" || line[index] === "\r") {
+        state.lineComment = false;
+      }
+      index++;
+      continue;
+    }
+    if (state.blockCommentDepth > 0) {
+      if (line.startsWith("/*", index)) {
+        state.blockCommentDepth++;
+        index += 2;
+        continue;
+      }
+      if (line.startsWith("*/", index)) {
+        state.blockCommentDepth--;
+        index += 2;
+        continue;
+      }
+      index++;
+      continue;
+    }
+    if (state.dollarTag) {
+      const closeIndex = line.indexOf(state.dollarTag, index);
+      if (closeIndex >= 0) {
+        index = closeIndex + state.dollarTag.length;
+        state.dollarTag = null;
+        onToken({ type: "string", value: "" });
+      } else {
+        index = length;
+      }
+      continue;
+    }
+    if (state.inSingleQuote) {
+      const ch = line[index];
+      if (state.singleQuoteBackslash && ch === "\\") {
+        index += 2;
+        continue;
+      }
+      if (ch === "'") {
+        if (line[index + 1] === "'") {
+          index += 2;
+          continue;
+        }
+        state.inSingleQuote = false;
+        state.singleQuoteBackslash = false;
+        onToken({ type: "string", value: "" });
+        index++;
+        continue;
+      }
+      index++;
+      continue;
+    }
+    if (state.inDoubleQuote) {
+      const ch = line[index];
+      if (ch === '"') {
+        if (line[index + 1] === '"') {
+          state.doubleQuoteBuffer += '"';
+          index += 2;
+          continue;
+        }
+        state.inDoubleQuote = false;
+        onToken({ type: "ident", value: state.doubleQuoteBuffer.toLowerCase() });
+        state.doubleQuoteBuffer = "";
+        index++;
+        continue;
+      }
+      state.doubleQuoteBuffer += ch;
+      index++;
+      continue;
+    }
+
+    const ch = line[index];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
+      index++;
+      continue;
+    }
+    if (line.startsWith("--", index)) {
+      state.lineComment = true;
+      index += 2;
+      continue;
+    }
+    if (line.startsWith("/*", index)) {
+      state.blockCommentDepth = 1;
+      index += 2;
+      continue;
+    }
+    if (ch === "'") {
+      state.inSingleQuote = true;
+      state.singleQuoteBackslash = false;
+      index++;
+      continue;
+    }
+    if (ch === '"') {
+      state.inDoubleQuote = true;
+      state.doubleQuoteBuffer = "";
+      index++;
+      continue;
+    }
+    if (ch === "$") {
+      const match = line.slice(index).match(/^\$([A-Za-z_][A-Za-z0-9_]*)?\$/);
+      if (match) {
+        state.dollarTag = match[0];
+        index += match[0].length;
+        continue;
+      }
+      index++;
+      continue;
+    }
+    if (ch === "\\") {
+      throw new Error(`PostgreSQL备份文件包含不安全的psql元命令，已拒绝恢复：${line.slice(index).trim().slice(0, 80)}`);
+    }
+    if (isPgWordStart(ch)) {
+      let end = index + 1;
+      while (end < length && isPgWordChar(line[end])) {
+        end++;
+      }
+      const word = line.slice(index, end);
+      if (end < length && line[end] === "'" && (word === "E" || word === "e")) {
+        state.inSingleQuote = true;
+        state.singleQuoteBackslash = true;
+        index = end + 1;
+        continue;
+      }
+      onToken({ type: "word", value: word.toLowerCase() });
+      index = end;
+      continue;
+    }
+    if (ch === ";") {
+      onToken({ type: "punct", value: ";" });
+      onStatement();
+      index++;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "," || ch === ".") {
+      onToken({ type: "punct", value: ch });
+      index++;
+      continue;
+    }
+    index++;
+  }
+}
+
+/**
+ * 将数据库dump转换为受限的psql恢复脚本：
+ * - 使用 psql 17.6+/18 的 \restrict 机制禁用所有psql反斜杠元命令（如 \! 执行系统命令）；
+ * - 移除旧dump自带的 \restrict/\unrestrict 标记，由恢复流程统一包裹；
+ * - 使用词法分析器跨行读取完整SQL语句（正确处理注释、字符串、美元引用和COPY数据），
+ *   拒绝DO匿名块、CREATE/ALTER FUNCTION/LANGUAGE/EXTENSION、COPY PROGRAM、服务端文件函数等危险SQL；
+ * - 仅允许 COPY ... FROM stdin 数据块，数据块内原样透传且必须以 \. 结束。
+ */
+async function buildSafePostgresRestoreSql(dumpPath: string, restoreSqlPath: string, tempDir: string) {
+  const restrictKey = crypto.randomBytes(24).toString("hex");
+  const source = fs.createReadStream(dumpPath, { encoding: "utf8" });
+  const target = await fs.promises.open(restoreSqlPath, "wx", 0o600);
+  let pending = "";
+  let outputBuffer = "";
+  let inCopyData = false;
+  let copyPendingAtLineEnd = false;
+  let tokens: PgSqlToken[] = [];
+  const lexState = createPgSqlLexState();
+  const flushOutput = async () => {
+    if (!outputBuffer) {
+      return;
+    }
+    const chunk = outputBuffer;
+    outputBuffer = "";
+    await target.write(chunk);
+  };
+  const appendOutput = async (text: string) => {
+    outputBuffer += text;
+    if (outputBuffer.length >= 64 * 1024) {
+      await flushOutput();
+    }
+  };
+  const processLine = async (line: string) => {
+    if (inCopyData) {
+      if (line.trim() === "\\.") {
+        inCopyData = false;
+      }
+      await appendOutput(line);
+      return;
+    }
+    if (isPgLexPlainState(lexState)) {
+      const trimmed = line.replace(/^\uFEFF/, "").trim();
+      if (/^\\(?:un)?restrict\s+[A-Za-z0-9+/=_-]+\s*$/.test(trimmed)) {
+        return;
+      }
+    }
+    const onToken = (token: PgSqlToken) => {
+      if (copyPendingAtLineEnd) {
+        throw new Error("PostgreSQL备份文件中的COPY FROM stdin语句后不允许在同一行继续执行其他SQL");
+      }
+      tokens.push(token);
+    };
+    const onStatement = () => {
+      const copyFromStdin = analyzePostgresStatement(tokens);
+      tokens = [];
+      if (copyFromStdin) {
+        copyPendingAtLineEnd = true;
+      }
+    };
+    lexPostgresSqlLine(line, lexState, tokens, onToken, onStatement);
+    await appendOutput(line);
+    if (copyPendingAtLineEnd) {
+      copyPendingAtLineEnd = false;
+      inCopyData = true;
+    }
+  };
+  try {
+    await appendOutput(`\\restrict ${restrictKey}\n`);
+    await appendOutput("DROP SCHEMA IF EXISTS public CASCADE;\nCREATE SCHEMA public;\n");
+    for await (const chunk of source) {
+      pending += chunk as string;
+      let lineEnd = pending.indexOf("\n");
+      while (lineEnd >= 0) {
+        const line = pending.slice(0, lineEnd + 1);
+        pending = pending.slice(lineEnd + 1);
+        await processLine(line);
+        lineEnd = pending.indexOf("\n");
+      }
+    }
+    if (pending) {
+      await processLine(pending.endsWith("\n") ? pending : `${pending}\n`);
+    }
+    if (inCopyData) {
+      throw new Error("PostgreSQL备份文件COPY数据未正确结束，已拒绝恢复");
+    }
+    if (tokens.length > 0) {
+      analyzePostgresStatement(tokens);
+      tokens = [];
+    }
+    if (lexState.blockCommentDepth > 0 || lexState.dollarTag || lexState.inSingleQuote || lexState.inDoubleQuote) {
+      throw new Error("PostgreSQL备份文件SQL内容不完整，已拒绝恢复");
+    }
+    await appendOutput(`\\unrestrict ${restrictKey}\n`);
+    await flushOutput();
+    await target.close();
+  } catch (e) {
+    source.destroy();
+    await target.close().catch(() => undefined);
+    await fs.promises.rm(restoreSqlPath, { force: true }).catch(() => undefined);
+    throw e;
+  }
+}
+async function restorePostgresDatabase(opts: {
+  dumpPath: string;
+  config: DbBackupConfig;
+  tempDir: string;
+  pgDumpPath?: string;
+  timeoutMs?: number;
+  logger: ILogger;
+  signal?: AbortSignal;
+}) {
+  const { dumpPath, config, tempDir, logger, signal } = opts;
+  const ssl = await resolveSslConfig(config.ssl, tempDir);
+  const cmd = await resolvePsqlExecutable(opts.pgDumpPath);
+  let versionResult: { stdout: string; stderr: string };
+  try {
+    versionResult = await runProcess({
+      cmd,
+      args: ["--version"],
+      env: buildIsolatedEnv(),
+      logger,
+      captureStdout: true,
+      timeoutMs: 15000,
+      signal,
+    });
+  } catch (e) {
+    if (isCommandNotFound(e)) {
+      throw new Error("未找到 psql 命令，请先安装 PostgreSQL 17.6+ 客户端后重试");
+    }
+    throw e;
+  }
+  const psqlVersion = parsePsqlVersion(`${versionResult.stdout}\n${versionResult.stderr}`);
+  if (!psqlVersion || psqlVersion.major < 17 || (psqlVersion.major === 17 && psqlVersion.minor < 6)) {
+    throw new Error("PostgreSQL恢复要求 psql 17.6 或更高版本（支持 \\restrict 元命令安全限制），请升级客户端后重试");
+  }
+  // 兼容旧版不含DROP语句的pg_dump输出：在同一事务中先重建public schema，失败时整体回滚；
+  // 同时对dump进行psql元命令与危险SQL校验，并用\restrict包裹整个恢复脚本
+  const restoreSqlPath = path.join(tempDir, "pg_restore_with_schema_reset.sql");
+  await buildSafePostgresRestoreSql(dumpPath, restoreSqlPath, tempDir);
+  await withTempDir("certd_db_restore_cred_", async credentialsDir => {
+    const credentialsFile = await writePgCredentialsFile(credentialsDir, config);
+    const env = buildPgDumpEnv({ config, ssl, credentialsFile });
+    const args = buildPgRestoreArgs({ config, dumpPath: restoreSqlPath });
+    try {
+      await runProcess({
+        cmd,
+        args,
+        env,
+        logger,
+        timeoutMs: opts.timeoutMs ?? 30 * 60 * 1000,
+        signal,
+        secrets: config.password ? [config.password] : [],
+      });
+    } catch (e) {
+      if (isCommandNotFound(e)) {
+        throw new Error("未找到 psql 命令，请先安装 PostgreSQL 17.6+ 客户端后重试");
+      }
+      throw e;
+    }
+  });
+}
+
+export type UploadRestoreResult = {
+  mode: "staging" | "overwrite";
+  dir: string;
+  fileCount: number;
+};
+
+export async function restoreDatabaseFromBackup(opts: {
+  filePath: string;
+  config: DbBackupConfig;
+  password?: string;
+  fallbackPassword?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  pgDumpPath?: string;
+  overwriteUploads?: boolean;
+  dataDir?: string;
+  trustedSigningPublicKeys?: string[];
+  acceptSignatureRisk?: boolean;
+  zipLimits?: Partial<BackupZipLimits>;
+  timeoutMs?: number;
+  beforeRestore?: (manifest: BackupManifest) => Promise<void>;
+  logger: ILogger;
+  signal?: AbortSignal;
+}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupArchiveEncryption; signature: BackupSignatureState; uploads?: UploadRestoreResult }> {
+  const restoreTimeoutMs = opts.timeoutMs ?? 30 * 60 * 1000;
+  const restoreDeadline = Date.now() + restoreTimeoutMs;
+  const remainingTimeoutMs = () => {
+    const remaining = restoreDeadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error("数据库恢复超时");
+    }
+    return remaining;
+  };
+  return await withTempDir("certd_db_restore_", async tempDir => {
+    const opened = await openBackupArchive({
+      filePath: opts.filePath,
+      tempDir,
+      password: opts.password,
+      fallbackPassword: opts.fallbackPassword,
+      privateKey: opts.privateKey,
+      privateKeyPassphrase: opts.privateKeyPassphrase,
+      zipLimits: opts.zipLimits,
+      timeoutMs: remainingTimeoutMs(),
+      logger: opts.logger,
+      signal: opts.signal,
+    });
+    if ("needCredential" in opened) {
+      throw new Error(opened.encryption === "key" ? "备份文件需要RSA私钥解密" : "备份文件需要ZIP密码解密");
+    }
+    const signature = verifyBackupManifestSignature(opened.manifest, opts.trustedSigningPublicKeys || []);
+    if (!signature.verified && opts.acceptSignatureRisk !== true) {
+      if (signature.status === "unsigned") {
+        throw new Error("备份缺少数字签名，如确认接受风险，请勾选接受风险后继续恢复");
+      }
+      if (signature.status === "untrusted") {
+        throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先导入源实例签名公钥，或勾选接受风险后继续恢复`);
+      }
+      throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），如确认接受风险，请勾选接受风险后继续恢复`);
+    }
+    if (!isCompatibleDatabaseType(opened.manifest.database_type, opts.config.type)) {
+      throw new Error(`备份数据库类型(${opened.manifest.database_type})与当前数据库类型(${opts.config.type})不一致，无法恢复`);
+    }
+    const databaseFile = resolveDatabaseDumpFilename(opened.manifest, opts.config.type);
+    if (!databaseFile) {
+      throw new Error("备份包中未找到数据库导出文件");
+    }
+    const manifestFile = opened.manifest.files.find(file => file.name === databaseFile);
+    if (!manifestFile) {
+      throw new Error("备份清单中缺少数据库导出文件信息");
+    }
+    const dumpPath = path.join(tempDir, `restore_${opened.manifest.database_type === "sqlite" ? "db.sqlite" : "dump.sql"}`);
+    const extracted = await extractBackupZipEntryToFile(opened.zipPath, databaseFile, dumpPath, {
+      password: opened.password,
+      limits: opts.zipLimits,
+      timeoutMs: remainingTimeoutMs(),
+    });
+    if (extracted.size !== manifestFile.size || extracted.sha256 !== manifestFile.sha256) {
+      throw new Error("数据库导出文件校验失败，备份包可能已损坏或被篡改");
+    }
+    const uploadEntries = opened.manifest.files.filter(file => isUploadEntryName(file.name));
+    const extractedUploads: Array<{ tempPath: string; folderName: string; relativePath: string }> = [];
+    for (let index = 0; index < uploadEntries.length; index++) {
+      const uploadEntry = uploadEntries[index];
+      const folderName = getUploadFolderName(uploadEntry.name, opened.manifest);
+      const relativePath = getUploadRelativePath(uploadEntry.name);
+      if (!folderName || !relativePath) {
+        throw new Error(`上传文件路径不合法：${uploadEntry.name}`);
+      }
+      const uploadTempPath = path.join(tempDir, `upload_entry_${index}`);
+      const extractedUpload = await extractBackupZipEntryToFile(opened.zipPath, uploadEntry.name, uploadTempPath, {
+        password: opened.password,
+        limits: opts.zipLimits,
+        timeoutMs: remainingTimeoutMs(),
+      });
+      if (extractedUpload.size !== uploadEntry.size || extractedUpload.sha256 !== uploadEntry.sha256) {
+        throw new Error(`上传文件校验失败，备份包可能已损坏或被篡改：${uploadEntry.name}`);
+      }
+      extractedUploads.push({ tempPath: uploadTempPath, folderName, relativePath });
+    }
+
+    if (opts.beforeRestore) {
+      await opts.beforeRestore(opened.manifest);
+    }
+    if (opts.config.type === "sqlite") {
+      await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
+    } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {
+      await restoreMysqlDatabase({ dumpPath, config: opts.config, tempDir, timeoutMs: remainingTimeoutMs(), logger: opts.logger, signal: opts.signal });
+    } else if (opts.config.type === "postgres") {
+      await restorePostgresDatabase({
+        dumpPath,
+        config: opts.config,
+        tempDir,
+        pgDumpPath: opts.pgDumpPath,
+        timeoutMs: remainingTimeoutMs(),
+        logger: opts.logger,
+        signal: opts.signal,
+      });
+    } else {
+      throw new Error(`不支持的数据库类型：${(opts.config as any).type}`);
+    }
+
+    let uploads: UploadRestoreResult | undefined;
+    if (extractedUploads.length > 0) {
+      const dataDir = path.resolve(opts.dataDir || path.resolve("data"));
+      const overwrite = opts.overwriteUploads === true;
+      const folderNames = [...new Set(extractedUploads.map(item => item.folderName))];
+      const singleFolder = !overwrite && folderNames.length === 1 ? folderNames[0] : null;
+      let targetRoot: string;
+      if (overwrite) {
+        targetRoot = path.join(dataDir, "upload");
+      } else if (singleFolder) {
+        targetRoot = await createUniqueUploadStagingDir(dataDir, singleFolder);
+      } else {
+        targetRoot = await createUniqueUploadStagingDir(dataDir, "upload-restore");
+      }
+      for (const item of extractedUploads) {
+        const relativePath = overwrite || singleFolder ? item.relativePath : `${item.folderName}/${item.relativePath}`;
+        const target = await openSafeUploadTarget(targetRoot, relativePath);
+        try {
+          await publishExtractedUploadFile(item.tempPath, target, overwrite);
+        } finally {
+          await target.close();
+        }
+      }
+      opts.logger.info(`[db-backup] 上传文件恢复完成 mode=${overwrite ? "overwrite" : "staging"} dir=${targetRoot} files=${extractedUploads.length}`);
+      uploads = {
+        mode: overwrite ? "overwrite" : "staging",
+        dir: targetRoot,
+        fileCount: extractedUploads.length,
+      };
+    }
+    return {
+      manifest: opened.manifest,
+      databaseFile,
+      encryption: opened.encryption,
+      signature,
+      uploads,
+    };
+  });
+}

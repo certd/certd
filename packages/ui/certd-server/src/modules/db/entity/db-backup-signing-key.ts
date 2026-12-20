@@ -1,0 +1,33 @@
+import { Column, Entity, PrimaryGeneratedColumn } from "typeorm";
+
+/**
+ * 数据库备份签名密钥：
+ * - encryptedPrivateKey 非空：当前实例签名密钥（私钥仅保存 EncryptService 密文，接口层不得返回）；
+ * - encryptedPrivateKey 为空：其他实例的信任签名公钥，可维护备注。
+ */
+@Entity("cd_db_backup_signing_key")
+export class DbBackupSigningKeyEntity {
+  @PrimaryGeneratedColumn()
+  id: number;
+
+  @Column({ name: "encrypted_private_key", comment: "签名私钥密文，为空表示其他实例公钥", type: "text", nullable: true })
+  encryptedPrivateKey: string;
+
+  @Column({ name: "public_key_pem", comment: "签名公钥PEM", type: "text" })
+  publicKeyPem: string;
+
+  @Column({ name: "key_id", comment: "签名公钥指纹", length: 64 })
+  keyId: string;
+
+  @Column({ comment: "签名者", length: 100, default: "CN=Certd" })
+  signer: string;
+
+  @Column({ comment: "备注", length: 500, default: "" })
+  remark: string;
+
+  @Column({ name: "create_time", comment: "创建时间", default: () => "CURRENT_TIMESTAMP" })
+  createTime: Date;
+
+  @Column({ name: "update_time", comment: "修改时间", default: () => "CURRENT_TIMESTAMP" })
+  updateTime: Date;
+}
