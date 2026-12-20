@@ -152,12 +152,12 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
 
     const recorded = await service.recordEncryptionPublicKey({
       publicKey: encryptionPair.publicKey,
-      remark: " 生成时间：2026-12-20 12:00:00 ",
+      remark: " 自动生成：2026-12-20 12:00:00 ",
     });
     assert.ok(recorded);
     assert.equal(recorded.usage, "encryption");
     assert.equal(recorded.source, "local");
-    assert.equal(recorded.remark, "生成时间：2026-12-20 12:00:00");
+    assert.equal(recorded.remark, "自动生成：2026-12-20 12:00:00");
     assert.match(recorded.signer, /^CN=Certd Backup Encryption [0-9A-F]{8}$/);
     const stored = rows.find(row => row.keyId === recorded.keyId);
     assert.equal(stored.keyUsage, "encryption");
@@ -169,15 +169,15 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(list.imported.length, 0);
     assert.equal(list.encryption.length, 1);
     assert.equal(list.encryption[0].keyId, recorded.keyId);
-    assert.equal(list.encryption[0].remark, "生成时间：2026-12-20 12:00:00");
+    assert.equal(list.encryption[0].remark, "自动生成：2026-12-20 12:00:00");
 
     const trusted = await service.getTrustedPublicKeys();
     assert.equal(trusted.includes(recorded.publicKeyPem), false, "加密公钥不能作为签名信任公钥参与校验");
     assert.equal(trusted.includes(local.publicKeyPem), true);
 
-    const recordedAgain = await service.recordEncryptionPublicKey({ publicKey: encryptionPair.publicKey, remark: "生成时间：2026-12-20 12:05:00" });
+    const recordedAgain = await service.recordEncryptionPublicKey({ publicKey: encryptionPair.publicKey, remark: "自动生成：2026-12-20 12:05:00" });
     assert.equal(recordedAgain.keyId, recorded.keyId);
-    assert.equal(recordedAgain.remark, "生成时间：2026-12-20 12:05:00");
+    assert.equal(recordedAgain.remark, "自动生成：2026-12-20 12:05:00");
     assert.equal((await service.listSigningKeys()).encryption.length, 1);
 
     const updated = await service.updateTrustedSigningKeyRemark(recorded.keyId, "备用加密公钥");

@@ -201,7 +201,7 @@ async function handleGenerate() {
           method: "post",
           data: {
             publicKey: res.publicKey,
-            remark: `生成时间：${dayjs().format("YYYY-MM-DD HH:mm:ss")}`,
+            remark: `自动生成：${dayjs().format("YYYY-MM-DD HH:mm:ss")}`,
           },
           showErrorNotify: false,
         });

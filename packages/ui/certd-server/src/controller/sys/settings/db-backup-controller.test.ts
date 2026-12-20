@@ -123,7 +123,7 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     const { controller, calls } = createController();
     const audit: any[] = [];
     controller.auditLog = async (bean: any) => audit.push(bean);
-    const res = await controller.recordEncryptionKey({ publicKey: "ENC-PUB", remark: "生成时间：2026-12-20 12:00:00" });
+    const res = await controller.recordEncryptionKey({ publicKey: "ENC-PUB", remark: "自动生成：2026-12-20 12:00:00" });
     assert.equal(res.data.recordedKey.keyId, "enc-key");
     assert.equal(res.data.encryption.length, 1);
     assert.equal(calls.length, 1);

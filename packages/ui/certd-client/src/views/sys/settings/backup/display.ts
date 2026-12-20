@@ -1,3 +1,4 @@
+import dayjs from "dayjs";
 import type { DbBackupFileItem } from "./api";
 
 export type TranslateFn = (key: string, named?: Record<string, any>) => string;
@@ -22,11 +23,11 @@ export function formatTime(value: any) {
   if (!value) {
     return "-";
   }
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
+  const date = dayjs(value);
+  if (!date.isValid()) {
     return String(value);
   }
-  return date.toLocaleString();
+  return date.format("YYYY-MM-DD HH:mm:ss");
 }
 
 export function getEncryptionColor(encryption?: string) {

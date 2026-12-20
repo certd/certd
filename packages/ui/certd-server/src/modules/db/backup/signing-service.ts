@@ -257,7 +257,7 @@ export class DbBackupSigningService {
     const keyId = getSigningPublicKeyId(normalizedPem);
     let normalizedRemark = this.normalizeRemark(req?.remark);
     if (!normalizedRemark) {
-      normalizedRemark = `生成时间：${new Date().toISOString()}`;
+      normalizedRemark = `自动生成：${new Date().toISOString()}`;
     }
     const signingKey = await this.loadExistingSigningKey();
     if (signingKey && signingKey.keyId === keyId) {

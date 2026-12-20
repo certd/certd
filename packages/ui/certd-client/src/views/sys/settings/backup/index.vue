@@ -101,14 +101,13 @@
 
             <div class="db-backup-panel">
               <div class="db-backup-panel-head">
-                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.encryptionPublicKeys") }} ({{ signingKeys.encryption.length }})</div>
-                <div class="db-backup-panel-desc">{{ t("certd.sys.settings.dbBackup.encryptionPublicKeysHelper") }}</div>
+                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.trustedSigningKeys") }} ({{ otherPublicKeys.length }})</div>
               </div>
-              <div v-if="signingKeys.encryption.length" class="db-backup-trusted-key-list">
-                <div v-for="item in signingKeys.encryption" :key="item.keyId" class="db-backup-trusted-key-item">
+              <div v-if="otherPublicKeys.length" class="db-backup-trusted-key-list">
+                <div v-for="item in otherPublicKeys" :key="item.keyId" class="db-backup-trusted-key-item">
                   <div class="trusted-key-meta">
                     <div class="trusted-key-id">
-                      <a-tag class="mr-2" color="green">{{ t("certd.sys.settings.dbBackup.sourceLocal") }}</a-tag>
+                      <a-tag v-if="item.usage === 'encryption'" class="mr-2" color="green">{{ t("certd.sys.settings.dbBackup.sourceLocal") }}</a-tag>
                       <span>{{ item.keyId }}</span>
                     </div>
                     <template v-if="editingTrustedKeyId === item.keyId">
@@ -133,45 +132,7 @@
                     </template>
                   </div>
                   <div v-if="editingTrustedKeyId !== item.keyId" class="trusted-key-actions">
-                    <a-button size="small" @click="copyPublicKey(item.publicKeyPem)">{{ t("certd.sys.settings.dbBackup.copyPublicKey") }}</a-button>
-                    <a-button size="small" @click="startEditTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.editRemark") }}</a-button>
-                    <a-button danger size="small" @click="onDeleteTrustedKey(item)">{{ t("common.delete") }}</a-button>
-                  </div>
-                </div>
-              </div>
-              <a-empty v-else :description="t('certd.sys.settings.dbBackup.noEncryptionPublicKeys')" />
-            </div>
-
-            <div class="db-backup-panel">
-              <div class="db-backup-panel-head">
-                <div class="db-backup-panel-title">{{ t("certd.sys.settings.dbBackup.trustedSigningKeys") }} ({{ signingKeys.imported.length }})</div>
-              </div>
-              <div v-if="signingKeys.imported.length" class="db-backup-trusted-key-list">
-                <div v-for="item in signingKeys.imported" :key="item.keyId" class="db-backup-trusted-key-item">
-                  <div class="trusted-key-meta">
-                    <div class="trusted-key-id">{{ item.keyId }}</div>
-                    <template v-if="editingTrustedKeyId === item.keyId">
-                      <div class="trusted-key-remark-edit">
-                        <a-input
-                          v-model:value="editingTrustedKeyRemark"
-                          size="small"
-                          :maxlength="200"
-                          :placeholder="t('certd.sys.settings.dbBackup.importSigningKeyRemarkPlaceholder')"
-                          @press-enter="onSaveTrustedKeyRemark(item)"
-                        />
-                        <a-button type="primary" size="small" @click="onSaveTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.saveRemark") }}</a-button>
-                        <a-button size="small" @click="cancelEditTrustedKeyRemark">{{ t("certd.sys.settings.dbBackup.cancelRemark") }}</a-button>
-                      </div>
-                    </template>
-                    <template v-else>
-                      <div class="trusted-key-signer">
-                        {{ item.signer }}
-                        <span v-if="item.remark"> · {{ item.remark }}</span>
-                        <span v-else class="trusted-key-no-remark"> · {{ t("certd.sys.settings.dbBackup.noRemark") }}</span>
-                      </div>
-                    </template>
-                  </div>
-                  <div v-if="editingTrustedKeyId !== item.keyId" class="trusted-key-actions">
+                    <a-button v-if="item.usage === 'encryption'" size="small" @click="copyPublicKey(item.publicKeyPem)">{{ t("certd.sys.settings.dbBackup.copyPublicKey") }}</a-button>
                     <a-button size="small" @click="startEditTrustedKeyRemark(item)">{{ t("certd.sys.settings.dbBackup.editRemark") }}</a-button>
                     <a-button danger size="small" @click="onDeleteTrustedKey(item)">{{ t("common.delete") }}</a-button>
                   </div>
@@ -865,6 +826,14 @@ const signingKeys = reactive<{
   encryption: [],
 });
 
+const otherPublicKeys = computed(() => {
+  const imported = signingKeys.imported.map(item => ({
+    ...item,
+    usage: item.usage || "signature",
+  }));
+  return [...imported, ...signingKeys.encryption];
+});
+
 function applySigningKeysResult(res: api.DbBackupSigningKeysResult) {
   signingKeys.local = res?.local || null;
   signingKeys.imported = res?.imported || [];
@@ -1190,6 +1159,10 @@ onMounted(async () => {
   .db-backup-crud-wrap .ant-table-cell {
     padding: 10px 8px !important;
     font-size: 13px;
+  }
+
+  .db-backup-crud-wrap .fs-row-handle {
+    flex-wrap: nowrap;
   }
 
   .db-backup-file-cell {

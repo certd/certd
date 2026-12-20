@@ -427,7 +427,7 @@ export default {
     noEncryptionPublicKeys: "暂无已记录的加密公钥",
     encryptionKeyDeleteTitle: "删除本机加密公钥？",
     encryptionKeyDeleteContent: "删除该公钥记录不会影响已有加密备份；请确认你已离线保存对应私钥，删除后公钥管理中不再显示此记录。",
-    trustedSigningKeys: "其他实例公钥",
+    trustedSigningKeys: "其他公钥",
     noTrustedSigningKeys: "暂未导入其他实例公钥",
     importSigningKeyTitle: "导入其他实例公钥",
     importSigningKeyPlaceholder: "粘贴签名公钥 PEM",

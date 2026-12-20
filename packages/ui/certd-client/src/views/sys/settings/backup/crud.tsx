@@ -50,10 +50,10 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
       actionbar: { show: false },
       search: { show: true },
       pagination: { show: true, pageSize: 20, pageSizeOptions: ["10", "20", "50", "100"] },
-      table: { rowKey: "name", size: "middle" },
+      table: { rowKey: "name", size: "middle", scroll: { x: "100%" } },
       rowHandle: {
         title: t("certd.sys.settings.dbBackup.fileAction"),
-        width: 100,
+        width: 120,
         buttons: {
           view: { show: false },
           edit: { show: false },
@@ -94,6 +94,13 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
         },
       },
       columns: {
+        __blank__: {
+          title: "",
+          type: "text",
+          form: { show: false },
+          search: { show: false },
+          column: { show: false },
+        },
         keyword: {
           title: t("certd.sys.settings.dbBackup.fileName"),
           type: "text",

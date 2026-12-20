@@ -440,7 +440,7 @@ export default {
     encryptionKeyDeleteTitle: "Delete Local Encryption Public Key?",
     encryptionKeyDeleteContent:
       "Deleting this public key record does not affect existing encrypted backups. Make sure you have saved the matching private key offline; the record will no longer appear in public key management.",
-    trustedSigningKeys: "Other Instance Public Keys",
+    trustedSigningKeys: "Other Public Keys",
     noTrustedSigningKeys: "No other instance public keys imported",
     importSigningKeyTitle: "Import Other Instance Public Key",
     importSigningKeyPlaceholder: "Paste signing public key PEM",
