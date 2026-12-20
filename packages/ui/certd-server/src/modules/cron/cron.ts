@@ -1,6 +1,6 @@
 import parser from "cron-parser";
 import { ILogger, logger } from "@certd/basic";
-import { beginRestoreBackgroundTask, isRestoreMaintenanceActive } from "../db/backup/maintenance.js";
+import { beginRestoreBackgroundTask, isRestoreMaintenanceActive, onRestoreMaintenanceLeave } from "../db/backup/maintenance.js";
 
 export type CronTaskReq = {
   /**
@@ -52,9 +52,36 @@ export class Cron {
   immediateTriggerOnce: boolean;
 
   queue: CronTask[] = [];
+  pendingOnceTasks: Array<{ name: string; job: () => Promise<void> }> = [];
   constructor(opts: any) {
     this.logger = opts.logger || logger;
     this.immediateTriggerOnce = opts.immediateTriggerOnce;
+    onRestoreMaintenanceLeave(() => this.flushPendingOnceTasks());
+  }
+
+  private runOnceTask(name: string, job: () => Promise<void>) {
+    if (isRestoreMaintenanceActive()) {
+      this.pendingOnceTasks.push({ name, job });
+      this.logger.warn(`[cron] 数据库恢复维护中，单次任务已暂存待维护结束后执行：${name}`);
+      return;
+    }
+    const release = beginRestoreBackgroundTask();
+    job()
+      .catch(e => {
+        this.logger.error(`job execute error : [${name}]`, e);
+      })
+      .finally(release);
+  }
+
+  private flushPendingOnceTasks() {
+    if (this.pendingOnceTasks.length === 0 || isRestoreMaintenanceActive()) {
+      return;
+    }
+    const tasks = this.pendingOnceTasks.splice(0, this.pendingOnceTasks.length);
+    for (const task of tasks) {
+      this.logger.info(`[cron] 数据库恢复维护结束，执行暂存的单次任务：${task.name}`);
+      this.runOnceTask(task.name, task.job);
+    }
   }
 
   start() {
@@ -88,17 +115,7 @@ export class Cron {
   register(req: CronTaskReq) {
     if (!req.cron) {
       this.logger.info(`[cron] register once : [${req.name}]`);
-      if (isRestoreMaintenanceActive()) {
-        this.logger.warn(`[cron] 数据库恢复维护中，跳过单次任务：${req.name}`);
-        return;
-      }
-      const release = beginRestoreBackgroundTask();
-      req
-        .job()
-        .catch(e => {
-          this.logger.error(`job execute error : [${req.name}]`, e);
-        })
-        .finally(release);
+      this.runOnceTask(req.name, req.job);
       return;
     }
     this.logger.info(`[cron] register cron : [${req.name}] ,${req.cron}`);

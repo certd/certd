@@ -5,6 +5,7 @@ class RestoreMaintenanceState {
   private activeHttpWrites = 0;
   private activeBackgroundTasks = 0;
   private waiters: Array<() => void> = [];
+  private leaveListeners = new Set<() => void>();
 
   isActive() {
     return this.active;
@@ -82,12 +83,26 @@ class RestoreMaintenanceState {
     logger.info("[db-backup] 已进入数据库恢复维护态");
   }
 
+  onLeaveRestore(listener: () => void) {
+    this.leaveListeners.add(listener);
+    return () => {
+      this.leaveListeners.delete(listener);
+    };
+  }
+
   leaveRestore() {
     if (!this.active) {
       return;
     }
     this.active = false;
     this.notifyWaiters();
+    for (const listener of Array.from(this.leaveListeners)) {
+      try {
+        listener();
+      } catch (e) {
+        logger.error("[db-backup] 维护态退出回调执行失败", e);
+      }
+    }
     logger.info("[db-backup] 已退出数据库恢复维护态");
   }
 }
@@ -108,4 +123,8 @@ export function enterRestoreMaintenance(timeoutMs?: number) {
 
 export function leaveRestoreMaintenance() {
   restoreMaintenance.leaveRestore();
+}
+
+export function onRestoreMaintenanceLeave(listener: () => void) {
+  return restoreMaintenance.onLeaveRestore(listener);
 }
