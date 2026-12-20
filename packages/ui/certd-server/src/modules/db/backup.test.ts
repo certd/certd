@@ -877,10 +877,12 @@ describe("database backup config and commands", () => {
       const entries = Object.keys(zip.files).filter(name => !zip.files[name].dir);
       assert.ok(entries.includes("db_backup_test_mysql.sql"));
       assert.ok(entries.includes("manifest.json"));
-      assert.ok(entries.includes("upload/private/a.txt"));
-      assert.ok(entries.includes("upload/root.txt"));
-      assert.equal(entries.includes("upload/outside-link.txt"), false);
-      assert.equal(await zip.files["upload/private/a.txt"].async("string"), "upload-a");
+      const uploadFolder = archive.manifest.files.map(file => file.name).find(name => /^upload-\d{8}\//.test(name))?.split("/")[0];
+      assert.ok(uploadFolder, "上传文件应放在 upload-yyyymmdd 目录下");
+      assert.ok(entries.includes(`${uploadFolder}/private/a.txt`));
+      assert.ok(entries.includes(`${uploadFolder}/root.txt`));
+      assert.equal(entries.includes(`${uploadFolder}/outside-link.txt`), false);
+      assert.equal(await zip.files[`${uploadFolder}/private/a.txt`].async("string"), "upload-a");
       const manifestJson = JSON.parse(await zip.files["manifest.json"].async("string"));
       assert.deepEqual(manifestJson, archive.manifest);
       const zipStat = await fs.promises.stat(zipPath);
@@ -963,7 +965,9 @@ describe("database backup config and commands", () => {
       const extracted = await extractBackupZipEntry(zipPath, "db_backup_test_mysql.sql", { password });
       assert.equal(extracted.data.toString("utf8"), dumpContent);
       assert.equal(extracted.sha256, archive.manifest.files.find(file => file.name === "db_backup_test_mysql.sql")?.sha256);
-      const uploadExtracted = await extractBackupZipEntry(zipPath, "upload/a.txt", { password });
+      const uploadEntry = archive.manifest.files.find(file => /^upload-\d{8}\/a\.txt$/.test(file.name));
+      assert.ok(uploadEntry, "上传文件应放在 upload-yyyymmdd 目录下");
+      const uploadExtracted = await extractBackupZipEntry(zipPath, uploadEntry.name, { password });
       assert.equal(uploadExtracted.data.toString("utf8"), "upload-a");
 
       await assert.rejects(() => verifyBackupZip(zipPath, { password: "wrong-password" }), /密码错误|认证失败/);
