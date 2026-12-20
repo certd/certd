@@ -53,7 +53,8 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
       table: { rowKey: "name", size: "middle", scroll: { x: "100%" } },
       rowHandle: {
         title: t("certd.sys.settings.dbBackup.fileAction"),
-        width: 120,
+        width: 110,
+        align: "center",
         buttons: {
           view: { show: false },
           edit: { show: false },

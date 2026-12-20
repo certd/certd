@@ -1105,6 +1105,11 @@ onMounted(async () => {
   .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns {
     flex-wrap: nowrap;
     align-items: center;
+    gap: 8px;
+  }
+
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col.fs-search-slot {
+    display: none !important;
   }
 
   .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col {
@@ -1117,19 +1122,23 @@ onMounted(async () => {
 
   .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col.fs-search-buttons-group {
     flex: 0 0 auto !important;
-    padding-left: 4px;
+    padding-left: 0;
   }
 
   .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col > * {
-    margin: 0 3px;
+    margin: 0;
   }
 
   .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-form-item {
     margin: 0;
   }
 
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-form-item-row {
+    flex-wrap: nowrap;
+  }
+
   .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-form-item-label {
-    flex: none;
+    flex: none !important;
     padding-right: 4px;
   }
 
@@ -1137,10 +1146,18 @@ onMounted(async () => {
     font-size: 13px;
   }
 
-  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-form-item-control {
-    flex: 1;
-    width: auto;
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-form-item-control,
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-form-item-control-wrapper {
+    flex: 1 1 0 !important;
+    width: auto !important;
+    max-width: none !important;
     min-width: 0;
+  }
+
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-select,
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-input,
+  .db-backup-crud-wrap .fs-search-layout-default .fs-search-columns .fs-search-col .ant-input-affix-wrapper {
+    width: 100% !important;
   }
 
   .db-backup-crud-wrap .ant-table-wrapper,
@@ -1161,6 +1178,11 @@ onMounted(async () => {
 
   .db-backup-crud-wrap .fs-row-handle {
     flex-wrap: nowrap;
+    justify-content: center;
+  }
+
+  .db-backup-crud-wrap .fs-row-handle > *:last-child {
+    margin-right: 0;
   }
 
   .db-backup-file-cell {
