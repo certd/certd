@@ -65,6 +65,7 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     const key = await service.ensureSigningKey();
     assert.equal(key.privateKeyPem.includes("BEGIN PRIVATE KEY"), true);
     assert.match(key.signer, /^CN=Certd Backup [0-9A-F]{8}$/);
+    assert.match(key.keyId, /^[0-9a-f]{64}$/);
     assert.match(key.instanceId, /^inst-[0-9a-f]{16}$/);
     assert.equal(key.signer.endsWith(key.instanceId.slice(-8).toUpperCase()), true);
     const stored = rows.find(row => Boolean(row.encryptedPrivateKey));
@@ -123,7 +124,8 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(updated.remark, "备用实例A");
     const afterUpdate = await service.listSigningKeys();
     assert.equal(afterUpdate.imported[0].remark, "备用实例A");
-    await assert.rejects(() => service.updateTrustedSigningKeyRemark("0".repeat(32), "x"), /信任的签名公钥不存在/);
+    await assert.rejects(() => service.updateTrustedSigningKeyRemark("0".repeat(64), "x"), /信任的签名公钥不存在/);
+    await assert.rejects(() => service.updateTrustedSigningKeyRemark("0".repeat(32), "x"), /指纹格式无效/);
     await assert.rejects(() => service.updateTrustedSigningKeyRemark(other.keyId, "x".repeat(201)), /不能超过200/);
 
     const manifest = createManifest();

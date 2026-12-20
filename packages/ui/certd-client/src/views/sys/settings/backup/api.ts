@@ -9,6 +9,7 @@ export type DbBackupFileItem = {
   encryption?: "none" | "password" | "key" | "unknown";
   filenameModified?: boolean;
   source?: "local" | "trusted" | "unknown";
+  backupSource?: "pipeline" | "manual" | "prerestore" | null;
 };
 
 export type DbBackupListResult = {
@@ -146,5 +147,23 @@ export async function UpdateDbBackupSigningKeyRemark(data: { keyId: string; rema
     url: `${apiPrefix}/signingKey/update`,
     method: "post",
     data,
+  });
+}
+
+export async function DeleteDbBackupFile(data: { dir?: string; filename: string; verifyToken: string }): Promise<{ filename: string }> {
+  return await request({
+    url: `${apiPrefix}/delete`,
+    method: "post",
+    data,
+  });
+}
+
+export async function DownloadDbBackupFile(data: { dir?: string; filename: string }): Promise<any> {
+  return await request({
+    url: `${apiPrefix}/download`,
+    method: "post",
+    data,
+    responseType: "blob",
+    timeout: 30 * 60 * 1000,
   });
 }

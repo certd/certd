@@ -21,6 +21,7 @@ import {
   extractBackupZipEntryToFile,
   createBackupSigningKey,
   normalizeDbBackupConfig,
+  readBackupZipManifest,
   runProcess,
   resolveSslConfig,
   verifyBackupZip,
@@ -29,8 +30,72 @@ import {
   writePgCredentialsFile,
 } from "./backup/index.js";
 import { DbAdapter } from "./index.js";
+import { Crc32 } from "./backup/crc32.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
+
+function buildStoredZip(
+  entries: Array<{
+    name: string;
+    data: string | Buffer;
+    localName?: string;
+    centralName?: string;
+    localMethod?: number;
+    centralMethod?: number;
+    localFlags?: number;
+    centralFlags?: number;
+  }>
+) {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let localOffset = 0;
+  for (const entry of entries) {
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, "utf8");
+    const crc = new Crc32();
+    crc.update(data);
+    const crcValue = crc.digest();
+    const localName = Buffer.from(entry.localName ?? entry.name, "utf8");
+    const centralName = Buffer.from(entry.centralName ?? entry.name, "utf8");
+    const localMethod = entry.localMethod ?? 0;
+    const centralMethod = entry.centralMethod ?? 0;
+    const localFlags = entry.localFlags ?? 0;
+    const centralFlags = entry.centralFlags ?? 0;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(localFlags, 6);
+    localHeader.writeUInt16LE(localMethod, 8);
+    localHeader.writeUInt32LE(crcValue, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(localName.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    localParts.push(localHeader, localName, data);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(centralFlags, 8);
+    central.writeUInt16LE(centralMethod, 10);
+    central.writeUInt32LE(crcValue, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(centralName.length, 28);
+    central.writeUInt32LE(localOffset, 42);
+    centralParts.push(central, centralName);
+    localOffset += 30 + localName.length + data.length;
+  }
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
 
 function hasSqlite3Cli() {
   try {
@@ -1099,6 +1164,34 @@ describe("database backup config and commands", () => {
       );
       assert.equal(fs.existsSync(path.join(tempDir, "out.sql")), false);
       assert.equal((await verifyBackupZip(zipPath)).database_type, "mysql");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+  it("ZIP校验拒绝重复manifest.json以及本地文件头与中央目录不一致", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-zip-consistency-test-"));
+    const manifest = JSON.stringify({ format_version: 1, database_type: "mysql", created_at: new Date().toISOString(), files: [] });
+    try {
+      const validPath = path.join(tempDir, "valid-raw.zip");
+      await fs.promises.writeFile(validPath, buildStoredZip([{ name: "manifest.json", data: manifest }]));
+      assert.equal((await readBackupZipManifest(validPath)).format_version, 1);
+
+      const duplicatePath = path.join(tempDir, "duplicate-manifest.zip");
+      await fs.promises.writeFile(duplicatePath, buildStoredZip([{ name: "manifest.json", data: manifest }, { name: "manifest.json", data: manifest }]));
+      await assert.rejects(() => readBackupZipManifest(duplicatePath), /必须且只能包含一个manifest\.json/);
+      await assert.rejects(() => verifyBackupZip(duplicatePath), /必须且只能包含一个manifest\.json/);
+
+      const nameMismatchPath = path.join(tempDir, "local-name-mismatch.zip");
+      await fs.promises.writeFile(nameMismatchPath, buildStoredZip([{ name: "manifest.json", localName: "other.json", data: manifest }]));
+      await assert.rejects(() => readBackupZipManifest(nameMismatchPath), /本地文件头文件名与中央目录不一致/);
+
+      const methodMismatchPath = path.join(tempDir, "local-method-mismatch.zip");
+      await fs.promises.writeFile(methodMismatchPath, buildStoredZip([{ name: "manifest.json", localMethod: 8, centralMethod: 0, data: manifest }]));
+      await assert.rejects(() => readBackupZipManifest(methodMismatchPath), /本地文件头压缩方式与中央目录不一致/);
+
+      const flagMismatchPath = path.join(tempDir, "local-flag-mismatch.zip");
+      await fs.promises.writeFile(flagMismatchPath, buildStoredZip([{ name: "manifest.json", localFlags: 0x0800, centralFlags: 0, data: manifest }]));
+      await assert.rejects(() => readBackupZipManifest(flagMismatchPath), /本地文件头标志位与中央目录不一致/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

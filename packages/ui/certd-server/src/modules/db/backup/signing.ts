@@ -95,7 +95,7 @@ export function canonicalizeManifestForSigning(manifest: BackupManifest) {
 export function getSigningPublicKeyId(publicKeyPem: string) {
   const publicKey = crypto.createPublicKey(publicKeyPem);
   const der = publicKey.export({ type: "spki", format: "der" });
-  return crypto.createHash("sha256").update(der).digest("hex").slice(0, 32);
+  return crypto.createHash("sha256").update(der).digest("hex");
 }
 
 export function normalizeSigningPublicKeyPem(publicKeyPem: string) {

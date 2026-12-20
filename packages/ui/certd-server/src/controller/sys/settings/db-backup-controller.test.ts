@@ -44,6 +44,14 @@ describe("SysDbBackupController 恢复2FA校验", () => {
         calls.push({ method: "updateTrustedSigningKeyRemark", req });
         return { updatedKey: { keyId: "abc", remark: req.remark, publicKeyPem: "PUB", signer: "CN=Certd", source: "imported" }, local: null, imported: [] };
       },
+      async deleteBackupFile(req: any) {
+        calls.push({ method: "deleteBackupFile", req });
+        return { filename: req.filename };
+      },
+      async prepareBackupDownload(req: any) {
+        calls.push({ method: "prepareBackupDownload", req });
+        return { filename: req.filename, filePath: "/tmp/none", encryption: "key" };
+      },
     };
     controller.auditLog = async () => {};
     return { controller, calls };
@@ -190,5 +198,19 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     const keys = await controller.getSigningKeys();
     assert.equal(keys.data.local.keyId, "local-key");
     assert.equal(calls.length, 4);
+  });
+  it("删除备份文件接口要求2FA并记录审计", async () => {
+    const { controller, calls } = createController();
+    const audit: any[] = [];
+    controller.auditLog = async (bean: any) => audit.push(bean);
+    await assert.rejects(() => controller.delete({ dir: "certd_backup", filename: "backup.zip" }), /请重新完成 2FA/);
+    assert.equal(calls.length, 0);
+    issueToken("delete-file-token", 7);
+    const res = await controller.delete({ dir: "certd_backup", filename: "backup.zip", verifyToken: "delete-file-token" });
+    assert.equal(res.data.filename, "backup.zip");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "deleteBackupFile");
+    assert.equal(calls[0].req.filename, "backup.zip");
+    assert.match(audit[0].content, /删除数据库备份文件/);
   });
 });

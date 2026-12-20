@@ -118,8 +118,12 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
       assert.ok(preItem);
       assert.equal(preItem.encryption, "key");
       const serviceListed: any = await service.listFiles({ dir: backupDir });
-      assert.equal(serviceListed.files.find((file: any) => file.name === result.preRestoreBackup.filename).source, "local");
-      assert.equal(serviceListed.files.find((file: any) => file.name === targetBackup.filename).source, "local");
+      const preListedItem = serviceListed.files.find((file: any) => file.name === result.preRestoreBackup.filename);
+      assert.equal(preListedItem.source, "local");
+      assert.equal(preListedItem.backupSource, "prerestore");
+      const targetListedItem = serviceListed.files.find((file: any) => file.name === targetBackup.filename);
+      assert.equal(targetListedItem.source, "local");
+      assert.equal(targetListedItem.backupSource, "manual");
 
       const preview: any = await service.previewBackup({ dir: backupDir, filename: result.preRestoreBackup.filename });
       assert.equal(preview.needCredential, false);
@@ -140,6 +144,34 @@ describe("DbBackupSettingService 恢复前自动加密备份", () => {
         logger,
       });
       assert.equal(querySqlite(checkDb, "SELECT val FROM sample WHERE id=1"), "before-restore");
+
+      const renamedPlain = path.join(backupDir, "renamed-fake-encrypt.zip.enc");
+      await fs.promises.copyFile(targetBackup.path, renamedPlain);
+      await assert.rejects(() => service.prepareBackupDownload({ dir: backupDir, filename: "renamed-fake-encrypt.zip.enc" }), /未加密备份不支持/);
+      const passwordBackup = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: targetDb },
+        backupDir,
+        withUpload: false,
+        backupPassword: "export-pass",
+        signingKey,
+        logger,
+      });
+      const passwordDownload: any = await service.prepareBackupDownload({ dir: backupDir, filename: passwordBackup.filename });
+      assert.equal(passwordDownload.encryption, "password");
+      const keyBackup = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: targetDb },
+        backupDir,
+        withUpload: false,
+        backupKey: signingKey.publicKeyPem,
+        signingKey,
+        logger,
+      });
+      const keyDownload: any = await service.prepareBackupDownload({ dir: backupDir, filename: keyBackup.filename });
+      assert.equal(keyDownload.encryption, "key");
+
+      await service.deleteBackupFile({ dir: backupDir, filename: passwordBackup.filename });
+      assert.equal(fs.existsSync(passwordBackup.path), false);
+      await assert.rejects(() => service.deleteBackupFile({ dir: backupDir, filename: "../outside.zip" }), /文件名不合法/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

@@ -3,9 +3,10 @@ import fs from "fs";
 import path from "path";
 import dayjs from "dayjs";
 import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
-import { OssClientContext, ossClientFactory, OssClientRemoveByOpts } from "../plugin-lib/oss/index.js";
+import { OssClientContext, ossClientFactory } from "../plugin-lib/oss/index.js";
 import { SshAccess, SshClient } from "../plugin-lib/ssh/index.js";
 import {
+  buildBackupBaseName,
   collectDatabaseSummary,
   createBackupArchive,
   createDatabaseDump,
@@ -225,10 +226,34 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       vModel: "value",
       placeholder: "20",
     },
-    helper: "删除多少天前的备份,不填则不删除，windows暂不支持",
+    helper: "仅清理流水线来源（Scheduled Backup）且超过指定天数的备份，不清理手动备份和恢复前自动备份；不填或0则不删除，windows暂不支持",
     required: false,
   })
   retainDays!: number;
+
+  @TaskInput({
+    title: "最多保留备份数量",
+    component: {
+      name: "a-input-number",
+      vModel: "value",
+      placeholder: "20",
+    },
+    helper: "仅流水线备份生效：超过数量时删除最旧的流水线备份；手动备份、恢复前自动备份等其他来源不会被清理；不填或0表示不限制",
+    required: false,
+  })
+  maxBackupCount!: number;
+
+  private getMaxBackupCount() {
+    if (this.maxBackupCount == null || this.maxBackupCount === ("" as any)) {
+      return 0;
+    }
+    return Number(this.maxBackupCount);
+  }
+
+  private isPipelineBackupFile(fileName: string) {
+    const isBackupFile = fileName.endsWith(".dump") || fileName.endsWith(".zip") || fileName.endsWith(".zip.enc");
+    return isBackupFile && fileName.startsWith(`${this.filePrefix}_pipeline_`);
+  }
 
   async onInstance() {}
 
@@ -260,6 +285,9 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     if (this.retainDays != null && (!Number.isInteger(Number(this.retainDays)) || Number(this.retainDays) < 0)) {
       throw new Error("保留天数必须是非负整数");
     }
+    if (this.maxBackupCount != null && this.maxBackupCount !== ("" as any) && (!Number.isInteger(Number(this.maxBackupCount)) || Number(this.maxBackupCount) < 0)) {
+      throw new Error("最多保留备份数量必须是非负整数");
+    }
 
     const dbConfig = await this.getDbBackupConfig();
     const serviceGetter = this.ctx?.serviceGetter;
@@ -277,7 +305,15 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     const timeLabel = now.format("HHmmss_SSS");
     const rawStepId = String(this.ctx?.step?.id || "").replaceAll(/[^A-Za-z0-9]/g, "");
     const uniqueTag = rawStepId.length >= 8 ? rawStepId.slice(-8) : crypto.randomBytes(4).toString("hex");
-    const backupBaseName = `${this.filePrefix}_${dateLabel}_${timeLabel}_${uniqueTag}_${versionLabel}_${dbKind}`;
+    const backupBaseName = buildBackupBaseName({
+      filePrefix: this.filePrefix,
+      backupSource: "pipeline",
+      dateLabel,
+      timeLabel,
+      uniqueTag,
+      versionLabel,
+      dbKind,
+    });
     const dbTmpFilename = dbConfig.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
     const plainArchiveFilename = `${backupBaseName}.zip`;
     const passwordArchiveFilename = `${backupBaseName}-encrypt.zip`;
@@ -443,29 +479,46 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     }
     this.logger.info("备份文件路径：", backupPath);
 
-    if (this.retainDays > 0) {
-      // 删除过期备份
-      this.logger.info("开始删除过期备份文件");
-      const files = fs.readdirSync(dir);
+    const maxBackupCount = this.getMaxBackupCount();
+    if (this.retainDays > 0 || maxBackupCount > 0) {
+      this.logger.info("开始清理流水线备份文件");
       const now = Date.now();
       let count = 0;
-      files.forEach(file => {
-        const isBackupFile = file.endsWith(".dump") || file.endsWith(".zip") || file.endsWith(".zip.enc");
-        if (!file.startsWith(`${this.filePrefix}_`) || !isBackupFile) {
-          return;
-        }
-        const filePath = path.join(dir, file);
-        const stat = fs.statSync(filePath);
-        if (!stat.isFile()) {
-          return;
-        }
-        if (now - stat.mtimeMs > this.retainDays * 24 * 60 * 60 * 1000) {
-          fs.unlinkSync(filePath as fs.PathLike);
+      const pipelineFiles = fs
+        .readdirSync(dir)
+        .filter(file => this.isPipelineBackupFile(file))
+        .map(file => {
+          const filePath = path.join(dir, file);
+          try {
+            const stat = fs.statSync(filePath);
+            if (!stat.isFile()) {
+              return null;
+            }
+            return { file, filePath, mtimeMs: stat.mtimeMs };
+          } catch (e) {
+            return null;
+          }
+        })
+        .filter(Boolean) as Array<{ file: string; filePath: string; mtimeMs: number }>;
+      const remaining: typeof pipelineFiles = [];
+      for (const item of pipelineFiles) {
+        if (this.retainDays > 0 && now - item.mtimeMs > this.retainDays * 24 * 60 * 60 * 1000) {
+          fs.unlinkSync(item.filePath);
           count++;
-          this.logger.info("删除过期备份文件：", filePath);
+          this.logger.info("删除过期备份文件：", item.filePath);
+        } else {
+          remaining.push(item);
         }
-      });
-      this.logger.info("删除过期备份文件数:", count);
+      }
+      if (maxBackupCount > 0 && remaining.length > maxBackupCount) {
+        remaining.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const item of remaining.slice(maxBackupCount)) {
+          fs.unlinkSync(item.filePath);
+          count++;
+          this.logger.info("删除超过保留数量的流水线备份文件：", item.filePath);
+        }
+      }
+      this.logger.info("清理流水线备份文件数:", count);
     }
   }
 
@@ -480,26 +533,32 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     });
     this.logger.info("备份文件上传完成");
 
-    if (this.retainDays > 0) {
-      // 删除过期备份
-      this.logger.info("开始删除过期备份文件");
+    const maxBackupCount = this.getMaxBackupCount();
+    if (this.retainDays > 0 || maxBackupCount > 0) {
+      this.logger.info("开始清理流水线备份文件");
       const isWin = access.windows;
-      let script: string[] = [];
       if (isWin) {
-        throw new Error("删除过期文件暂不支持windows系统");
-        // script = `forfiles /p ${backupDir} /s /d -${this.retainDays} /c "cmd /c del @path"`;
-      } else {
-        const quoteShell = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-        const zipPattern = quoteShell(`${this.filePrefix}_*.zip`);
-        const encPattern = quoteShell(`${this.filePrefix}_*.zip.enc`);
-        script = [`cd -- ${quoteShell(backupDir)}`, "echo 备份目录", "pwd", `find . -type f -mtime +${Number(this.retainDays)} \\( -name ${zipPattern} -o -name ${encPattern} \\) -exec rm -f {} \\;`];
+        throw new Error("清理流水线备份文件暂不支持windows系统");
       }
-
+      const quoteShell = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+      const zipPattern = quoteShell(`${this.filePrefix}_pipeline_*.zip`);
+      const encPattern = quoteShell(`${this.filePrefix}_pipeline_*.zip.enc`);
+      const dumpPattern = quoteShell(`${this.filePrefix}_pipeline_*.dump`);
+      const script = [`cd -- ${quoteShell(backupDir)}`, "echo 备份目录", "pwd"];
+      if (this.retainDays > 0) {
+        script.push(`find . -type f -mtime +${Number(this.retainDays)} \\( -name ${zipPattern} -o -name ${encPattern} -o -name ${dumpPattern} \\) -exec rm -f {} \\;`);
+      }
+      if (maxBackupCount > 0) {
+        const globZip = `${this.filePrefix}_pipeline_*.zip`;
+        const globEnc = `${this.filePrefix}_pipeline_*.zip.enc`;
+        const globDump = `${this.filePrefix}_pipeline_*.dump`;
+        script.push(`{ ls -1t -- ${globZip} ${globEnc} ${globDump} 2>/dev/null || true; } | tail -n +${maxBackupCount + 1} | while IFS= read -r f; do [ -n "$f" ] && rm -f -- "$f"; done`);
+      }
       await sshClient.exec({
         connectConf: access,
         script,
       });
-      this.logger.info("删除过期备份文件完成");
+      this.logger.info("清理流水线备份文件完成");
     }
   }
 
@@ -524,15 +583,33 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
 
     await client.upload(backupPath, dbPath);
 
-    if (this.retainDays > 0) {
-      // 删除过期备份
-      this.logger.info("开始删除过期备份文件");
-      const removeByOpts: OssClientRemoveByOpts = {
-        dir: backupDir,
-        beforeDays: this.retainDays,
-      };
-      await client.removeBy(removeByOpts);
-      this.logger.info("删除过期备份文件完成");
+    const maxBackupCount = this.getMaxBackupCount();
+    if (this.retainDays > 0 || maxBackupCount > 0) {
+      this.logger.info("开始清理流水线备份文件");
+      const list = await client.listDir(backupDir);
+      const token = `${this.filePrefix}_pipeline_`;
+      const candidates = list
+        .filter(item => {
+          const basename = item.path.split("/").pop() || "";
+          const isBackupFile = basename.endsWith(".dump") || basename.endsWith(".zip") || basename.endsWith(".zip.enc");
+          return isBackupFile && basename.startsWith(token);
+        })
+        .sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0));
+      const cutoff = this.retainDays > 0 ? dayjs().subtract(this.retainDays, "day").valueOf() : null;
+      const remaining = [];
+      for (const item of candidates) {
+        if (cutoff != null && item.lastModified && item.lastModified < cutoff) {
+          await client.remove(item.path, { joinRootDir: false });
+        } else {
+          remaining.push(item);
+        }
+      }
+      if (maxBackupCount > 0 && remaining.length > maxBackupCount) {
+        for (const item of remaining.slice(maxBackupCount)) {
+          await client.remove(item.path, { joinRootDir: false });
+        }
+      }
+      this.logger.info("清理流水线备份文件完成");
     } else {
       this.logger.info("已禁止删除过期文件");
     }

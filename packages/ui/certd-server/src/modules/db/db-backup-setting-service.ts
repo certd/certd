@@ -5,7 +5,10 @@ import { logger } from "@certd/basic";
 import { DbAdapter } from "./index.js";
 import {
   DEFAULT_BACKUP_DIR,
+  DEFAULT_FILE_PREFIX,
   DbBackupSigningService,
+  detectLocalBackupEncryption,
+  inferBackupSourceFromFilename,
   listLocalBackupFiles,
   previewBackupArchive,
   readBackupZipManifest,
@@ -127,36 +130,41 @@ export class DbBackupSettingService {
     return "trusted";
   }
 
-  private async inspectFileSignatureSource(filePath: string, encryption: string, localKeyId?: string | null, trustedSigningPublicKeys?: string[]) {
+  private async inspectFileSignatureInfo(filePath: string, filename: string, encryption: string, localKeyId?: string | null, trustedSigningPublicKeys?: string[]) {
+    let backupSource = inferBackupSourceFromFilename(filename);
+    let signatureSource: "local" | "trusted" | "unknown" = "unknown";
     try {
       if (encryption === "none") {
         const manifest = await readBackupZipManifest(filePath);
+        if (manifest?.backup_source) {
+          backupSource = manifest.backup_source;
+        }
         const signature = verifyBackupManifestSignature(manifest, trustedSigningPublicKeys || []);
-        return this.getSignatureSource(signature, localKeyId);
-      }
-      if (encryption === "key") {
+        signatureSource = this.getSignatureSource(signature, localKeyId);
+      } else if (encryption === "key") {
         const config = this.getDbBackupConfig();
         const internalSigningKey = await this.signingService.loadExistingSigningKey();
-        if (!internalSigningKey) {
-          return "unknown";
+        if (internalSigningKey) {
+          const preview = await previewBackupArchive({
+            filePath,
+            filename: path.basename(filePath),
+            fallbackPrivateKey: internalSigningKey.privateKeyPem,
+            currentDbType: config.type,
+            trustedSigningPublicKeys,
+            logger,
+          });
+          if (!preview.needCredential && "signature" in preview) {
+            if (preview.manifest?.backup_source) {
+              backupSource = preview.manifest.backup_source;
+            }
+            signatureSource = this.getSignatureSource(preview.signature, localKeyId);
+          }
         }
-        const preview = await previewBackupArchive({
-          filePath,
-          filename: path.basename(filePath),
-          fallbackPrivateKey: internalSigningKey.privateKeyPem,
-          currentDbType: config.type,
-          trustedSigningPublicKeys,
-          logger,
-        });
-        if (preview.needCredential || !("signature" in preview)) {
-          return "unknown";
-        }
-        return this.getSignatureSource(preview.signature, localKeyId);
       }
     } catch (e) {
-      return "unknown";
+      signatureSource = "unknown";
     }
-    return "unknown";
+    return { signatureSource, backupSource };
   }
 
   async listFiles(req: { dir?: string } = {}) {
@@ -167,10 +175,32 @@ export class DbBackupSettingService {
     const files = [];
     for (const file of listed.files) {
       const filePath = path.join(listed.dir, file.name);
-      const source = await this.inspectFileSignatureSource(filePath, file.encryption, localKeyId, trustedSigningPublicKeys);
-      files.push({ ...file, source });
+      const info = await this.inspectFileSignatureInfo(filePath, file.name, file.encryption, localKeyId, trustedSigningPublicKeys);
+      files.push({ ...file, source: info.signatureSource, backupSource: info.backupSource });
     }
     return { ...listed, files };
+  }
+
+  async prepareBackupDownload(req: { dir?: string; filename: string }) {
+    const backupDir = await this.validateBackupDir(req.dir);
+    const file = await resolveBackupFile(backupDir, req.filename);
+    const encryption = await detectLocalBackupEncryption(file.filePath);
+    if (encryption !== "password" && encryption !== "key") {
+      throw new Error("未加密备份不支持在系统设置中下载导出，请自行到备份目录复制");
+    }
+    return {
+      filename: file.filename,
+      filePath: file.filePath,
+      encryption,
+    };
+  }
+
+  async deleteBackupFile(req: { dir?: string; filename: string }) {
+    const backupDir = await this.validateBackupDir(req.dir);
+    const file = await resolveBackupFile(backupDir, req.filename);
+    await fs.promises.unlink(file.filePath);
+    logger.info(`[db-backup] 已删除备份文件：${file.filePath}`);
+    return { filename: file.filename };
   }
 
   async runBackup(req: DbBackupRunRequest) {
@@ -248,7 +278,7 @@ export class DbBackupSettingService {
           const backup = await runLocalDatabaseBackup({
             config,
             backupDir,
-            filePrefix: "Certd_db_backup_prerestore",
+            filePrefix: DEFAULT_FILE_PREFIX,
             withUpload: true,
             uploadDir: path.join(this.dataDir, "upload"),
             backupKey: signingKey.publicKeyPem,

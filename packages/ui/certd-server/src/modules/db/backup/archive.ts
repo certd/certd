@@ -14,6 +14,36 @@ import { normalizeZipEntryName } from "./zip-path.js";
 import type { DatabaseBackupSummary } from "./summary.js";
 import { createBackupManifestSignature, type BackupSigningKey, type BackupManifestSigner } from "./signing.js";
 
+export type BackupSource = "pipeline" | "manual" | "prerestore";
+
+export function normalizeBackupSource(source?: BackupSource | null): BackupSource {
+  if (source === "pipeline" || source === "prerestore" || source === "manual") {
+    return source;
+  }
+  return "manual";
+}
+
+export function inferBackupSourceFromFilename(filename: string): BackupSource | null {
+  const match = String(filename || "").match(/_(pipeline|manual|prerestore)_/);
+  if (!match) {
+    return null;
+  }
+  return match[1] as BackupSource;
+}
+
+export function buildBackupBaseName(opts: {
+  filePrefix: string;
+  backupSource?: BackupSource | null;
+  dateLabel: string;
+  timeLabel: string;
+  uniqueTag: string;
+  versionLabel: string;
+  dbKind: string;
+}) {
+  const source = normalizeBackupSource(opts.backupSource);
+  return `${opts.filePrefix}_${source}_${opts.dateLabel}_${opts.timeLabel}_${opts.uniqueTag}_${opts.versionLabel}_${opts.dbKind}`;
+}
+
 export function isStandardBackupFileName(filename: string) {
   const lower = String(filename || "").toLowerCase();
   return lower.endsWith(".zip") || lower.endsWith(".zip.enc");
@@ -40,7 +70,7 @@ export type BackupManifest = {
   database_type: DbBackupType;
   certd_version?: string;
   certd_commit?: string | null;
-  backup_source?: "pipeline" | "manual" | "prerestore" | null;
+  backup_source?: BackupSource | null;
   created_at: string;
   database_summary?: DatabaseBackupSummary | null;
   files: BackupManifestFile[];
@@ -165,7 +195,7 @@ async function createArchiveInSnapshotDir(opts: {
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
   certdCommit?: string | null;
-  backupSource?: "pipeline" | "manual" | "prerestore" | null;
+  backupSource?: BackupSource | null;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
   logger: ILogger;
@@ -285,7 +315,7 @@ export async function createBackupArchive(opts: {
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
   certdCommit?: string | null;
-  backupSource?: "pipeline" | "manual" | "prerestore" | null;
+  backupSource?: BackupSource | null;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
   logger: ILogger;

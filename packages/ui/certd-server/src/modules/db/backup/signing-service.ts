@@ -244,7 +244,7 @@ export class DbBackupSigningService {
 
   async updateTrustedSigningKeyRemark(keyId: string, remark: string) {
     const normalizedKeyId = String(keyId || "").trim();
-    if (!/^[0-9a-f]{32}$/.test(normalizedKeyId)) {
+    if (!/^[0-9a-f]{64}$/.test(normalizedKeyId)) {
       throw new Error("签名公钥指纹格式无效");
     }
     const normalizedRemark = this.normalizeRemark(remark);
@@ -267,7 +267,7 @@ export class DbBackupSigningService {
 
   async removeTrustedSigningKey(keyId: string) {
     const normalizedKeyId = String(keyId || "").trim();
-    if (!/^[0-9a-f]{32}$/.test(normalizedKeyId)) {
+    if (!/^[0-9a-f]{64}$/.test(normalizedKeyId)) {
       throw new Error("签名公钥指纹格式无效");
     }
     const trustedRows = await this.loadTrustedRows();

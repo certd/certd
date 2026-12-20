@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { ALL, Body, Controller, Inject, Post, Provide } from "@midwayjs/core";
 import { BaseController, PermissionException, ValidateException } from "@certd/lib-server";
 import { securityCache } from "@certd/basic";
@@ -105,6 +106,23 @@ export class SysDbBackupController extends BaseController {
       uploads,
       message,
     });
+  }
+
+  @Post("/download", { description: "sys:settings:view", summary: "下载数据库备份文件" })
+  async download(@Body(ALL) body: any) {
+    const file = await this.service.prepareBackupDownload({ dir: body?.dir, filename: body?.filename });
+    await this.auditLog({ content: `下载数据库备份文件：${file.filename}（加密:${file.encryption}）` });
+    this.ctx.attachment(file.filename);
+    this.ctx.set("Content-Type", "application/octet-stream");
+    return fs.createReadStream(file.filePath);
+  }
+
+  @Post("/delete", { description: "sys:settings:edit", summary: "删除数据库备份文件" })
+  async delete(@Body(ALL) body: any) {
+    this.assertStepUp(body?.verifyToken, "删除数据库备份文件");
+    const res = await this.service.deleteBackupFile({ dir: body?.dir, filename: body?.filename });
+    await this.auditLog({ content: `删除数据库备份文件：${res.filename}` });
+    return this.ok(res);
   }
 
   @Post("/signingKey/get", { description: "sys:settings:view", summary: "查询数据库备份签名公钥" })

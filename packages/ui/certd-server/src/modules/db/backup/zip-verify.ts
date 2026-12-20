@@ -156,9 +156,28 @@ async function getEntryDataStart(handle: fs.promises.FileHandle, entry: CentralE
   if (localHeader.readUInt32LE(0) !== 0x04034b50) {
     throw new Error(`备份ZIP文件损坏：条目本地头无效（${entry.name}）`);
   }
+  const localFlags = localHeader.readUInt16LE(6);
+  const localMethod = localHeader.readUInt16LE(8);
   const nameLength = localHeader.readUInt16LE(26);
   const extraLength = localHeader.readUInt16LE(28);
-  const dataStart = entry.localOffset + 30 + nameLength + extraLength;
+  const localNameStart = entry.localOffset + 30;
+  const dataStart = localNameStart + nameLength + extraLength;
+  if (dataStart > fileSize) {
+    throw new Error(`备份ZIP文件损坏：条目本地头越界（${entry.name}）`);
+  }
+  const localNameBuffer = Buffer.alloc(nameLength);
+  await readExact(handle, localNameBuffer, nameLength, localNameStart);
+  const localName = localNameBuffer.toString("utf8");
+  if (localName !== entry.name) {
+    throw new Error(`备份ZIP本地文件头文件名与中央目录不一致（本地:${localName}，中央:${entry.name}）`);
+  }
+  if (localMethod !== entry.method) {
+    throw new Error(`备份ZIP本地文件头压缩方式与中央目录不一致（${entry.name}）`);
+  }
+  const flagMask = 0x0001 | 0x0008 | 0x0040 | 0x0800 | 0x2000;
+  if ((localFlags & flagMask) !== (entry.flags & flagMask)) {
+    throw new Error(`备份ZIP本地文件头标志位与中央目录不一致（${entry.name}）`);
+  }
   if (dataStart + entry.compressedSize > fileSize) {
     throw new Error(`备份ZIP文件损坏：条目数据越界（${entry.name}）`);
   }
@@ -404,10 +423,11 @@ export async function readBackupZipManifest(
   if (fileEntries.length > limits.maxEntries) {
     throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
   }
-  const manifestEntry = fileEntries.find(entry => entry.name === "manifest.json");
-  if (!manifestEntry) {
-    throw new Error("备份ZIP缺少manifest.json");
+  const manifests = fileEntries.filter(entry => entry.name === "manifest.json");
+  if (manifests.length !== 1) {
+    throw new Error("备份ZIP必须且只能包含一个manifest.json");
   }
+  const manifestEntry = manifests[0];
   const handle = await fs.promises.open(zipPath, "r");
   try {
     const manifestResult = await processEntry(zipPath, handle, manifestEntry, fileSize, {
@@ -461,10 +481,11 @@ export async function verifyBackupZip(
   if (fileEntries.length > limits.maxEntries) {
     throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
   }
-  const manifestEntry = fileEntries.find(entry => entry.name === "manifest.json");
-  if (!manifestEntry) {
-    throw new Error("备份ZIP缺少manifest.json");
+  const manifests = fileEntries.filter(entry => entry.name === "manifest.json");
+  if (manifests.length !== 1) {
+    throw new Error("备份ZIP必须且只能包含一个manifest.json");
   }
+  const manifestEntry = manifests[0];
   const handle = await fs.promises.open(zipPath, "r");
   try {
     const manifestResult = await processEntry(zipPath, handle, manifestEntry, fileSize, {

@@ -53,13 +53,23 @@
               <span class="meta-value">{{ getFileEncryptionLabel(file) }}</span>
             </div>
             <div class="db-backup-card-meta-row">
+              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.backupSource") }}</span>
+              <a-tag class="db-backup-source-tag" :color="getFileBackupSourceColor(file)">{{ getFileBackupSourceLabel(file) }}</a-tag>
+            </div>
+            <div class="db-backup-card-meta-row">
               <span class="meta-label">{{ t("certd.sys.settings.dbBackup.signatureSource") }}</span>
               <a-tag class="db-backup-source-tag" :color="getFileSourceColor(file)">{{ getFileSourceLabel(file) }}</a-tag>
             </div>
           </div>
           <div class="db-backup-card-footer">
             <span class="db-backup-card-tip">{{ t("certd.sys.settings.dbBackup.clickCardTip") }}</span>
-            <a-button type="primary" size="small" @click.stop="openRestoreDialog(file)">{{ t("certd.sys.settings.dbBackup.openPreview") }}</a-button>
+            <div class="db-backup-card-actions">
+              <a-button v-if="canExportBackup(file)" size="small" :loading="exportingFile === file.name" @click.stop="onExportBackupFile(file)">
+                {{ t("certd.sys.settings.dbBackup.exportEncrypted") }}
+              </a-button>
+              <a-button danger size="small" @click.stop="onDeleteBackupFile(file)">{{ t("certd.sys.settings.dbBackup.deleteFile") }}</a-button>
+              <a-button type="primary" size="small" @click.stop="openRestoreDialog(file)">{{ t("certd.sys.settings.dbBackup.openPreview") }}</a-button>
+            </div>
           </div>
         </div>
       </div>
@@ -449,6 +459,134 @@ function getFileSourceColor(file: api.DbBackupFileItem) {
     return "blue";
   }
   return "default";
+}
+
+function getFileBackupSource(file: api.DbBackupFileItem) {
+  return file.backupSource || null;
+}
+
+function getFileBackupSourceLabel(file: api.DbBackupFileItem) {
+  const source = getFileBackupSource(file);
+  if (source === "pipeline") {
+    return t("certd.sys.settings.dbBackup.sourcePipeline");
+  }
+  if (source === "manual") {
+    return t("certd.sys.settings.dbBackup.sourceManual");
+  }
+  if (source === "prerestore") {
+    return t("certd.sys.settings.dbBackup.sourcePrerestore");
+  }
+  return t("certd.sys.settings.dbBackup.sourceUnknown");
+}
+
+function getFileBackupSourceColor(file: api.DbBackupFileItem) {
+  const source = getFileBackupSource(file);
+  if (source === "pipeline") {
+    return "blue";
+  }
+  if (source === "manual") {
+    return "cyan";
+  }
+  if (source === "prerestore") {
+    return "gold";
+  }
+  return "default";
+}
+
+function canExportBackup(file: api.DbBackupFileItem) {
+  const encryption = getFileEncryption(file);
+  return encryption === "password" || encryption === "key";
+}
+
+const exportingFile = ref("");
+
+function renderBackupConfirmContent(file: api.DbBackupFileItem, desc: string) {
+  return (
+    <div class="sys-settings-db-backup">
+      <div class="db-backup-confirm-info">
+        <div class="db-backup-confirm-desc">{desc}</div>
+        <div class="db-backup-confirm-row">
+          <span class="confirm-label">{t("certd.sys.settings.dbBackup.fileName")}</span>
+          <span class="confirm-value path-value">{file.name}</span>
+        </div>
+        <div class="db-backup-confirm-row">
+          <span class="confirm-label">{t("certd.sys.settings.dbBackup.fileSize")}</span>
+          <span class="confirm-value">{formatSize(file.size)}</span>
+        </div>
+        <div class="db-backup-confirm-row">
+          <span class="confirm-label">{t("certd.sys.settings.dbBackup.fileMtime")}</span>
+          <span class="confirm-value">{formatTime(file.mtime)}</span>
+        </div>
+        <div class="db-backup-confirm-row">
+          <span class="confirm-label">{t("certd.sys.settings.dbBackup.encryption")}</span>
+          <span class="confirm-value">{getFileEncryptionLabel(file)}</span>
+        </div>
+        <div class="db-backup-confirm-row">
+          <span class="confirm-label">{t("certd.sys.settings.dbBackup.backupSource")}</span>
+          <span class="confirm-value">{getFileBackupSourceLabel(file)}</span>
+        </div>
+        <div class="db-backup-confirm-row">
+          <span class="confirm-label">{t("certd.sys.settings.dbBackup.signatureSource")}</span>
+          <span class="confirm-value">{getFileSourceLabel(file)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function onDeleteBackupFile(file: api.DbBackupFileItem) {
+  Modal.confirm({
+    title: t("certd.sys.settings.dbBackup.deleteConfirmTitle"),
+    content: renderBackupConfirmContent(file, t("certd.sys.settings.dbBackup.deleteConfirmDesc")),
+    okText: t("certd.sys.settings.dbBackup.deleteFile"),
+    cancelText: t("certd.common.cancel"),
+    okButtonProps: { danger: true },
+    onOk: async () => {
+      await openStepUp(t("certd.sys.settings.dbBackup.deleteStepUpTitle"), t("certd.sys.settings.dbBackup.deleteStepUpDesc"), async () => {
+        try {
+          const verifyToken = getSecretAccessToken();
+          await api.DeleteDbBackupFile({ dir: activeDir.value, filename: file.name, verifyToken });
+          notification.success({ message: t("certd.sys.settings.dbBackup.deleteSuccess", { filename: file.name }) });
+          await loadFiles();
+        } catch (e: any) {
+          notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.deleteFailed") });
+        }
+      });
+    },
+  });
+}
+
+function onExportBackupFile(file: api.DbBackupFileItem) {
+  if (!canExportBackup(file)) {
+    return;
+  }
+  Modal.confirm({
+    title: t("certd.sys.settings.dbBackup.exportConfirmTitle"),
+    content: renderBackupConfirmContent(file, t("certd.sys.settings.dbBackup.exportConfirmContent")),
+    okText: t("certd.sys.settings.dbBackup.exportEncrypted"),
+    cancelText: t("certd.common.cancel"),
+    async onOk() {
+      exportingFile.value = file.name;
+      try {
+        const res: any = await api.DownloadDbBackupFile({ dir: activeDir.value, filename: file.name });
+        const data = res?.data ?? res;
+        const blob = data instanceof Blob ? data : new Blob([data]);
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = file.name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        notification.success({ message: t("certd.sys.settings.dbBackup.exportSuccess", { filename: file.name }) });
+      } catch (e: any) {
+        notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.exportFailed") });
+      } finally {
+        exportingFile.value = "";
+      }
+    },
+  });
 }
 
 const backupModalOpen = ref(false);
@@ -1134,6 +1272,50 @@ onMounted(async () => {
     border-top: 1px solid #f0f2f5;
   }
 
+  .db-backup-card-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .db-backup-confirm-info {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 12px;
+    border: 1px solid #e5eaf1;
+    border-radius: 8px;
+    background: #fbfdff;
+  }
+
+  .db-backup-confirm-desc {
+    color: rgba(0, 0, 0, 0.65);
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .db-backup-confirm-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .db-backup-confirm-row .confirm-label {
+    flex: none;
+    width: 76px;
+    color: rgba(0, 0, 0, 0.45);
+  }
+
+  .db-backup-confirm-row .confirm-value {
+    min-width: 0;
+    color: rgba(0, 0, 0, 0.85);
+    word-break: break-all;
+  }
+
   .db-backup-card-tip {
     color: #7b8794;
     font-size: 12px;
@@ -1322,6 +1504,20 @@ onMounted(async () => {
 }
 
 .dark .sys-settings-db-backup {
+  .db-backup-confirm-info {
+    border-color: rgba(148, 163, 184, 0.24);
+    background: rgba(31, 41, 55, 0.72);
+  }
+
+  .db-backup-confirm-desc,
+  .db-backup-confirm-row .confirm-value {
+    color: rgba(255, 255, 255, 0.88);
+  }
+
+  .db-backup-confirm-row .confirm-label {
+    color: rgba(255, 255, 255, 0.45);
+  }
+
   .db-backup-dir-panel,
   .db-backup-file-card {
     border-color: rgba(148, 163, 184, 0.24);

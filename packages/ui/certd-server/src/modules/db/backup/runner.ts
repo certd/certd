@@ -6,7 +6,7 @@ import type { ILogger } from "@certd/basic";
 import type { DbBackupConfig } from "./config.js";
 import { createDatabaseDump } from "./database-dump.js";
 import { collectDatabaseSummary, formatDatabaseBackupSummary, type DatabaseBackupSummary } from "./summary.js";
-import { createBackupArchive, isStandardBackupFileName } from "./archive.js";
+import { buildBackupBaseName, createBackupArchive, isStandardBackupFileName, normalizeBackupSource, type BackupSource } from "./archive.js";
 import type { BackupSigningKey, BackupManifestSigner } from "./signing.js";
 import { encryptBackupArchive } from "./encryption.js";
 import { getBackupProgramCommit, getCertdVersion } from "./program-info.js";
@@ -57,6 +57,7 @@ export type LocalBackupSaveOptions = {
   backupDir: string;
   backupPath: string;
   filePrefix: string;
+  backupSource?: BackupSource;
   retainDays: number;
   logger: ILogger;
 };
@@ -110,7 +111,7 @@ function isBackupFileName(name: string) {
 
 const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
 
-async function detectLocalBackupEncryption(filePath: string): Promise<BackupEncryptionMode | "unknown"> {
+export async function detectLocalBackupEncryption(filePath: string): Promise<BackupEncryptionMode | "unknown"> {
   try {
     const handle = await fs.promises.open(filePath, "r");
     try {
@@ -183,12 +184,21 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   const certdCommit = opts.certdCommit !== undefined ? opts.certdCommit : getBackupProgramCommit();
   const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
   const dbKind = getDbBackupFileKind(config.type);
+  const backupSource = normalizeBackupSource(opts.backupSource);
   const now = dayjs();
   const dateLabel = now.format("YYYYMMDD");
   const timeLabel = now.format("HHmmss_SSS");
   const rawTag = String(opts.uniqueTag || "").replaceAll(/[^A-Za-z0-9]/g, "");
   const uniqueTag = rawTag.length >= 8 ? rawTag.slice(-8) : crypto.randomBytes(4).toString("hex");
-  const backupBaseName = `${filePrefix}_${dateLabel}_${timeLabel}_${uniqueTag}_${versionLabel}_${dbKind}`;
+  const backupBaseName = buildBackupBaseName({
+    filePrefix,
+    backupSource,
+    dateLabel,
+    timeLabel,
+    uniqueTag,
+    versionLabel,
+    dbKind,
+  });
   const dbTmpFilename = config.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
   const plainArchiveFilename = `${backupBaseName}.zip`;
   const passwordArchiveFilename = `${backupBaseName}-encrypt.zip`;
@@ -231,7 +241,7 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
       databaseSummary,
       certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
       certdCommit,
-      backupSource: opts.backupSource || "manual",
+      backupSource,
       signingKey: opts.signingKey,
       signManifest: opts.signManifest,
       logger,
@@ -319,6 +329,7 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
 
 export async function saveLocalBackupFile(opts: LocalBackupSaveOptions) {
   const { sourcePath, filePrefix, retainDays, logger } = opts;
+  const backupSource = normalizeBackupSource(opts.backupSource);
   let backupPath = opts.backupPath;
   if (!path.isAbsolute(backupPath)) {
     backupPath = path.join("./data/", backupPath);
@@ -360,7 +371,7 @@ export async function saveLocalBackupFile(opts: LocalBackupSaveOptions) {
     const now = Date.now();
     let count = 0;
     for (const file of files) {
-      if (!file.startsWith(`${filePrefix}_`) || !isBackupFileName(file)) {
+      if (!file.startsWith(`${filePrefix}_${backupSource}_`) || !isBackupFileName(file)) {
         continue;
       }
       const filePath = path.join(dir, file);
@@ -400,6 +411,7 @@ export async function runLocalDatabaseBackup(opts: RunLocalDatabaseBackupOptions
       backupDir,
       backupPath: backupFilePath,
       filePrefix,
+      backupSource: normalizeBackupSource(opts.backupSource),
       retainDays,
       logger: opts.logger,
     });
