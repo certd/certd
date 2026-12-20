@@ -31,14 +31,20 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
     if (signatureSource) {
       records = records.filter(item => (item.source || "unknown") === signatureSource);
     }
-    const currentPage = query.page?.currentPage || 1;
-    const pageSize = query.page?.pageSize || 20;
-    const start = (currentPage - 1) * pageSize;
+    const pageRaw: any = query.page || {};
+    const pageSizeRaw = Number(pageRaw.limit ?? pageRaw.pageSize ?? 20);
+    const pageSize = Number.isFinite(pageSizeRaw) && pageSizeRaw > 0 ? Math.trunc(pageSizeRaw) : 20;
+    const fallbackOffset = (Math.max(1, Number(pageRaw.currentPage) || 1) - 1) * pageSize;
+    const offsetRaw = Number(pageRaw.offset ?? fallbackOffset);
+    const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.trunc(offsetRaw) : 0;
+    const currentPage = Math.floor(offset / pageSize) + 1;
     return {
-      records: records.slice(start, start + pageSize),
+      records: records.slice(offset, offset + pageSize),
       total: records.length,
       currentPage,
       pageSize,
+      limit: pageSize,
+      offset,
     };
   }
 
@@ -50,7 +56,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
       actionbar: { show: false },
       search: { show: true },
       pagination: { show: true, pageSize: 20, pageSizeOptions: ["10", "20", "50", "100"] },
-      table: { rowKey: "name", size: "middle", scroll: { x: "100%" } },
+      table: { rowKey: "name", size: "middle", scroll: { x: "100%" }, rowSelection: null as any },
       rowHandle: {
         title: t("certd.sys.settings.dbBackup.fileAction"),
         width: 110,

@@ -731,15 +731,20 @@ export class PipelineService extends BaseService<PipelineEntity> {
       logger.warn(`流水线${req.id}在数据库恢复维护期间被跳过`);
       return;
     }
-    const release = beginRestoreBackgroundTask();
+    const tracker = {
+      release: beginRestoreBackgroundTask(),
+      transferred: false,
+    };
     try {
-      return await this.runInternal(req);
+      return await this.runInternal(req, tracker);
     } finally {
-      release();
+      if (!tracker.transferred) {
+        tracker.release();
+      }
     }
   }
 
-  private async runInternal(req: { id: number; triggerId?: string; stepId?: string; wait?: boolean }) {
+  private async runInternal(req: { id: number; triggerId?: string; stepId?: string; wait?: boolean }, tracker: { release: () => void; transferred: boolean }) {
     const { triggerId = null, stepId, wait = true } = req;
     const entity: PipelineEntity = await this.info(req.id);
     if (!entity) {
@@ -902,13 +907,15 @@ export class PipelineService extends BaseService<PipelineEntity> {
         // throw e;
       } finally {
         runningTasks.delete(historyId);
+        tracker.release();
       }
     };
 
     if (wait) {
       await run();
     } else {
-      run();
+      tracker.transferred = true;
+      void run();
     }
 
     return {
