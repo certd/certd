@@ -6,6 +6,7 @@ export type DbBackupFileItem = {
   name: string;
   size: number;
   mtime: string;
+  encryption?: "none" | "password" | "key" | "unknown";
 };
 
 export type DbBackupListResult = {

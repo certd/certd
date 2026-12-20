@@ -52,7 +52,9 @@ describe("database backup admin runner and restore", () => {
       assert.equal(result.encryption, "none");
       const listed = await listLocalBackupFiles({ backupDir });
       assert.equal(listed.resolvedDir, backupDir);
-      assert.equal(listed.files.some(file => file.name === result.filename), true);
+      const listedItem = listed.files.find(file => file.name === result.filename);
+      assert.ok(listedItem);
+      assert.equal(listedItem.encryption, "none");
 
       const preview = await previewBackupArchive({
         filePath: result.path,
@@ -96,6 +98,8 @@ describe("database backup admin runner and restore", () => {
       assert.equal(result.encryption, "password");
       const renamedPath = path.join(backupDir, "misleading-name.zip.enc");
       await fs.promises.rename(result.path, renamedPath);
+      const listedAfterRename = await listLocalBackupFiles({ backupDir });
+      assert.equal(listedAfterRename.files.find(file => file.name === "misleading-name.zip.enc")?.encryption, "password");
 
       const initialPreview = await previewBackupArchive({
         filePath: renamedPath,
@@ -153,6 +157,8 @@ describe("database backup admin runner and restore", () => {
       assert.equal(result.encryption, "key");
       const renamedPath = path.join(backupDir, "misleading-name.zip");
       await fs.promises.rename(result.path, renamedPath);
+      const listedAfterRename = await listLocalBackupFiles({ backupDir });
+      assert.equal(listedAfterRename.files.find(file => file.name === "misleading-name.zip")?.encryption, "key");
 
       const initialPreview = await previewBackupArchive({
         filePath: renamedPath,

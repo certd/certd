@@ -2,38 +2,60 @@
   <div class="sys-settings-form sys-settings-db-backup">
     <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.pageTip')" />
 
-    <div class="db-backup-toolbar">
-      <div class="db-backup-dir-box">
-        <span class="db-backup-dir-label">{{ t("certd.sys.settings.dbBackup.dirLabel") }}</span>
-        <a-input v-model:value="backupDir" class="db-backup-dir-input" :placeholder="t('certd.sys.settings.dbBackup.dirPlaceholder')" @press-enter="onApplyDir" />
-        <a-button :loading="loading" @click="onApplyDir">{{ t("certd.sys.settings.dbBackup.applyDir") }}</a-button>
+    <div class="db-backup-dir-panel">
+      <div class="db-backup-toolbar">
+        <div class="db-backup-dir-box">
+          <span class="db-backup-dir-label">{{ t("certd.sys.settings.dbBackup.dirLabel") }}</span>
+          <a-input v-model:value="backupDir" class="db-backup-dir-input" :placeholder="t('certd.sys.settings.dbBackup.dirPlaceholder')" @press-enter="onApplyDir" />
+          <a-button :loading="loading" @click="onApplyDir">{{ t("certd.sys.settings.dbBackup.applyDir") }}</a-button>
+        </div>
+        <div class="db-backup-actions">
+          <a-button type="primary" @click="openBackupDialog">{{ t("certd.sys.settings.dbBackup.manualBackup") }}</a-button>
+          <a-button :loading="loading" @click="loadFiles">{{ t("certd.sys.settings.dbBackup.refresh") }}</a-button>
+        </div>
       </div>
-      <div class="db-backup-actions">
-        <a-button type="primary" @click="openBackupDialog">{{ t("certd.sys.settings.dbBackup.manualBackup") }}</a-button>
-        <a-button :loading="loading" @click="loadFiles">{{ t("certd.sys.settings.dbBackup.refresh") }}</a-button>
+      <div class="helper db-backup-dir-helper">{{ t("certd.sys.settings.dbBackup.dirHelper") }}</div>
+      <div class="db-backup-resolved-path">
+        {{ t("certd.sys.settings.dbBackup.resolvedDir") }}: <span class="path-value">{{ resolvedDir || "-" }}</span>
       </div>
-    </div>
-    <div class="helper db-backup-dir-helper">{{ t("certd.sys.settings.dbBackup.dirHelper") }}</div>
-    <div class="db-backup-resolved-path">
-      {{ t("certd.sys.settings.dbBackup.resolvedDir") }}: <span class="path-value">{{ resolvedDir || "-" }}</span>
     </div>
 
-    <a-table class="db-backup-files-table" :columns="fileColumns" :data-source="files" :loading="loading" :pagination="false" row-key="name" size="small">
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'name'">
-          <span class="file-name">{{ record.name }}</span>
-        </template>
-        <template v-else-if="column.key === 'size'">
-          <span>{{ formatSize(record.size) }}</span>
-        </template>
-        <template v-else-if="column.key === 'mtime'">
-          <span>{{ formatTime(record.mtime) }}</span>
-        </template>
-        <template v-else-if="column.key === 'action'">
-          <a-button type="link" size="small" @click="openRestoreDialog(record)">{{ t("certd.sys.settings.dbBackup.restore") }}</a-button>
-        </template>
-      </template>
-    </a-table>
+    <div class="db-backup-list-head">
+      <span class="db-backup-list-title">{{ t("certd.sys.settings.dbBackup.fileCount", { count: files.length }) }}</span>
+      <span class="db-backup-list-tip">{{ t("certd.sys.settings.dbBackup.clickCardTip") }}</span>
+    </div>
+    <a-spin :spinning="loading">
+      <div v-if="files.length" class="db-backup-card-grid">
+        <div v-for="file in files" :key="file.name" class="db-backup-file-card" tabindex="0" @click="openRestoreDialog(file)" @keyup.enter="openRestoreDialog(file)">
+          <div class="db-backup-card-head">
+            <div class="db-backup-card-icon" :class="'is-' + getFileEncryption(file)">
+              <fs-icon :icon="getFileEncryptionIcon(file)" />
+            </div>
+            <div class="db-backup-card-title" :title="file.name">{{ file.name }}</div>
+            <a-tag class="db-backup-card-tag" :color="getFileEncryptionColor(file)">{{ getFileEncryptionLabel(file) }}</a-tag>
+          </div>
+          <div class="db-backup-card-meta">
+            <div class="db-backup-card-meta-row">
+              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.fileSize") }}</span>
+              <span class="meta-value">{{ formatSize(file.size) }}</span>
+            </div>
+            <div class="db-backup-card-meta-row">
+              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.fileMtime") }}</span>
+              <span class="meta-value">{{ formatTime(file.mtime) }}</span>
+            </div>
+            <div class="db-backup-card-meta-row">
+              <span class="meta-label">{{ t("certd.sys.settings.dbBackup.encryption") }}</span>
+              <span class="meta-value">{{ getFileEncryptionLabel(file) }}</span>
+            </div>
+          </div>
+          <div class="db-backup-card-footer">
+            <span class="db-backup-card-tip">{{ t("certd.sys.settings.dbBackup.clickCardTip") }}</span>
+            <a-button type="primary" size="small" @click.stop="openRestoreDialog(file)">{{ t("certd.sys.settings.dbBackup.openPreview") }}</a-button>
+          </div>
+        </div>
+      </div>
+      <a-empty v-else class="db-backup-empty" :description="t('certd.sys.settings.dbBackup.noBackupFiles')" />
+    </a-spin>
 
     <a-modal
       v-model:open="backupModalOpen"
@@ -199,13 +221,6 @@ const resolvedDir = ref("");
 const loading = ref(false);
 const files = ref<api.DbBackupFileItem[]>([]);
 
-const fileColumns = computed(() => [
-  { title: t("certd.sys.settings.dbBackup.fileName"), dataIndex: "name", key: "name" },
-  { title: t("certd.sys.settings.dbBackup.fileSize"), dataIndex: "size", key: "size" },
-  { title: t("certd.sys.settings.dbBackup.fileMtime"), dataIndex: "mtime", key: "mtime" },
-  { title: t("certd.sys.settings.dbBackup.fileAction"), key: "action" },
-]);
-
 async function loadFiles() {
   loading.value = true;
   try {
@@ -249,6 +264,52 @@ function formatTime(value: any) {
     return String(value);
   }
   return date.toLocaleString();
+}
+
+function getFileEncryption(file: api.DbBackupFileItem) {
+  return file.encryption || "unknown";
+}
+
+function getFileEncryptionLabel(file: api.DbBackupFileItem) {
+  const encryption = getFileEncryption(file);
+  if (encryption === "key") {
+    return t("certd.sys.settings.dbBackup.encryptionKey");
+  }
+  if (encryption === "password") {
+    return t("certd.sys.settings.dbBackup.encryptionPassword");
+  }
+  if (encryption === "none") {
+    return t("certd.sys.settings.dbBackup.encryptionPlain");
+  }
+  return t("certd.sys.settings.dbBackup.encryptionUnknown");
+}
+
+function getFileEncryptionColor(file: api.DbBackupFileItem) {
+  const encryption = getFileEncryption(file);
+  if (encryption === "key") {
+    return "purple";
+  }
+  if (encryption === "password") {
+    return "orange";
+  }
+  if (encryption === "none") {
+    return "green";
+  }
+  return "default";
+}
+
+function getFileEncryptionIcon(file: api.DbBackupFileItem) {
+  const encryption = getFileEncryption(file);
+  if (encryption === "key") {
+    return "ion:key-outline";
+  }
+  if (encryption === "password") {
+    return "ion:lock-closed-outline";
+  }
+  if (encryption === "none") {
+    return "ion:document-text-outline";
+  }
+  return "ion:alert-circle-outline";
 }
 
 const backupModalOpen = ref(false);
@@ -456,6 +517,14 @@ onMounted(async () => {
 
 <style lang="less">
 .sys-settings-db-backup {
+  .db-backup-dir-panel {
+    padding: 14px 16px;
+    border: 1px solid #e5eaf1;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #ffffff 0%, #fbfdff 100%);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  }
+
   .db-backup-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -474,6 +543,7 @@ onMounted(async () => {
 
   .db-backup-dir-label {
     white-space: nowrap;
+    font-weight: 500;
   }
 
   .db-backup-dir-input {
@@ -488,7 +558,6 @@ onMounted(async () => {
 
   .db-backup-resolved-path {
     margin-top: 8px;
-    margin-bottom: 12px;
     color: rgba(0, 0, 0, 0.65);
   }
 
@@ -497,8 +566,159 @@ onMounted(async () => {
     font-family: monospace;
   }
 
-  .db-backup-files-table {
-    margin-top: 8px;
+  .db-backup-list-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 16px 0 10px;
+  }
+
+  .db-backup-list-title {
+    color: #1f2937;
+    font-weight: 600;
+  }
+
+  .db-backup-list-tip {
+    color: #7b8794;
+    font-size: 12px;
+  }
+
+  .db-backup-card-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 12px;
+  }
+
+  .db-backup-file-card {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 12px;
+    padding: 16px;
+    border: 1px solid #e5eaf1;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #ffffff 0%, #fbfdff 100%);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    cursor: pointer;
+    transition:
+      border-color 160ms ease-out,
+      box-shadow 160ms ease-out,
+      transform 160ms ease-out;
+
+    &:hover {
+      border-color: #7dc4ff;
+      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      transform: translateY(-1px);
+    }
+
+    &:focus-visible {
+      outline: 2px solid rgba(0, 183, 255, 0.35);
+      outline-offset: 1px;
+    }
+  }
+
+  .db-backup-card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .db-backup-card-icon {
+    display: flex;
+    width: 38px;
+    height: 38px;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    color: #1677ff;
+    background: rgba(22, 119, 255, 0.08);
+    font-size: 20px;
+
+    &.is-password {
+      color: #d48806;
+      background: rgba(250, 173, 20, 0.14);
+    }
+
+    &.is-key {
+      color: #722ed1;
+      background: rgba(114, 46, 209, 0.1);
+    }
+
+    &.is-unknown {
+      color: #8c8c8c;
+      background: rgba(140, 140, 140, 0.12);
+    }
+  }
+
+  .db-backup-card-title {
+    display: -webkit-box;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    color: #1f2937;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 21px;
+    word-break: break-all;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+  }
+
+  .db-backup-card-tag {
+    flex: none;
+    margin: 0;
+    border-radius: 6px;
+  }
+
+  .db-backup-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 10px;
+    border-top: 1px dashed #e8edf3;
+  }
+
+  .db-backup-card-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13px;
+
+    .meta-label {
+      color: #7b8794;
+    }
+
+    .meta-value {
+      min-width: 0;
+      color: #1f2937;
+      font-weight: 500;
+      text-align: right;
+      word-break: break-all;
+    }
+  }
+
+  .db-backup-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid #f0f2f5;
+  }
+
+  .db-backup-card-tip {
+    color: #7b8794;
+    font-size: 12px;
+    line-height: 18px;
+  }
+
+  .db-backup-empty {
+    padding: 48px 0;
   }
 
   .file-name {
@@ -543,8 +763,40 @@ onMounted(async () => {
 }
 
 .dark .sys-settings-db-backup {
+  .db-backup-dir-panel,
+  .db-backup-file-card {
+    border-color: rgba(148, 163, 184, 0.24);
+    background: linear-gradient(180deg, rgba(31, 41, 55, 0.96) 0%, rgba(24, 32, 45, 0.96) 100%);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+
+  .db-backup-file-card:hover {
+    border-color: rgba(125, 196, 255, 0.7);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+
   .db-backup-resolved-path {
     color: rgba(255, 255, 255, 0.65);
+  }
+
+  .db-backup-list-title,
+  .db-backup-card-title,
+  .db-backup-card-meta-row .meta-value {
+    color: rgba(255, 255, 255, 0.88);
+  }
+
+  .db-backup-list-tip,
+  .db-backup-card-tip,
+  .db-backup-card-meta-row .meta-label {
+    color: rgba(255, 255, 255, 0.45);
+  }
+
+  .db-backup-card-meta {
+    border-top-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .db-backup-card-footer {
+    border-top-color: rgba(255, 255, 255, 0.1);
   }
 }
 

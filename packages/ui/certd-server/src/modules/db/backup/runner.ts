@@ -12,6 +12,7 @@ import { getBackupProgramCommit, getCertdVersion } from "./program-info.js";
 import { getDbBackupFileKind } from "./config.js";
 import { hashFile } from "./hash.js";
 import { withTempDir } from "./temp.js";
+import { inspectBackupZipEncryption } from "./zip-verify.js";
 
 export const DEFAULT_BACKUP_DIR = "certd_backup";
 export const DEFAULT_FILE_PREFIX = "Certd_db_backup";
@@ -66,6 +67,7 @@ export type DatabaseBackupFileItem = {
   name: string;
   size: number;
   mtime: string;
+  encryption: BackupEncryptionMode | "unknown";
 };
 
 export function normalizeBackupFilePrefix(value?: string) {
@@ -102,6 +104,27 @@ function isBackupFileName(name: string) {
   return name.endsWith(".dump") || name.endsWith(".zip") || name.endsWith(".zip.enc");
 }
 
+const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
+
+async function detectLocalBackupEncryption(filePath: string): Promise<BackupEncryptionMode | "unknown"> {
+  try {
+    const handle = await fs.promises.open(filePath, "r");
+    try {
+      const buffer = Buffer.alloc(KEY_ARCHIVE_MAGIC.length);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      if (bytesRead === buffer.length && buffer.equals(KEY_ARCHIVE_MAGIC)) {
+        return "key";
+      }
+    } finally {
+      await handle.close();
+    }
+    const zipEncryption = await inspectBackupZipEncryption(filePath);
+    return zipEncryption === "password" ? "password" : "none";
+  } catch (e) {
+    return "unknown";
+  }
+}
+
 export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
   const dir = resolveLocalBackupDir(opts.backupDir);
   let stat: fs.Stats;
@@ -136,6 +159,7 @@ export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
       name: entry.name,
       size: fileStat.size,
       mtime: fileStat.mtime.toISOString(),
+      encryption: await detectLocalBackupEncryption(filePath),
     });
   }
   files.sort((a, b) => Date.parse(b.mtime) - Date.parse(a.mtime));

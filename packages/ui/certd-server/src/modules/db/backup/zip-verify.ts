@@ -441,3 +441,8 @@ export async function extractBackupZipEntryToFile(
     await handle.close();
   }
 }
+export async function inspectBackupZipEncryption(zipPath: string): Promise<"plain" | "password"> {
+  const { entries } = await readCentralEntries(zipPath);
+  const encrypted = entries.some(entry => !entry.name.endsWith("/") && (entry.method === 99 || (entry.flags & 0x0001) !== 0));
+  return encrypted ? "password" : "plain";
+}
