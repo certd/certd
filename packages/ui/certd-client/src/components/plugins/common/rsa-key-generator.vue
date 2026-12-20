@@ -21,11 +21,11 @@
       <a-alert type="warning" show-icon message="该密钥对仅用于加密/解密备份文件，不用于签名校验。私钥仅显示一次，服务器不会保存；关闭页面后将无法再次查看，请立即下载并离线妥善保管。" />
       <div v-if="resultProtected" class="rsa-key-generator-result-tip">该私钥已使用你设置的口令保护，恢复备份时需要同时提供该口令。</div>
       <a-textarea class="rsa-key-generator-private" :value="generatedPrivateKey" :rows="16" readonly spellcheck="false" />
-      <div class="rsa-key-generator-toolbar">
+      <a-space class="rsa-key-generator-result-actions mt-2" :size="8">
         <a-button type="primary" @click="downloadPrivateKey">下载私钥文件</a-button>
         <a-button @click="copyPrivateKey">复制私钥</a-button>
         <a-button @click="resultVisible = false">我已保存，关闭</a-button>
-      </div>
+      </a-space>
     </a-modal>
     <a-modal v-model:open="verifyVisible" title="校验公钥与私钥是否匹配" :confirm-loading="verifying" ok-text="校验" cancel-text="取消" @ok="handleVerify">
       <a-form layout="vertical">
