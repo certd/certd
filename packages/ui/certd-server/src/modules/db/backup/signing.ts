@@ -112,7 +112,7 @@ function sortValue(value: any): any {
     return value.map(item => sortValue(item));
   }
   if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    const sorted: Record<string, any> = {};
+    const sorted: Record<string, any> = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       if (value[key] !== undefined) {
         sorted[key] = sortValue(value[key]);

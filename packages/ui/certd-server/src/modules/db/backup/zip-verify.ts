@@ -66,11 +66,20 @@ async function readExact(handle: fs.promises.FileHandle, buffer: Buffer, length:
   }
 }
 
-async function readCentralEntries(filePath: string, limits?: BackupZipLimits): Promise<{ entries: CentralEntry[]; fileSize: number }> {
+async function openCentralEntries(
+  filePath: string,
+  limits?: BackupZipLimits
+): Promise<{ handle: fs.promises.FileHandle; entries: CentralEntry[]; fileSize: number }> {
   const handle = await fs.promises.open(filePath, "r");
   try {
     const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error("备份ZIP路径不是普通文件");
+    }
     const fileSize = stat.size;
+    if (limits && fileSize > limits.maxArchiveBytes) {
+      throw new Error(`备份ZIP文件大小超过限制（${fileSize} > ${limits.maxArchiveBytes} 字节）`);
+    }
     if (fileSize < 22) {
       throw new Error("备份ZIP文件损坏：文件过小");
     }
@@ -143,9 +152,10 @@ async function readCentralEntries(filePath: string, limits?: BackupZipLimits): P
       });
       offset = entryEnd;
     }
-    return { entries, fileSize };
-  } finally {
-    await handle.close();
+    return { handle, entries, fileSize };
+  } catch (e) {
+    await handle.close().catch(() => undefined);
+    throw e;
   }
 }
 
@@ -264,7 +274,6 @@ function parseWinZipAesExtra(extra: Buffer): { version: number; vendor: string; 
 }
 
 async function processEntry(
-  filePath: string,
   handle: fs.promises.FileHandle,
   entry: CentralEntry,
   fileSize: number,
@@ -388,7 +397,7 @@ async function processEntry(
       const ciphertextLength = entry.compressedSize - 28;
       const ciphertextStream =
         ciphertextLength > 0
-          ? fs.createReadStream(filePath, { start: dataStart + 18, end: dataStart + entry.compressedSize - 11 })
+          ? handle.createReadStream({ start: dataStart + 18, end: dataStart + entry.compressedSize - 11, autoClose: false })
           : Readable.from([]);
       const hmac = crypto.createHmac("sha1", keys.authenticationKey);
       const hmacTransform = new Transform({
@@ -416,7 +425,7 @@ async function processEntry(
       }
     } else {
       const compressedStream =
-        entry.compressedSize > 0 ? fs.createReadStream(filePath, { start: dataStart, end: dataStart + entry.compressedSize - 1 }) : Readable.from([]);
+        entry.compressedSize > 0 ? handle.createReadStream({ start: dataStart, end: dataStart + entry.compressedSize - 1, autoClose: false }) : Readable.from([]);
       try {
         if (entry.method === 8) {
           await pipeline(compressedStream, zlib.createInflateRaw(), sink);
@@ -468,22 +477,21 @@ export async function readBackupZipManifest(
 ): Promise<any> {
   const limits = resolveBackupZipLimits(opts.limits);
   const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
-  const { entries, fileSize } = await readCentralEntries(zipPath, limits);
-  for (const entry of entries) {
-    normalizeZipEntryName(entry.name, { allowDirectory: true });
-  }
-  const fileEntries = entries.filter(entry => !entry.name.endsWith("/"));
-  if (fileEntries.length > limits.maxEntries) {
-    throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
-  }
-  const manifests = fileEntries.filter(entry => entry.name === "manifest.json");
-  if (manifests.length !== 1) {
-    throw new Error("备份ZIP必须且只能包含一个manifest.json");
-  }
-  const manifestEntry = manifests[0];
-  const handle = await fs.promises.open(zipPath, "r");
+  const { handle, entries, fileSize } = await openCentralEntries(zipPath, limits);
   try {
-    const manifestResult = await processEntry(zipPath, handle, manifestEntry, fileSize, {
+    for (const entry of entries) {
+      normalizeZipEntryName(entry.name, { allowDirectory: true });
+    }
+    const fileEntries = entries.filter(entry => !entry.name.endsWith("/"));
+    if (fileEntries.length > limits.maxEntries) {
+      throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
+    }
+    const manifests = fileEntries.filter(entry => entry.name === "manifest.json");
+    if (manifests.length !== 1) {
+      throw new Error("备份ZIP必须且只能包含一个manifest.json");
+    }
+    const manifestEntry = manifests[0];
+    const manifestResult = await processEntry(handle, manifestEntry, fileSize, {
       password: opts.password,
       maxBytes: 1024 * 1024,
       limits,
@@ -526,22 +534,21 @@ export async function verifyBackupZip(
 }> {
   const limits = resolveBackupZipLimits(opts.limits);
   const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
-  const { entries, fileSize } = await readCentralEntries(zipPath, limits);
-  for (const entry of entries) {
-    normalizeZipEntryName(entry.name, { allowDirectory: true });
-  }
-  const fileEntries = entries.filter(entry => !entry.name.endsWith("/"));
-  if (fileEntries.length > limits.maxEntries) {
-    throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
-  }
-  const manifests = fileEntries.filter(entry => entry.name === "manifest.json");
-  if (manifests.length !== 1) {
-    throw new Error("备份ZIP必须且只能包含一个manifest.json");
-  }
-  const manifestEntry = manifests[0];
-  const handle = await fs.promises.open(zipPath, "r");
+  const { handle, entries, fileSize } = await openCentralEntries(zipPath, limits);
   try {
-    const manifestResult = await processEntry(zipPath, handle, manifestEntry, fileSize, {
+    for (const entry of entries) {
+      normalizeZipEntryName(entry.name, { allowDirectory: true });
+    }
+    const fileEntries = entries.filter(entry => !entry.name.endsWith("/"));
+    if (fileEntries.length > limits.maxEntries) {
+      throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
+    }
+    const manifests = fileEntries.filter(entry => entry.name === "manifest.json");
+    if (manifests.length !== 1) {
+      throw new Error("备份ZIP必须且只能包含一个manifest.json");
+    }
+    const manifestEntry = manifests[0];
+    const manifestResult = await processEntry(handle, manifestEntry, fileSize, {
       password: opts.password,
       maxBytes: 1024 * 1024,
       limits,
@@ -576,7 +583,7 @@ export async function verifyBackupZip(
       if (!expected) {
         throw new Error(`备份ZIP包含manifest中未记录的文件：${entry.name}`);
       }
-      const verified = await processEntry(zipPath, handle, entry, fileSize, { password: opts.password, limits, deadline });
+      const verified = await processEntry(handle, entry, fileSize, { password: opts.password, limits, deadline });
       if (verified.size !== expected.size || verified.sha256 !== expected.sha256) {
         throw new Error(`备份ZIP条目与manifest校验不一致：${entry.name}`);
       }
@@ -603,16 +610,16 @@ export async function extractBackupZipEntry(
   const normalizedName = normalizeZipEntryName(entryName);
   const limits = resolveBackupZipLimits(opts.limits);
   const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
-  const { entries, fileSize } = await readCentralEntries(zipPath, limits);
-  const entry = entries.find(item => item.name === normalizedName);
-  if (!entry) {
-    throw new Error(`备份ZIP中不存在条目：${entryName}`);
-  }
-  const handle = await fs.promises.open(zipPath, "r");
+  const { handle, entries, fileSize } = await openCentralEntries(zipPath, limits);
   try {
-    const result = await processEntry(zipPath, handle, entry, fileSize, {
+    const entry = entries.find(item => item.name === normalizedName);
+    if (!entry) {
+      throw new Error(`备份ZIP中不存在条目：${entryName}`);
+    }
+    const maxMemoryBytes = Math.min(limits.maxEntryUncompressedBytes, 256 * 1024 * 1024);
+    const result = await processEntry(handle, entry, fileSize, {
       password: opts.password,
-      maxBytes: Number.MAX_SAFE_INTEGER,
+      maxBytes: maxMemoryBytes,
       limits,
       deadline,
     });
@@ -634,14 +641,13 @@ export async function extractBackupZipEntryToFile(
   const normalizedName = normalizeZipEntryName(entryName);
   const limits = resolveBackupZipLimits(opts.limits);
   const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
-  const { entries, fileSize } = await readCentralEntries(zipPath, limits);
-  const entry = entries.find(item => item.name === normalizedName);
-  if (!entry) {
-    throw new Error(`备份ZIP中不存在条目：${entryName}`);
-  }
-  const handle = await fs.promises.open(zipPath, "r");
+  const { handle, entries, fileSize } = await openCentralEntries(zipPath, limits);
   try {
-    const result = await processEntry(zipPath, handle, entry, fileSize, {
+    const entry = entries.find(item => item.name === normalizedName);
+    if (!entry) {
+      throw new Error(`备份ZIP中不存在条目：${entryName}`);
+    }
+    const result = await processEntry(handle, entry, fileSize, {
       password: opts.password,
       outputPath,
       limits,
@@ -655,33 +661,29 @@ export async function extractBackupZipEntryToFile(
     await handle.close();
   }
 }
-async function assertArchiveFileSize(zipPath: string, limits: BackupZipLimits) {
-  const stat = await fs.promises.stat(zipPath);
-  if (!stat.isFile()) {
-    throw new Error("备份ZIP路径不是普通文件");
-  }
-  if (stat.size > limits.maxArchiveBytes) {
-    throw new Error(`备份ZIP文件大小超过限制（${stat.size} > ${limits.maxArchiveBytes} 字节）`);
-  }
-}
-
 export async function inspectBackupZipEncryption(zipPath: string, opts: { limits?: Partial<BackupZipLimits> } = {}): Promise<"plain" | "password"> {
   const limits = resolveBackupZipLimits(opts.limits);
-  await assertArchiveFileSize(zipPath, limits);
-  const { entries } = await readCentralEntries(zipPath, limits);
-  const encrypted = entries.some(entry => !entry.name.endsWith("/") && (entry.method === 99 || (entry.flags & 0x0001) !== 0));
-  return encrypted ? "password" : "plain";
+  const { handle, entries } = await openCentralEntries(zipPath, limits);
+  try {
+    const encrypted = entries.some(entry => !entry.name.endsWith("/") && (entry.method === 99 || (entry.flags & 0x0001) !== 0));
+    return encrypted ? "password" : "plain";
+  } finally {
+    await handle.close();
+  }
 }
 
 export async function assertBackupZipManifestEntry(zipPath: string, opts: { limits?: Partial<BackupZipLimits> } = {}): Promise<void> {
   const limits = resolveBackupZipLimits(opts.limits);
-  await assertArchiveFileSize(zipPath, limits);
-  const { entries } = await readCentralEntries(zipPath, limits);
-  for (const entry of entries) {
-    normalizeZipEntryName(entry.name, { allowDirectory: true });
-  }
-  const manifests = entries.filter(entry => !entry.name.endsWith("/") && entry.name === "manifest.json");
-  if (manifests.length !== 1) {
-    throw new Error("备份ZIP必须且只能包含一个manifest.json");
+  const { handle, entries } = await openCentralEntries(zipPath, limits);
+  try {
+    for (const entry of entries) {
+      normalizeZipEntryName(entry.name, { allowDirectory: true });
+    }
+    const manifests = entries.filter(entry => !entry.name.endsWith("/") && entry.name === "manifest.json");
+    if (manifests.length !== 1) {
+      throw new Error("备份ZIP必须且只能包含一个manifest.json");
+    }
+  } finally {
+    await handle.close();
   }
 }

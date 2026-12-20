@@ -422,6 +422,15 @@ exit 0
       ["set-role", "SET ROLE superuser;\n", /不安全的SQL内容/],
       ["create-language", "CREATE TRUSTED PROCEDURAL LANGUAGE plpgsql HANDLER foo;\n", /不安全的SQL内容/],
       ["create-extension", "CREATE EXTENSION file_fdw;\n", /不安全的SQL内容/],
+      ["unicode-file-read", "SELECT U&\"pg_read\\0066ile\"('/etc/passwd');\n", /不安全的SQL内容/],
+      ["unicode-uescape", "SELECT U&\"pg_read_file\" UESCAPE '!';\n", /不安全的SQL内容/],
+      ["file-read-no-parens", "SELECT pg_read_file;\n", /不安全的SQL内容/],
+      ["create-operator", "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, PROCEDURE = evil);\n", /不安全的SQL内容/],
+      ["create-aggregate", "CREATE AGGREGATE evil(int) (SFUNC = int4pl, STYPE = int);\n", /不安全的SQL内容/],
+      ["create-cast", "CREATE CAST (int AS text) WITH FUNCTION evil(int);\n", /不安全的SQL内容/],
+      ["commit", "COMMIT;\n", /不安全的SQL内容/],
+      ["rollback", "ROLLBACK;\n", /不安全的SQL内容/],
+      ["begin", "BEGIN;\n", /不安全的SQL内容/],
     ] as const) {
       const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `db-backup-admin-pg-${label}-`));
       try {

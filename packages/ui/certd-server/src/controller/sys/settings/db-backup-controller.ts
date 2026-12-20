@@ -121,7 +121,7 @@ export class SysDbBackupController extends BaseController {
     if (preRestoreFilename) {
       message = `数据库已恢复；恢复前已自动生成加密备份：${preRestoreFilename}。请重启Certd服务以确保数据库连接和缓存生效。`;
       if (hasInstanceRisk) {
-        message = `数据库已恢复；恢复前已自动生成加密备份：${preRestoreFilename}，但该备份与当前实例身份/密钥不一致（${instanceStatus}），当前实例原有的系统加密密钥可能已被源实例数据库覆盖，本次恢复前自动备份可能无法再由恢复后的数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。请重启Certd服务以确保数据库连接和缓存生效。`;
+        message = `数据库已恢复；恢复前已自动生成加密备份：${preRestoreFilename}，但该备份与当前实例身份/密钥不一致（${instanceStatus}），当前实例原有的系统加密密钥可能已被源实例数据库覆盖。自动备份密钥已临时载入当前进程内存，重启前可用于回退；确认无需回退后请立即重启 Certd 以重新加载恢复后的数据库和密钥并销毁内存中的自动备份密钥。若需长期保留自动备份，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。`;
       }
     }
     message += uploadMessage;
@@ -134,6 +134,7 @@ export class SysDbBackupController extends BaseController {
       preRestoreBackup: res.preRestoreBackup,
       preRestoreBackupRecoverable: res.preRestoreBackup?.recoverableAfterRestore ?? true,
       preRestoreBackupWarning: res.preRestoreBackup?.warning,
+      pendingAutoBackupKeyInMemory: res.pendingAutoBackupKeyInMemory === true,
       uploads,
       message,
     });

@@ -71,7 +71,10 @@ function loadPrivateKey(value, passphrase) {
   if (!trimmed) {
     throw new Error("RSA私钥不能为空");
   }
-  const pem = trimmed.includes("-----BEGIN") ? trimmed : fs.readFileSync(trimmed, "utf8");
+  if (!trimmed.includes("-----BEGIN")) {
+    throw new Error("私钥文件内容必须为PEM格式，不能填写文件路径");
+  }
+  const pem = trimmed;
   const key = crypto.createPrivateKey({ key: pem, passphrase });
   if (key.asymmetricKeyType !== "rsa") {
     throw new Error("仅支持RSA私钥");
@@ -161,12 +164,18 @@ async function main() {
     passphrase = (await readSecretFile(args["private-key-passphrase-file"], "私钥口令文件")).replace(/\r?\n$/, "");
   }
   await assertSafeOutputPath(args.input, args.output, args.overwrite);
+  const outputCanonical = await canonicalPath(args.output);
+  for (const secretFile of [args["private-key-file"], args["private-key-passphrase-file"]].filter(Boolean)) {
+    if ((await canonicalPath(secretFile)) === outputCanonical) {
+      throw new Error("输出路径不能覆盖私钥或口令文件");
+    }
+  }
   const handle = await fs.promises.open(args.input, "r");
-  let fileSize;
-  let headerFixed;
-  let wrappedKey;
-  let tag;
   try {
+    let fileSize;
+    let headerFixed;
+    let wrappedKey;
+    let tag;
     const stat = await handle.stat();
     fileSize = stat.size;
     if (fileSize < HEADER_FIXED_LENGTH + TAG_LENGTH) {
@@ -189,44 +198,48 @@ async function main() {
     await readExact(handle, wrappedKey, wrappedKeyLength, HEADER_FIXED_LENGTH);
     tag = Buffer.alloc(TAG_LENGTH);
     await readExact(handle, tag, TAG_LENGTH, fileSize - TAG_LENGTH);
-  } finally {
-    await handle.close();
-  }
-  const key = loadPrivateKey(privateKey, passphrase);
-  let dataKey;
-  try {
-    dataKey = crypto.privateDecrypt(
-      { key, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
-      wrappedKey
-    );
-  } catch (e) {
-    throw new Error("备份文件解密失败：私钥不匹配或文件已损坏");
-  }
-  const header = Buffer.concat([headerFixed, wrappedKey]);
-  const iv = headerFixed.subarray(16, 16 + IV_LENGTH);
-  const ciphertextLength = fileSize - header.length - TAG_LENGTH;
-  const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
-  decipher.setAAD(header);
-  decipher.setAuthTag(tag);
-
-  const outputDir = path.dirname(path.resolve(args.output));
-  await fs.promises.mkdir(outputDir, { recursive: true });
-  const tempDir = await fs.promises.mkdtemp(path.join(outputDir, ".certd-decrypt-"));
-  try {
-    await fs.promises.chmod(tempDir, 0o700);
-    const tempOutput = path.join(tempDir, "decrypted.tmp");
-    const input = ciphertextLength > 0 ? fs.createReadStream(args.input, { start: header.length, end: fileSize - TAG_LENGTH - 1 }) : Readable.from([]);
-    const output = fs.createWriteStream(tempOutput, { flags: "wx", mode: 0o600 });
+    const key = loadPrivateKey(privateKey, passphrase);
+    let dataKey;
     try {
-      await pipeline(input, decipher, output);
+      dataKey = crypto.privateDecrypt(
+        { key, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+        wrappedKey
+      );
     } catch (e) {
-      output.destroy();
-      throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+      throw new Error("备份文件解密失败：私钥不匹配或文件已损坏");
     }
-    await fs.promises.chmod(tempOutput, 0o600);
-    await publishDecryptedFile(tempOutput, args.output, args.overwrite);
+    if (!dataKey || dataKey.length !== 32) {
+      throw new Error("备份文件解密失败：数据密钥长度无效");
+    }
+    const header = Buffer.concat([headerFixed, wrappedKey]);
+    const iv = headerFixed.subarray(16, 16 + IV_LENGTH);
+    const ciphertextLength = fileSize - header.length - TAG_LENGTH;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
+    decipher.setAAD(header);
+    decipher.setAuthTag(tag);
+
+    const outputDir = path.dirname(path.resolve(args.output));
+    await fs.promises.mkdir(outputDir, { recursive: true });
+    const tempDir = await fs.promises.mkdtemp(path.join(outputDir, ".certd-decrypt-"));
+    try {
+      await fs.promises.chmod(tempDir, 0o700);
+      const tempOutput = path.join(tempDir, "decrypted.tmp");
+      const input =
+        ciphertextLength > 0 ? handle.createReadStream({ start: header.length, end: fileSize - TAG_LENGTH - 1, autoClose: false }) : Readable.from([]);
+      const output = fs.createWriteStream(tempOutput, { flags: "wx", mode: 0o600 });
+      try {
+        await pipeline(input, decipher, output);
+      } catch (e) {
+        output.destroy();
+        throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+      }
+      await fs.promises.chmod(tempOutput, 0o600);
+      await publishDecryptedFile(tempOutput, args.output, args.overwrite);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
   } finally {
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    await handle.close().catch(() => undefined);
   }
   console.log(`解密完成：${args.output}`);
 }

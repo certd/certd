@@ -588,11 +588,16 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
       this.logger.info("开始清理流水线备份文件");
       const list = await client.listDir(backupDir);
       const token = `${this.filePrefix}_pipeline_`;
+      const normalizedBackupDir = backupDir.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+      const expectedDirSuffix = normalizedBackupDir ? `/${normalizedBackupDir}/` : "/";
       const candidates = list
         .filter(item => {
-          const basename = item.path.split("/").pop() || "";
+          const normalizedPath = "/" + String(item.path || "").replaceAll("\\", "/").replace(/^\/+/, "").replace(/\/+/g, "/");
+          const basename = normalizedPath.split("/").pop() || "";
+          const parentPath = normalizedPath.slice(0, normalizedPath.length - basename.length);
+          const inExactDir = parentPath === expectedDirSuffix || parentPath.endsWith(expectedDirSuffix);
           const isBackupFile = basename.endsWith(".dump") || basename.endsWith(".zip") || basename.endsWith(".zip.enc");
-          return isBackupFile && basename.startsWith(token);
+          return inExactDir && isBackupFile && basename.startsWith(token);
         })
         .sort((a, b) => (b.lastModified || 0) - (a.lastModified || 0));
       const cutoff = this.retainDays > 0 ? dayjs().subtract(this.retainDays, "day").valueOf() : null;

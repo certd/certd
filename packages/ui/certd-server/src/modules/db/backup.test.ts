@@ -17,6 +17,7 @@ import {
   createDatabaseDump,
   decryptBackupArchive,
   encryptBackupArchive,
+  loadBackupPublicKey,
   extractBackupZipEntry,
   extractBackupZipEntryToFile,
   createBackupSigningKey,
@@ -32,6 +33,7 @@ import {
 } from "./backup/index.js";
 import { DbAdapter } from "./index.js";
 import { Crc32 } from "./backup/crc32.js";
+import { canonicalizeManifestForSigning } from "./backup/signing.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
 
@@ -1219,6 +1221,31 @@ describe("database backup config and commands", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
+  it("公钥加载拒绝私钥与私钥文件路径，签名规范化保留__proto__键", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-key-hardening-test-"));
+    try {
+      const pair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      assert.throws(() => loadBackupPublicKey(pair.privateKey), /只能提供公钥/);
+      const privatePath = path.join(tempDir, "private.pem");
+      await fs.promises.writeFile(privatePath, pair.privateKey);
+      assert.throws(() => loadBackupPublicKey(privatePath), /只能提供公钥/);
+      const inputPath = path.join(tempDir, "same-path.zip");
+      await fs.promises.writeFile(inputPath, "original-data");
+      await assert.rejects(() => encryptBackupArchive({ inputPath, outputPath: inputPath, publicKey: pair.publicKey }), /输入路径和输出路径不能相同/);
+      assert.equal(await fs.promises.readFile(inputPath, "utf8"), "original-data");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+    const parsed = JSON.parse('{"format_version":1,"__proto__":{"polluted":true}}');
+    const canonical = canonicalizeManifestForSigning(parsed);
+    assert.ok(canonical.includes('"__proto__"'));
+    assert.equal(({} as any).polluted, undefined);
+  });
+
   it("ZIP校验拒绝重复manifest.json以及本地文件头与中央目录不一致", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-zip-consistency-test-"));
     const manifest = JSON.stringify({ format_version: 1, database_type: "mysql", created_at: new Date().toISOString(), files: [] });

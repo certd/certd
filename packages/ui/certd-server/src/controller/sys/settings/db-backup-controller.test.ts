@@ -137,11 +137,13 @@ describe("SysDbBackupController 恢复2FA校验", () => {
       encryption: "none",
       signature: { status: "valid", verified: true },
       instanceCheck: { status: "different", requiresConfirmation: true, currentInstanceId: "inst-b", backupInstanceId: "inst-a" },
+      pendingAutoBackupKeyInMemory: true,
       preRestoreBackup: {
         filename: "Certd_db_backup_prerestore_test-encrypt.zip.enc",
         path: "/tmp/pre.zip.enc",
         encryption: "key",
         recoverableAfterRestore: false,
+        pendingAutoBackupKeyInMemory: true,
         warning: "跨实例恢复后恢复前备份可能无法独立解密",
       },
     });
@@ -154,8 +156,11 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     });
     assert.equal(res.data.instanceCheck.status, "different");
     assert.equal(res.data.preRestoreBackupRecoverable, false);
+    assert.equal(res.data.pendingAutoBackupKeyInMemory, true);
+    assert.equal(res.data.preRestoreBackup.pendingAutoBackupKeyInMemory, true);
     assert.match(res.data.message, /系统加密密钥可能已被源实例数据库覆盖/);
-    assert.match(res.data.message, /可能无法再由恢复后的数据库中的密钥解密/);
+    assert.match(res.data.message, /临时载入当前进程内存/);
+    assert.match(res.data.message, /销毁内存中的自动备份密钥/);
     assert.match(audit[0].content, /实例身份:different/);
     assert.match(audit[0].content, /跨实例恢复/);
   });

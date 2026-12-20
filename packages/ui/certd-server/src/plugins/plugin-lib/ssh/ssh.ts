@@ -477,6 +477,10 @@ export class AsyncSsh2Client {
   }
 }
 
+function quotePosixShellArg(value: string) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
 export class SshClient {
   logger: ILogger;
   /**
@@ -500,7 +504,7 @@ export class SshClient {
           this.logger.info("初始化父目录");
           for (const transport of transports) {
             const filePath = path.dirname(transport.remotePath);
-            let mkdirCmd = `mkdir -p ${filePath} `;
+            let mkdirCmd = `mkdir -p ${quotePosixShellArg(filePath)} `;
             if (conn.windows) {
               if (filePath.indexOf("/") > -1) {
                 this.logger.info("--------------------------");

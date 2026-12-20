@@ -16,14 +16,14 @@
         </a-form-item>
       </a-form>
     </a-modal>
-    <a-modal v-model:open="resultVisible" title="加密密钥对已生成，请立即保存私钥" width="760px" :footer="null">
+    <a-modal v-model:open="resultVisible" title="加密密钥对已生成，请立即保存私钥" width="760px" :footer="null" @after-close="clearGeneratedPrivateKey">
       <a-alert type="warning" show-icon message="该密钥对仅用于加密/解密备份文件，不用于签名校验。私钥仅显示一次，服务器不会保存；关闭页面后将无法再次查看，请立即下载并离线妥善保管。" />
       <div v-if="resultProtected" class="rsa-key-generator-result-tip">该私钥已使用你设置的口令保护，恢复备份时需要同时提供该口令。</div>
       <a-textarea class="rsa-key-generator-private" :value="generatedPrivateKey" :rows="16" readonly spellcheck="false" />
       <a-space class="rsa-key-generator-result-actions mt-2" :size="8">
         <a-button type="primary" @click="downloadPrivateKey">下载私钥文件</a-button>
         <a-button @click="copyPrivateKey">复制私钥</a-button>
-        <a-button @click="resultVisible = false">我已保存，关闭</a-button>
+        <a-button @click="closeResultDialog">我已保存，关闭</a-button>
       </a-space>
     </a-modal>
     <a-modal v-model:open="verifyVisible" title="校验公钥与私钥是否匹配" :confirm-loading="verifying" ok-text="校验" cancel-text="取消" @ok="handleVerify">
@@ -40,10 +40,8 @@
 </template>
 
 <script setup lang="ts">
-import { doRequest } from "/@/components/plugins/lib";
 import { request } from "/@/api/service";
-import { getInputFromForm } from "./utils";
-import { inject, ref } from "vue";
+import { ref } from "vue";
 import { notification } from "ant-design-vue";
 import forge from "node-forge";
 import dayjs from "dayjs";
@@ -64,10 +62,6 @@ const props = defineProps<RsaKeyGeneratorProps>();
 const emit = defineEmits<{
   "update:value": [value: string];
 }>();
-
-const getScope: any = inject("get:scope", null);
-const getFromType: any = inject("getFromType", null);
-const getPluginType: any = inject("get:plugin:type", () => "plugin");
 
 const generateVisible = ref(false);
 const resultVisible = ref(false);
@@ -118,36 +112,8 @@ async function handleVerify() {
   }
   verifying.value = true;
   try {
-    let res: any;
-    if (props.verifyUrl) {
-      res = await request({
-        url: props.verifyUrl,
-        method: "post",
-        data: {
-          publicKey: props.value || "",
-          privateKey: verifyPrivateKey.value,
-          passphrase: verifyPassphrase.value || "",
-        },
-      });
-    } else {
-      const { form } = getScope();
-      const pluginType = getPluginType();
-      const { input, record } = getInputFromForm(form, pluginType);
-      res = await doRequest({
-        type: pluginType,
-        typeName: form.type,
-        action: "VerifyKeyPair",
-        data: {
-          publicKey: props.value || "",
-          privateKey: verifyPrivateKey.value,
-          passphrase: verifyPassphrase.value || "",
-        },
-        input,
-        record,
-        fromType: getFromType,
-      });
-    }
-    if (res?.matched) {
+    const matched = verifyRsaKeyPairLocally(props.value || "", verifyPrivateKey.value, verifyPassphrase.value || "");
+    if (matched) {
       notification.success({ message: "公钥与私钥匹配校验通过" });
       verifyVisible.value = false;
     } else {
@@ -160,6 +126,31 @@ async function handleVerify() {
     verifyPassphrase.value = "";
     verifying.value = false;
   }
+}
+
+function verifyRsaKeyPairLocally(publicKeyPem: string, privateKeyPem: string, passphrase: string) {
+  const publicKeyText = publicKeyPem.trim();
+  const privateKeyText = privateKeyPem.trim();
+  if (!publicKeyText) {
+    throw new Error("请先填写公钥");
+  }
+  if (!privateKeyText) {
+    throw new Error("请输入私钥");
+  }
+  const publicKey: any = forge.pki.publicKeyFromPem(publicKeyText);
+  let privateKey: any;
+  if (privateKeyText.includes("ENCRYPTED PRIVATE KEY")) {
+    privateKey = forge.pki.decryptRsaPrivateKey(privateKeyText, passphrase);
+  } else if (privateKeyText.includes("BEGIN RSA PRIVATE KEY") && privateKeyText.includes("Proc-Type: 4,ENCRYPTED")) {
+    privateKey = forge.pki.decryptRsaPrivateKey(privateKeyText, passphrase);
+  } else {
+    privateKey = forge.pki.privateKeyFromPem(privateKeyText);
+  }
+  if (!privateKey) {
+    throw new Error("私钥格式无效、口令错误或无法读取");
+  }
+  const matched = publicKey?.n?.equals(privateKey.n) && publicKey?.e?.equals(privateKey.e);
+  return Boolean(matched);
 }
 
 function generateRsaKeyPair(keySizeValue: number, protectPassphrase: string): Promise<{ publicKey: string; privateKey: string }> {
@@ -194,32 +185,46 @@ async function handleGenerate() {
   try {
     const res = await generateRsaKeyPair(keySize.value, protectPassphrase);
     emit("update:value", res.publicKey);
-    if (props.recordUrl) {
-      try {
-        await request({
-          url: props.recordUrl,
-          method: "post",
-          data: {
-            publicKey: res.publicKey,
-            remark: `自动生成：${dayjs().format("YYYY-MM-DD HH:mm:ss")}`,
-          },
-          showErrorNotify: false,
-        });
-      } catch (e: any) {
-        notification.warning({ message: `公钥记录到公钥管理失败：${e?.message || e}` });
-      }
-    }
     generatedPrivateKey.value = res.privateKey;
     resultProtected.value = Boolean(protectPassphrase);
     passphrase.value = "";
     generateVisible.value = false;
     resultVisible.value = true;
+    if (props.recordUrl) {
+      void recordPublicKeyAsync(res.publicKey);
+    }
   } catch (e: any) {
     notification.error({ message: e?.message || "生成密钥对失败" });
   } finally {
     passphrase.value = "";
     generating.value = false;
   }
+}
+
+async function recordPublicKeyAsync(publicKey: string) {
+  try {
+    await request({
+      url: props.recordUrl,
+      method: "post",
+      data: {
+        publicKey,
+        remark: `自动生成：${dayjs().format("YYYY-MM-DD HH:mm:ss")}`,
+      },
+      showErrorNotify: false,
+    });
+  } catch (e: any) {
+    notification.warning({ message: `公钥记录到公钥管理失败：${e?.message || e}` });
+  }
+}
+
+function clearGeneratedPrivateKey() {
+  generatedPrivateKey.value = "";
+  resultProtected.value = false;
+}
+
+function closeResultDialog() {
+  resultVisible.value = false;
+  clearGeneratedPrivateKey();
 }
 
 function downloadPrivateKey() {

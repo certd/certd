@@ -31,6 +31,15 @@ export class DbBackupSigningService {
   repository: Repository<DbBackupSigningKeyEntity>;
 
   private loadingPromise: Promise<BackupSigningKey> | null = null;
+  private pendingAutoBackupKey: BackupSigningKey | null = null;
+
+  setPendingAutoBackupKey(key: BackupSigningKey) {
+    this.pendingAutoBackupKey = { ...key };
+  }
+
+  getPendingAutoBackupKey(): BackupSigningKey | null {
+    return this.pendingAutoBackupKey;
+  }
 
   private async ensureEncryptorReady() {
     if (!this.encryptService.encryptor) {
@@ -196,6 +205,16 @@ export class DbBackupSigningService {
         } catch (publicKeyError) {
           // 公钥损坏时不信任
         }
+      }
+    }
+    if (this.pendingAutoBackupKey?.publicKeyPem) {
+      try {
+        const publicKeyPem = normalizeSigningPublicKeyPem(this.pendingAutoBackupKey.publicKeyPem);
+        if (!keys.includes(publicKeyPem)) {
+          keys.push(publicKeyPem);
+        }
+      } catch (e) {
+        // ignore invalid pending key
       }
     }
     const trustedRows = await this.loadTrustedRows();

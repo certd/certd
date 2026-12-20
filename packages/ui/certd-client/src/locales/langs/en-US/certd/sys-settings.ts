@@ -384,7 +384,7 @@ export default {
       "Restoring the database is a high-risk operation, and the backup instance identity/key differs from the current instance or cannot be confirmed. The current instance's original system encryption key may be overwritten, and the pre-restore backup may no longer be decryptable with the restored database's key. Confirm you have saved the current instance's complete database, system encryption key, and required key material offline, then complete 2FA or Passkey verification.",
     instanceCheckDifferentTitle: "Backup Is From Another Certd Instance",
     instanceCheckDifferentDesc:
-      "This backup's instance_id differs from the current instance. The current instance's original system encryption key may be overwritten by the source instance database. After a successful restore, the pre-restore backup created in this operation may no longer be decryptable with the restored database's key. If you may need to roll back, save the current instance's complete database, system encryption key, and required key material offline first.",
+      "This backup's instance_id differs from the current instance. The current instance's original system encryption key may be overwritten by the source instance database. After a successful restore, the automatic backup key is temporarily loaded into current process memory and can be used for rollback before restart; once Certd restarts, the in-memory key is destroyed and the pre-restore backup may no longer be decryptable. If you need long-term retention, save the current instance's complete database, system encryption key, and required key material offline first.",
     instanceCheckKeyChangedTitle: "Same Instance but Signing Key Changed",
     instanceCheckKeyChangedDesc:
       "The backup's instance_id matches the current instance, but the signing key fingerprint differs. The current instance's original system encryption key may be overwritten by the backup database. After a successful restore, the pre-restore backup created in this operation may no longer be decryptable with the restored database's key. If you may need to roll back, save the current instance's complete database, system encryption key, and required key material offline first.",
@@ -410,6 +410,12 @@ export default {
     signatureUnsignedDesc: "This backup may have been created by an older version or unsigned method, so its origin cannot be verified. To proceed at your own risk, check the option below.",
     acceptSignatureRisk: "I understand the risk and still want to restore",
     acceptSignatureRiskRequired: 'Please check "I understand the risk and still want to restore" first',
+    signatureInvalidBlockedDesc: "The backup manifest signature verification failed and the content may have been tampered with. Restoring is blocked.",
+    signatureUnsignedBlockedDesc: "The backup has no digital signature, so its origin cannot be verified. Restoring is blocked.",
+    restoreRestartTitle: "Restore Completed - Restart Certd Immediately",
+    restoreRestartTip:
+      "If rollback is needed, restore from the pre-restore automatic backup before restarting. Once you confirm rollback is no longer needed, restart Certd immediately to reload the restored database and keys and destroy the temporary automatic-backup key retained in process memory.",
+    restoreRestartConfirm: "I Understand and Will Restart Certd Immediately",
     untrustedKeyTitle: "Backup Source Is Not Trusted",
     untrustedKeyDesc: "The signing public key of this backup has not been trusted yet. Verify the public key information below and add it to trust if it is trusted.",
     untrustedKeyInfo: "Signing Public Key Information",

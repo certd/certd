@@ -33,6 +33,9 @@ function readPemOrFile(value: string, label: string): string {
 
 export function loadBackupPublicKey(publicKey: string): crypto.KeyObject {
   const pem = readPemOrFile(publicKey, "RSA公钥");
+  if (pem.includes("PRIVATE KEY")) {
+    throw new Error("只能提供公钥，不能使用私钥作为公钥");
+  }
   let key: crypto.KeyObject;
   try {
     if (pem.includes("-----BEGIN CERTIFICATE-----")) {
@@ -128,6 +131,9 @@ export async function encryptBackupArchive(opts: {
   if (signal?.aborted) {
     throw new Error("数据库备份已取消");
   }
+  if ((await canonicalPath(inputPath)) === (await canonicalPath(outputPath))) {
+    throw new Error("输入路径和输出路径不能相同，避免覆盖原始备份文件");
+  }
   const key = loadBackupPublicKey(publicKey);
   const dataKey = crypto.randomBytes(32);
   const iv = crypto.randomBytes(IV_LENGTH);
@@ -152,7 +158,12 @@ export async function encryptBackupArchive(opts: {
   iv.copy(headerFixed, 16);
   const header = Buffer.concat([headerFixed, wrappedKey]);
 
-  const output = fs.createWriteStream(outputPath, { flags: "w", mode: 0o600 });
+  const inputHandle = await fs.promises.open(inputPath, "r");
+  const output = fs.createWriteStream(outputPath, { flags: "wx", mode: 0o600 });
+  let created = false;
+  output.on("open", () => {
+    created = true;
+  });
   try {
     await new Promise<void>((resolve, reject) => {
       output.write(header, error => {
@@ -165,7 +176,7 @@ export async function encryptBackupArchive(opts: {
     });
     const cipher = crypto.createCipheriv("aes-256-gcm", dataKey, iv);
     cipher.setAAD(header);
-    const source = fs.createReadStream(inputPath);
+    const source = inputHandle.createReadStream({ autoClose: false });
     if (signal) {
       await pipeline(source, cipher, output, { signal });
     } else {
@@ -176,11 +187,15 @@ export async function encryptBackupArchive(opts: {
     await fs.promises.chmod(outputPath, 0o600);
   } catch (e) {
     output.destroy();
-    await fs.promises.rm(outputPath, { force: true }).catch(() => undefined);
+    if (created) {
+      await fs.promises.rm(outputPath, { force: true }).catch(() => undefined);
+    }
     if (signal?.aborted) {
       throw new Error("数据库备份已取消");
     }
     throw e;
+  } finally {
+    await inputHandle.close().catch(() => undefined);
   }
   const stat = await fs.promises.stat(outputPath);
   if (!stat.isFile() || stat.size <= header.length + TAG_LENGTH) {
@@ -214,11 +229,11 @@ export async function decryptBackupArchive(opts: {
   const { inputPath, outputPath, privateKey, privateKeyPassphrase, signal, overwrite } = opts;
   await assertSafeOutputPath(inputPath, outputPath, overwrite === true);
   const handle = await fs.promises.open(inputPath, "r");
-  let fileSize: number;
-  let headerFixed: Buffer;
-  let wrappedKey: Buffer;
-  let tag: Buffer;
   try {
+    let fileSize: number;
+    let headerFixed: Buffer;
+    let wrappedKey: Buffer;
+    let tag: Buffer;
     const stat = await handle.stat();
     fileSize = stat.size;
     if (fileSize < HEADER_FIXED_LENGTH + TAG_LENGTH) {
@@ -247,63 +262,62 @@ export async function decryptBackupArchive(opts: {
     await readExact(handle, wrappedKey, wrappedKeyLength, HEADER_FIXED_LENGTH);
     tag = Buffer.alloc(TAG_LENGTH);
     await readExact(handle, tag, TAG_LENGTH, fileSize - TAG_LENGTH);
-  } finally {
-    await handle.close();
-  }
-  const header = Buffer.concat([headerFixed, wrappedKey]);
-  const key = loadBackupPrivateKey(privateKey, privateKeyPassphrase);
-  let dataKey: Buffer;
-  try {
-    dataKey = crypto.privateDecrypt(
-      {
-        key,
-        padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
-        oaepHash: "sha256",
-      },
-      wrappedKey
-    );
-  } catch (e) {
-    throw new Error("备份文件解密失败：私钥不匹配或文件已损坏");
-  }
-  if (dataKey.length !== 32) {
-    throw new Error("备份文件解密失败：数据密钥长度无效");
-  }
-  const iv = headerFixed.subarray(16, 16 + IV_LENGTH);
-  const ciphertextLength = fileSize - header.length - TAG_LENGTH;
-  const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
-  decipher.setAAD(header);
-  decipher.setAuthTag(tag);
 
-  const outputDir = path.dirname(path.resolve(outputPath));
-  await fs.promises.mkdir(outputDir, { recursive: true });
-  const tempDir = await fs.promises.mkdtemp(path.join(outputDir, ".certd-decrypt-"));
-  try {
-    await fs.promises.chmod(tempDir, 0o700);
-    const tempOutput = path.join(tempDir, "decrypted.tmp");
-    const input =
-      ciphertextLength > 0
-        ? fs.createReadStream(inputPath, { start: header.length, end: fileSize - TAG_LENGTH - 1 })
-        : Readable.from([]);
-    const output = fs.createWriteStream(tempOutput, { flags: "wx", mode: 0o600 });
+    const header = Buffer.concat([headerFixed, wrappedKey]);
+    const key = loadBackupPrivateKey(privateKey, privateKeyPassphrase);
+    let dataKey: Buffer;
     try {
-      if (signal) {
-        await pipeline(input, decipher, output, { signal });
-      } else {
-        await pipeline(input, decipher, output);
-      }
+      dataKey = crypto.privateDecrypt(
+        {
+          key,
+          padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: "sha256",
+        },
+        wrappedKey
+      );
     } catch (e) {
-      output.destroy();
-      if (signal?.aborted) {
-        throw new Error("数据库备份解密已取消");
-      }
-      throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+      throw new Error("备份文件解密失败：私钥不匹配或文件已损坏");
     }
-    await fs.promises.chmod(tempOutput, 0o600);
-    await publishDecryptedFile(tempOutput, outputPath, overwrite === true);
+    if (dataKey.length !== 32) {
+      throw new Error("备份文件解密失败：数据密钥长度无效");
+    }
+    const iv = headerFixed.subarray(16, 16 + IV_LENGTH);
+    const ciphertextLength = fileSize - header.length - TAG_LENGTH;
+    const decipher = crypto.createDecipheriv("aes-256-gcm", dataKey, iv);
+    decipher.setAAD(header);
+    decipher.setAuthTag(tag);
+
+    const outputDir = path.dirname(path.resolve(outputPath));
+    await fs.promises.mkdir(outputDir, { recursive: true });
+    const tempDir = await fs.promises.mkdtemp(path.join(outputDir, ".certd-decrypt-"));
+    try {
+      await fs.promises.chmod(tempDir, 0o700);
+      const tempOutput = path.join(tempDir, "decrypted.tmp");
+      const input =
+        ciphertextLength > 0 ? handle.createReadStream({ start: header.length, end: fileSize - TAG_LENGTH - 1, autoClose: false }) : Readable.from([]);
+      const output = fs.createWriteStream(tempOutput, { flags: "wx", mode: 0o600 });
+      try {
+        if (signal) {
+          await pipeline(input, decipher, output, { signal });
+        } else {
+          await pipeline(input, decipher, output);
+        }
+      } catch (e) {
+        output.destroy();
+        if (signal?.aborted) {
+          throw new Error("数据库备份解密已取消");
+        }
+        throw new Error("备份文件解密失败：私钥错误或文件已损坏");
+      }
+      await fs.promises.chmod(tempOutput, 0o600);
+      await publishDecryptedFile(tempOutput, outputPath, overwrite === true);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+    return { algorithm: "rsa-oaep-sha256+aes-256-gcm" };
   } finally {
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    await handle.close().catch(() => undefined);
   }
-  return { algorithm: "rsa-oaep-sha256+aes-256-gcm" };
 }
 
 async function canonicalPath(filePath: string): Promise<string> {

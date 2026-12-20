@@ -375,7 +375,7 @@ export default {
       "恢复数据库是高风险操作，且备份实例身份/密钥与当前实例不一致或无法确认。当前实例原有的系统加密密钥可能被备份数据库覆盖，恢复前自动备份可能无法再由当前数据库中的密钥解密。请确认已提前保存当前实例完整数据库、系统加密密钥和必要密钥材料后完成 2FA 或 Passkey 验证",
     instanceCheckDifferentTitle: "备份来自其他 Certd 实例",
     instanceCheckDifferentDesc:
-      "该备份的 instance_id 与当前实例不一致。当前实例原有的系统加密密钥可能被源实例数据库覆盖。恢复成功后，本次生成的恢复前自动备份可能无法再由当前数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。",
+      "该备份的 instance_id 与当前实例不一致。当前实例原有的系统加密密钥可能被源实例数据库覆盖。恢复成功后，自动备份密钥会临时载入当前进程内存，重启前仍可用于回退；一旦重启 Certd，内存中的密钥将销毁，恢复前自动备份可能无法再解密。若需长期保留，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。",
     instanceCheckKeyChangedTitle: "同实例但签名密钥已变化",
     instanceCheckKeyChangedDesc:
       "该备份的 instance_id 与当前实例一致，但签名密钥指纹不同。当前实例原有的系统加密密钥可能被备份数据库覆盖。恢复成功后，本次生成的恢复前自动备份可能无法再由当前数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。",
@@ -399,6 +399,11 @@ export default {
     signatureUnsignedDesc: "该备份可能由旧版本或未签名方式生成，无法验证来源。如确认接受风险，可勾选下方选项后继续恢复。",
     acceptSignatureRisk: "我已了解风险，仍要继续恢复",
     acceptSignatureRiskRequired: "请先勾选“我已了解风险，仍要继续恢复”",
+    signatureInvalidBlockedDesc: "备份清单签名校验失败，内容可能被篡改，禁止恢复。",
+    signatureUnsignedBlockedDesc: "备份缺少数字签名，无法验证来源，禁止恢复。",
+    restoreRestartTitle: "恢复完成，请立即重启 Certd",
+    restoreRestartTip: "请立即重启 Certd 服务，以重新加载恢复后的数据库和密钥，并销毁当前进程内存中临时保留的自动备份密钥。确认不再需要回退前，请勿刷新或继续写数据库。",
+    restoreRestartConfirm: "我已知晓，将立即重启 Certd",
     untrustedKeyTitle: "备份来源未受信任",
     untrustedKeyDesc: "该备份的签名公钥尚未导入信任。请核对公钥信息，确认可信后添加到信任。",
     untrustedKeyInfo: "签名公钥信息",

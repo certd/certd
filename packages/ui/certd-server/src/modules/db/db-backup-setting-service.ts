@@ -105,6 +105,17 @@ export class DbBackupSettingService {
     return await this.validateBackupDir(dir);
   }
 
+  private async resolveRequestBackupDir(requestedDir?: string) {
+    const backupDir = await this.resolveConfiguredBackupDir();
+    if (requestedDir) {
+      const requested = await this.validateBackupDir(requestedDir);
+      if (requested !== backupDir) {
+        throw new Error("只能操作当前配置备份目录中的备份文件");
+      }
+    }
+    return backupDir;
+  }
+
   private async isKeyEncryptedBackupFile(filePath: string, fileSize: number) {
     if (fileSize < 28 + 16) {
       return false;
@@ -257,7 +268,7 @@ export class DbBackupSettingService {
   }
 
   async listFiles(req: { dir?: string } = {}) {
-    const backupDir = await this.validateBackupDir(req.dir);
+    const backupDir = await this.resolveRequestBackupDir(req.dir);
     const listed = await listLocalBackupFiles({ backupDir });
     const localKeyId = (await this.signingService.loadExistingSigningKey())?.keyId;
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
@@ -271,7 +282,7 @@ export class DbBackupSettingService {
   }
 
   async prepareBackupDownload(req: { dir?: string; filename: string }) {
-    const backupDir = await this.validateBackupDir(req.dir);
+    const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
     const encryption = await detectLocalBackupEncryption(file.filePath);
     if (encryption !== "password" && encryption !== "key") {
@@ -285,13 +296,7 @@ export class DbBackupSettingService {
   }
 
   async deleteBackupFile(req: { dir?: string; filename: string }) {
-    const backupDir = await this.resolveConfiguredBackupDir();
-    if (req?.dir) {
-      const requestedDir = await this.validateBackupDir(req.dir);
-      if (requestedDir !== backupDir) {
-        throw new Error("只能删除当前配置备份目录中的备份文件");
-      }
-    }
+    const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
     await this.assertDeletableBackupFile(file.filePath);
     await fs.promises.unlink(file.filePath);
@@ -314,7 +319,7 @@ export class DbBackupSettingService {
 
   async runBackup(req: DbBackupRunRequest) {
     const config = this.getDbBackupConfig();
-    const backupDir = await this.validateBackupDir(req.dir || DEFAULT_BACKUP_DIR);
+    const backupDir = await this.resolveRequestBackupDir(req.dir);
     return await runLocalDatabaseBackup({
       config,
       backupDir,
@@ -333,10 +338,12 @@ export class DbBackupSettingService {
 
   async previewBackup(req: DbBackupPreviewRequest) {
     const config = this.getDbBackupConfig();
-    const backupDir = await this.validateBackupDir(req.dir);
+    const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
     const internalSigningKey = await this.signingService.loadExistingSigningKey();
+    const pendingAutoBackupKey = this.signingService.getPendingAutoBackupKey();
+    const fallbackPrivateKeys = [internalSigningKey?.privateKeyPem, pendingAutoBackupKey?.privateKeyPem].filter(Boolean) as string[];
     const preview = await previewBackupArchive({
       filePath: file.filePath,
       filename: file.filename,
@@ -344,6 +351,7 @@ export class DbBackupSettingService {
       privateKey: req.privateKey,
       privateKeyPassphrase: req.privateKeyPassphrase,
       fallbackPrivateKey: internalSigningKey?.privateKeyPem,
+      fallbackPrivateKeys,
       currentDbType: config.type,
       trustedSigningPublicKeys,
       logger,
@@ -364,14 +372,17 @@ export class DbBackupSettingService {
 
   async restoreBackup(req: DbBackupRestoreRequest) {
     const config = this.getDbBackupConfig();
-    const backupDir = await this.validateBackupDir(req.dir);
+    const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await resolveBackupFile(backupDir, req.filename);
     // 恢复前自动备份使用实例签名密钥对加密，首次使用时生成，已存在则复用
     const existingSigningKey = await this.signingService.loadExistingSigningKey();
+    const pendingAutoBackupKey = this.signingService.getPendingAutoBackupKey();
+    const fallbackPrivateKeys = [existingSigningKey?.privateKeyPem, pendingAutoBackupKey?.privateKeyPem].filter(Boolean) as string[];
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
     let rollbackTrustedSigningPublicKeys = trustedSigningPublicKeys;
     let preRestoreBackup: { filename: string; path: string; encryption: string } | null = null;
     let preRestorePrivateKey: string | null = null;
+    let preRestoreSigningKey: { privateKeyPem: string; publicKeyPem: string; keyId: string; instanceId: string; signer: string } | null = null;
     let rollbackSigningKey: { instanceId: string; keyId: string } | null = null;
     let result: Awaited<ReturnType<typeof restoreDatabaseFromBackup>>;
     try {
@@ -382,6 +393,7 @@ export class DbBackupSettingService {
         privateKey: req.privateKey,
         privateKeyPassphrase: req.privateKeyPassphrase,
         fallbackPrivateKey: existingSigningKey?.privateKeyPem,
+        fallbackPrivateKeys,
         pgDumpPath: req.pgDumpPath,
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
@@ -392,6 +404,7 @@ export class DbBackupSettingService {
         beforeRestore: async () => {
           logger.info("[db-backup] 恢复前自动备份使用实例签名密钥对的RSA公钥加密");
           const signingKey = await this.signingService.ensureSigningKey();
+          preRestoreSigningKey = signingKey;
           rollbackSigningKey = { instanceId: signingKey.instanceId, keyId: signingKey.keyId };
           rollbackTrustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
           const backup = await runLocalDatabaseBackup({
@@ -458,16 +471,23 @@ export class DbBackupSettingService {
     const instanceCheck = result.instanceCheck;
     const recoverableAfterRestore = instanceCheck?.status === "same";
     let preRestoreBackupWarning: string | undefined;
+    let pendingAutoBackupKeyInMemory = false;
     if (preRestoreBackup && !recoverableAfterRestore) {
-      preRestoreBackupWarning = `备份实例身份与当前实例不一致（${instanceCheck?.status || "unknown"}），当前实例原有的系统加密密钥可能已被源实例数据库覆盖，本次恢复前自动备份可能无法再由恢复后的数据库中的密钥解密。若未来需要回退，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。`;
+      if (preRestoreSigningKey) {
+        this.signingService.setPendingAutoBackupKey(preRestoreSigningKey);
+        pendingAutoBackupKeyInMemory = true;
+      }
+      preRestoreBackupWarning = `备份实例身份与当前实例不一致（${instanceCheck?.status || "unknown"}），当前实例原有的系统加密密钥可能已被源实例数据库覆盖，本次恢复前自动备份可能无法再由恢复后的数据库中的密钥解密。自动备份密钥已临时载入当前进程内存，重启前可用于回退；确认无需回退后请立即重启 Certd 以销毁内存中的密钥。若需长期保留，请提前离线保存当前实例的完整数据库、系统加密密钥及必要的密钥材料。`;
       logger.warn(`[db-backup] 恢复成功但备份实例身份不一致：${preRestoreBackupWarning} 恢复前备份：${preRestoreBackup.filename}`);
     }
     return {
       ...result,
+      pendingAutoBackupKeyInMemory,
       preRestoreBackup: preRestoreBackup
         ? {
             ...preRestoreBackup,
             recoverableAfterRestore,
+            pendingAutoBackupKeyInMemory,
             warning: preRestoreBackupWarning,
           }
         : null,
@@ -479,7 +499,11 @@ export class DbBackupSettingService {
   }
 
   async recordEncryptionPublicKey(req: { publicKey?: string; remark?: string }) {
-    const recordedKey = await this.signingService.recordEncryptionPublicKey(req);
+    const publicKey = String(req?.publicKey || "").trim();
+    if (!publicKey.includes("-----BEGIN")) {
+      throw new Error("请提供PEM格式的备份加密公钥");
+    }
+    const recordedKey = await this.signingService.recordEncryptionPublicKey({ ...req, publicKey });
     return {
       recordedKey,
       ...(await this.signingService.listSigningKeys()),
@@ -525,6 +549,9 @@ export class DbBackupSettingService {
     }
     if (!privateKey.trim()) {
       throw new Error("请输入需要校验的RSA私钥");
+    }
+    if (!publicKey.includes("-----BEGIN") || !privateKey.includes("-----BEGIN")) {
+      throw new Error("仅支持粘贴PEM格式公钥和私钥进行校验");
     }
     const matched = verifyBackupRsaKeyPair(publicKey, privateKey, req?.passphrase ? String(req.passphrase) : undefined);
     return { matched };

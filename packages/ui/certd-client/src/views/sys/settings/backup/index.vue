@@ -37,6 +37,7 @@
       :cancel-text="t('certd.common.cancel')"
       width="720px"
       @ok="submitBackup"
+      @cancel="onBackupModalCancel"
     >
       <div class="sys-settings-db-backup">
         <div class="db-backup-manual-content">
@@ -260,6 +261,22 @@
                 :description="t('certd.sys.settings.dbBackup.instanceCheckUnknownDesc')"
               />
               <a-alert
+                v-if="signatureBlockedStatus === 'invalid'"
+                class="mb-4"
+                type="error"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.signatureInvalidTitle')"
+                :description="t('certd.sys.settings.dbBackup.signatureInvalidBlockedDesc')"
+              />
+              <a-alert
+                v-else-if="signatureBlockedStatus === 'unsigned'"
+                class="mb-4"
+                type="warning"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.signatureUnsignedTitle')"
+                :description="t('certd.sys.settings.dbBackup.signatureUnsignedBlockedDesc')"
+              />
+              <a-alert
                 v-if="restorePreview.filenameModified"
                 class="mb-4"
                 type="warning"
@@ -344,7 +361,13 @@
               </div>
               <div class="db-backup-restore-actions">
                 <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
-                <a-button type="primary" danger :loading="restoreRunning" :disabled="untrustedSignature != null || (instanceCheck?.requiresConfirmation && !acceptInstanceMismatchRisk)" @click="confirmRestore">
+                <a-button
+                  type="primary"
+                  danger
+                  :loading="restoreRunning"
+                  :disabled="untrustedSignature != null || signatureBlocked || (instanceCheck?.requiresConfirmation && !acceptInstanceMismatchRisk)"
+                  @click="confirmRestore"
+                >
                   {{ t("certd.sys.settings.dbBackup.confirmRestore") }}
                 </a-button>
               </div>
@@ -501,6 +524,17 @@ function onExportBackupFile(file: api.DbBackupFileItem) {
           const res: any = await api.DownloadDbBackupFile({ dir: activeDir.value, filename: file.name, verifyToken });
           const data = res?.data ?? res;
           const blob = data instanceof Blob ? data : new Blob([data]);
+          if (blob.type && blob.type.includes("application/json")) {
+            const text = await blob.text();
+            let message = t("certd.sys.settings.dbBackup.exportFailed");
+            try {
+              const parsed = JSON.parse(text);
+              message = parsed?.message || message;
+            } catch (e) {
+              message = text || message;
+            }
+            throw new Error(message);
+          }
           const url = URL.createObjectURL(blob);
           const link = document.createElement("a");
           link.href = url;
@@ -571,6 +605,12 @@ async function loadBackupInfo() {
   } finally {
     backupInfoLoading.value = false;
   }
+}
+
+function onBackupModalCancel() {
+  backupForm.backupPassword = "";
+  backupForm.backupKey = "";
+  backupForm.pgDumpPath = "";
 }
 
 async function openBackupDialog() {
@@ -656,6 +696,14 @@ let trustCountdownTimer: ReturnType<typeof setInterval> | null = null;
 
 const manifest = computed(() => restorePreview.value?.manifest || null);
 const instanceCheck = computed(() => restorePreview.value?.instanceCheck || null);
+const signatureBlockedStatus = computed(() => {
+  const status = restorePreview.value?.signature?.status;
+  if (status === "invalid" || status === "unsigned") {
+    return status;
+  }
+  return null;
+});
+const signatureBlocked = computed(() => signatureBlockedStatus.value != null);
 const untrustedSignature = computed(() => {
   const signature = restorePreview.value?.signature;
   if (signature && signature.status === "untrusted") {
@@ -850,26 +898,31 @@ async function confirmRestore() {
         verifyToken,
       });
       const hasInstanceRisk = res?.instanceCheck?.requiresConfirmation === true || res?.preRestoreBackupRecoverable === false;
+      closeRestoreModal();
       if (hasInstanceRisk) {
-        notification.warning({
-          message: res?.message || t("certd.sys.settings.dbBackup.restoreSuccess"),
-          duration: 15,
+        Modal.warning({
+          title: t("certd.sys.settings.dbBackup.restoreRestartTitle"),
+          width: 640,
+          okText: t("certd.sys.settings.dbBackup.restoreRestartConfirm"),
+          content: () => (
+            <div class="sys-settings-db-backup">
+              <a-alert type="warning" show-icon message={res?.message || t("certd.sys.settings.dbBackup.restoreSuccess")} description={t("certd.sys.settings.dbBackup.restoreRestartTip")} />
+            </div>
+          ),
         });
       } else {
         notification.success({
           message: res?.message || t("certd.sys.settings.dbBackup.restoreSuccess"),
-          duration: 8,
+          duration: 10,
         });
       }
-      closeRestoreModal();
-      await loadFiles();
     } catch (e: any) {
       notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.restoreFailed") });
     } finally {
       restoreRunning.value = false;
     }
   };
-  const stepUpDesc = restorePreview.value?.instanceSigningKeyMismatch ? t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc") : t("certd.sys.settings.dbBackup.restoreStepUpDesc");
+  const stepUpDesc = instanceCheck.value?.requiresConfirmation ? t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc") : t("certd.sys.settings.dbBackup.restoreStepUpDesc");
   await openStepUp(t("certd.sys.settings.dbBackup.restoreStepUpTitle"), stepUpDesc, doRestore);
 }
 

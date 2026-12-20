@@ -49,6 +49,7 @@ export type OpenBackupArchiveOptions = {
   privateKey?: string;
   privateKeyPassphrase?: string;
   fallbackPrivateKey?: string;
+  fallbackPrivateKeys?: string[];
   fallbackPrivateKeyPassphrase?: string;
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
@@ -142,17 +143,44 @@ export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise
     const zipPath = path.join(opts.tempDir, "decrypted_backup.zip");
     let privateKey = opts.privateKey?.trim();
     let privateKeyPassphrase = opts.privateKeyPassphrase;
-    let usedFallbackKey = false;
     if (!privateKey) {
-      const fallbackPrivateKey = opts.fallbackPrivateKey?.trim();
-      if (!fallbackPrivateKey) {
+      const candidates: string[] = [];
+      const appendCandidate = (value?: string) => {
+        const trimmed = value?.trim();
+        if (trimmed && !candidates.includes(trimmed)) {
+          candidates.push(trimmed);
+        }
+      };
+      appendCandidate(opts.fallbackPrivateKey);
+      for (const item of opts.fallbackPrivateKeys || []) {
+        appendCandidate(item);
+      }
+      if (!candidates.length) {
         return { needCredential: true, encryption: "key" };
       }
-      privateKey = fallbackPrivateKey;
-      privateKeyPassphrase = opts.fallbackPrivateKeyPassphrase;
-      usedFallbackKey = true;
-    }
-    try {
+      let decrypted = false;
+      let lastError: any;
+      for (const candidate of candidates) {
+        try {
+          await decryptBackupArchive({
+            inputPath: opts.filePath,
+            outputPath: zipPath,
+            privateKey: candidate,
+            privateKeyPassphrase: opts.fallbackPrivateKeyPassphrase,
+            signal: opts.signal,
+          });
+          decrypted = true;
+          break;
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      if (!decrypted) {
+        // 自动尝试本实例内部密钥失败时，继续提示用户输入对应私钥
+        void lastError;
+        return { needCredential: true, encryption: "key" };
+      }
+    } else {
       await decryptBackupArchive({
         inputPath: opts.filePath,
         outputPath: zipPath,
@@ -160,12 +188,6 @@ export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise
         privateKeyPassphrase,
         signal: opts.signal,
       });
-    } catch (e) {
-      if (usedFallbackKey) {
-        // 自动尝试本实例内部密钥失败时，继续提示用户输入对应私钥
-        return { needCredential: true, encryption: "key" };
-      }
-      throw e;
     }
     const zipResult = await verifyZipWithOptionalPassword(zipPath, opts.password, opts.fallbackPassword, opts.zipLimits, opts.timeoutMs);
     if (zipResult.needPassword) {
@@ -227,6 +249,7 @@ export async function previewBackupArchive(opts: {
   privateKey?: string;
   privateKeyPassphrase?: string;
   fallbackPrivateKey?: string;
+  fallbackPrivateKeys?: string[];
   fallbackPrivateKeyPassphrase?: string;
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
@@ -244,6 +267,7 @@ export async function previewBackupArchive(opts: {
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
       fallbackPrivateKey: opts.fallbackPrivateKey,
+      fallbackPrivateKeys: opts.fallbackPrivateKeys,
       fallbackPrivateKeyPassphrase: opts.fallbackPrivateKeyPassphrase,
       zipLimits: opts.zipLimits,
       timeoutMs: opts.timeoutMs,
@@ -626,10 +650,6 @@ function isPgWordChar(ch: string) {
   return /[A-Za-z0-9_$]/.test(ch);
 }
 
-function isPgPunctToken(token: PgSqlToken | undefined, value: string) {
-  return Boolean(token && token.type === "punct" && token.value === value);
-}
-
 function isPgWordToken(token: PgSqlToken | undefined, value: string) {
   return Boolean(token && token.type === "word" && token.value === value);
 }
@@ -649,6 +669,9 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
   if (firstWord === "load") {
     throwUnsafePgSql("LOAD动态库");
   }
+  if (["begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release"].includes(firstWord)) {
+    throwUnsafePgSql("事务控制语句");
+  }
   if (firstWord === "create") {
     let index = 1;
     while (index < tokens.length && tokens[index].type === "word" && PG_CREATE_MODIFIERS.has(tokens[index].value)) {
@@ -657,6 +680,9 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
     const target = tokens[index]?.type === "word" ? tokens[index].value : "";
     if (target === "function" || target === "procedure" || target === "language" || target === "extension") {
       throwUnsafePgSql("CREATE FUNCTION/PROCEDURE/LANGUAGE/EXTENSION");
+    }
+    if (target === "operator" || target === "aggregate" || target === "cast") {
+      throwUnsafePgSql("CREATE OPERATOR/AGGREGATE/CAST");
     }
     if (target === "server") {
       throwUnsafePgSql("CREATE SERVER");
@@ -673,8 +699,8 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
     if (next === "system") {
       throwUnsafePgSql("ALTER SYSTEM");
     }
-    if (next === "function" || next === "procedure" || next === "language") {
-      throwUnsafePgSql("ALTER FUNCTION/PROCEDURE/LANGUAGE");
+    if (next === "function" || next === "procedure" || next === "language" || next === "operator" || next === "aggregate" || next === "cast") {
+      throwUnsafePgSql("ALTER FUNCTION/PROCEDURE/LANGUAGE/OPERATOR/AGGREGATE/CAST");
     }
   }
   if (firstWord === "set") {
@@ -694,7 +720,7 @@ function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (token.type === "word" || token.type === "ident") {
-      if (DANGEROUS_PG_FUNCTIONS.has(token.value) && isPgPunctToken(tokens[index + 1], "(")) {
+      if (DANGEROUS_PG_FUNCTIONS.has(token.value)) {
         throwUnsafePgSql(`PostgreSQL服务端文件/命令函数 ${token.value}`);
       }
     }
@@ -852,13 +878,20 @@ function lexPostgresSqlLine(line: string, state: PgSqlLexState, tokens: PgSqlTok
         end++;
       }
       const word = line.slice(index, end);
+      const lowerWord = word.toLowerCase();
+      if (lowerWord === "u" && line[end] === "&") {
+        throwUnsafePgSql("Unicode转义标识符或字符串");
+      }
+      if (lowerWord === "uescape") {
+        throwUnsafePgSql("UESCAPE转义");
+      }
       if (end < length && line[end] === "'" && (word === "E" || word === "e")) {
         state.inSingleQuote = true;
         state.singleQuoteBackslash = true;
         index = end + 1;
         continue;
       }
-      onToken({ type: "word", value: word.toLowerCase() });
+      onToken({ type: "word", value: lowerWord });
       index = end;
       continue;
     }
@@ -1053,6 +1086,7 @@ export async function restoreDatabaseFromBackup(opts: {
   privateKey?: string;
   privateKeyPassphrase?: string;
   fallbackPrivateKey?: string;
+  fallbackPrivateKeys?: string[];
   fallbackPrivateKeyPassphrase?: string;
   pgDumpPath?: string;
   overwriteUploads?: boolean;
@@ -1085,6 +1119,7 @@ export async function restoreDatabaseFromBackup(opts: {
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
       fallbackPrivateKey: opts.fallbackPrivateKey,
+      fallbackPrivateKeys: opts.fallbackPrivateKeys,
       fallbackPrivateKeyPassphrase: opts.fallbackPrivateKeyPassphrase,
       zipLimits: opts.zipLimits,
       timeoutMs: remainingTimeoutMs(),

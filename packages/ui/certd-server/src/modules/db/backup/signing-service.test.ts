@@ -191,6 +191,18 @@ describe("DbBackupSigningService 数据库加密签名密钥", () => {
     assert.equal(afterRemove.local?.keyId, local.keyId);
   });
 
+  it("内存保留的跨实例自动备份公钥会加入临时信任列表", async () => {
+    const { service } = createSigningServiceFixture();
+    const local = await service.ensureSigningKey();
+    const pending = createBackupSigningKey();
+    service.setPendingAutoBackupKey(pending);
+    assert.equal(service.getPendingAutoBackupKey()?.keyId, pending.keyId);
+    const trusted = await service.getTrustedPublicKeys();
+    assert.equal(trusted.includes(pending.publicKeyPem), true);
+    assert.equal(trusted.includes(local.publicKeyPem), true);
+    assert.equal((await service.listSigningKeys()).local?.keyId, local.keyId);
+  });
+
   it("两个独立服务实例并发首次生成时数据库层只保留一个本机密钥且都复用同一key_id", async () => {
     const rows: any[] = [];
     let nextId = 1;
