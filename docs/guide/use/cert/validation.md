@@ -10,7 +10,6 @@
 | CNAME 代理验证 | 可以手动添加 CNAME，由公共或自建 CNAME 服务负责自动写入 TXT。详见 [CNAME 代理验证](../../feature/cname/index.md)。 |
 | HTTP 文件验证 | 可以上传验证文件，且 CA 能访问公网 HTTP 80 端口。适用于具体域名或 IP。 |
 | DNS 持久验证 | Certd 文档和管理入口以 Google 证书为准。保留与 ACME 账号绑定的 TXT 后可重复申请。详见 [Google DNS 持久验证](../google/index.md#dns-持久验证)。 |
-| 预验证（仅 AWS ACM） | 颁发机构为 AWS ACM 时自动使用且不可更改。域名事先在 AWS 侧完成验证，Certd 不需要 DNS 或 HTTP 授权。详见 [AWS ACM 证书申请](../aws-acm/index.md)。 |
 
 ## DNS 直接验证
 

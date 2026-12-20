@@ -204,26 +204,4 @@ describe("pipeline batch update", () => {
       privateKeyType: "ec256",
     });
   });
-
-  it("切换到 AWS ACM 时写入预验证且不覆盖未填字段，跳过不含预验证选项的本地 CA 步骤", () => {
-    const pipeline: any = {
-      stages: [{ tasks: [{ steps: [
-        { type: "CertApply", input: { challengeType: "dns", sslProvider: "letsencrypt", acmeAccountAccessId: 1, privateKeyType: "ec_256", renewDays: 20 } },
-        { type: "CertApplyLocalCa", input: { challengeType: "auto", sslProvider: "local-ca-1", acmeAccountAccessId: 2, privateKeyType: "rsa_2048", renewDays: 15 } },
-      ] }] }],
-    };
-    const inputDefines: Record<string, Record<string, unknown>> = {
-      CertApply: { challengeType: { component: { options: [{ value: "dns" }, { value: "auto" }, { value: "pre-validated", disabled: true }] } }, sslProvider: {}, acmeAccountAccessId: {}, privateKeyType: {}, renewDays: {} },
-      CertApplyLocalCa: { challengeType: { component: { options: [{ value: "dns" }, { value: "auto" }] } }, sslProvider: {}, acmeAccountAccessId: {}, privateKeyType: {}, renewDays: {} },
-    };
-
-    updateCertApplyStepInputs(pipeline, { sslProvider: "awsacm", acmeAccountAccessId: 9, challengeType: "pre-validated" }, stepType => inputDefines[stepType]);
-    assert.deepEqual(pipeline.stages[0].tasks[0].steps[0].input, { challengeType: "pre-validated", sslProvider: "awsacm", acmeAccountAccessId: 9, privateKeyType: "ec_256", renewDays: 20 });
-    assert.equal(pipeline.stages[0].tasks[0].steps[1].input.challengeType, "auto");
-
-    pipeline.stages[0].tasks[0].steps[1].input.challengeType = "dns";
-    updateCertApplyStepInputs(pipeline, { challengeType: "auto" }, stepType => inputDefines[stepType]);
-    assert.equal(pipeline.stages[0].tasks[0].steps[0].input.challengeType, "auto");
-    assert.equal(pipeline.stages[0].tasks[0].steps[1].input.challengeType, "auto");
-  });
 });

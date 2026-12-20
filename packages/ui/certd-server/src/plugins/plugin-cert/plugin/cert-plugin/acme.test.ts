@@ -1,10 +1,9 @@
 import assert from "assert";
 import esmock from "esmock";
-import { HttpError, utils } from "@certd/basic";
+import { utils } from "@certd/basic";
 import { NonRetryableException } from "@certd/lib-server";
-import { AcmeApiError, AuthorizationNotValidError, CancelError, crypto as acmeCrypto, FinalizeRateLimitedError } from "@certd/acme-client";
+import { Client } from "@certd/acme-client";
 import { AcmeService } from "./acme.js";
-import { AWS_ACM_LINKS } from "./ssl-provider-features.js";
 
 const logger = {
   info() {},
@@ -380,49 +379,8 @@ describe("AcmeService AWS ACM", () => {
     return true;
   };
 
-  let MockedAcmeService: any;
-  let recorded = { clientOpts: [] as any[], autoOpts: [] as any[] };
-  let autoImpl: ((opts: any) => Promise<any>) | undefined;
-  let sharedKeyPem: Promise<string> | null = null;
-  const getSharedKey = () => (sharedKeyPem ??= acmeCrypto.createPrivateEcdsaKey("P-256").then(buf => buf.toString()));
-
-  async function createMockedService(sslProvider: string, opts: { maxCheckRetryCount?: number; autoImpl?: (opts: any) => Promise<any> } = {}) {
-    if (!MockedAcmeService) {
-      ({ AcmeService: MockedAcmeService } = await esmock("./acme.js", {
-        "@certd/acme-client": {
-          Client: class {
-            constructor(cOpts: any) { recorded.clientOpts.push(cOpts); }
-            async auto(aOpts: any) {
-              recorded.autoOpts.push(aOpts);
-              return autoImpl ? await autoImpl(aOpts) : "CERT";
-            }
-            getAccountUrl() { return "https://ca.example/acct/1"; }
-          },
-        },
-      }));
-    }
-    recorded = { clientOpts: [], autoOpts: [] };
-    autoImpl = opts.autoImpl;
-    return new MockedAcmeService({
-      userId: 1,
-      userContext: { async getObj() { return { key: "account-key", accountUrl: "https://ca.example/acct/1" }; }, async setObj() {} } as any,
-      logger: logger as any,
-      sslProvider: sslProvider as any,
-      maxCheckRetryCount: opts.maxCheckRetryCount,
-      domainParser: {} as any,
-    });
-  }
-
-  async function orderPreValidated(service: any, domains: string[]) {
-    return service.order({
-      email: "user@example.com",
-      domains,
-      csrInfo: {},
-      privateKeyType: "ec_256",
-      reusePrivateKey: await getSharedKey(),
-      acmeAccount: makeAccount(),
-      preValidated: true,
-    });
+  function createService(sslProvider: "awsacm" | "letsencrypt", maxCheckRetryCount?: number) {
+    return new AcmeService({ userId: 1, userContext: {} as any, logger: logger as any, sslProvider, maxCheckRetryCount, domainParser: {} as any });
   }
 
   it("端点格式校验、颁发机构与账号配对检查、无账号报错均在探测目录前失败且不发网络请求", async () => {
@@ -432,7 +390,7 @@ describe("AcmeService AWS ACM", () => {
     try {
       const awsService = new AcmeService({ userId: 1, userContext: {} as any, logger: logger as any, sslProvider: "awsacm", domainParser: {} as any });
       const badAccount = makeAccount("awsacm", "https://acme.example.com/11111111-2222-3333-4444-555555555555/directory");
-      await assert.rejects(() => awsService.order({ email: "user@example.com", domains: ["example.com"], csrInfo: {}, acmeAccount: badAccount, preValidated: true } as any), assertNonRetryable(m => assert.match(m, /端点地址无效/)));
+      await assert.rejects(() => awsService.order({ email: "user@example.com", domains: ["example.com"], csrInfo: {}, acmeAccount: badAccount }), assertNonRetryable(m => assert.match(m, /端点地址无效/)));
       await assert.rejects(() => awsService.revokeCert({ cert: { crt: "CERT", key: "KEY" }, acmeAccount: badAccount }), assertNonRetryable(m => assert.match(m, /端点地址无效/)));
       await assert.rejects(() => awsService.getAcmeClientByAccount(makeAccount("letsencrypt", leUrl)), assertNonRetryable(m => assert.match(m, /不匹配/)));
       await assert.rejects(() => awsService.revokeCert({ cert: { crt: "CERT", key: "KEY" } }), /AWS ACM 需要通过 ACME 账号/);
@@ -449,68 +407,69 @@ describe("AcmeService AWS ACM", () => {
     }
   });
 
-  it("账号地址去首尾空白且跳过多余目录探测；轮询次数 AWS ACM 至少 9 次，其他颁发机构默认 6 次", async () => {
-    const origReq = utils.http.request;
-    const probedUrls: string[] = [];
-    utils.http.request = async (req: any) => { probedUrls.push(req.url); return {}; };
-    try {
-      const awsDefault = await createMockedService("awsacm");
-      await awsDefault.getAcmeClientByAccount(makeAccount("awsacm", `  ${awsUrl} `));
-      assert.equal(recorded.clientOpts[0].directoryUrl, awsUrl);
-      assert.equal(recorded.clientOpts[0].backoffAttempts, 9);
-      assert.deepEqual(probedUrls, []);
-
-      const awsHigh = await createMockedService("awsacm", { maxCheckRetryCount: 12 });
-      await awsHigh.getAcmeClientByAccount(makeAccount());
-      assert.equal(recorded.clientOpts[0].backoffAttempts, 12);
-
-      const le = await createMockedService("letsencrypt");
-      await le.getAcmeClientByAccount(makeAccount("letsencrypt", leUrl));
-      assert.equal(recorded.clientOpts[0].backoffAttempts, 6);
-    } finally {
-      utils.http.request = origReq;
-    }
-  });
-
-  it("预验证下单传授权检查与限流重试参数，非预验证下单不传", async () => {
+  it("账号地址去首尾空白；轮询次数 AWS ACM 至少 9 次，其他颁发机构默认 6 次", async () => {
     const origReq = utils.http.request;
     utils.http.request = async () => ({});
     try {
-      const aws = await createMockedService("awsacm");
-      const cert = await orderPreValidated(aws, ["example.com"]);
-      assert.equal(cert.crt, "CERT");
-      assert.equal(recorded.autoOpts[0].requireValidAuthorizations, true);
-      assert.deepEqual(recorded.autoOpts[0].finalizeRateLimitRetry, { maxRetries: 3, delayMs: 6000, jitterMs: 3000 });
-
-      const le = await createMockedService("letsencrypt");
-      await le.order({ email: "user@example.com", domains: ["example.com"], csrInfo: {}, privateKeyType: "ec_256", reusePrivateKey: await getSharedKey(), dnsProvider: {}, acmeAccount: makeAccount("letsencrypt", leUrl) });
-      assert.equal(recorded.autoOpts[0].requireValidAuthorizations, undefined);
-      assert.equal(recorded.autoOpts[0].finalizeRateLimitRetry, undefined);
+      const aws = await createService("awsacm").getAcmeClientByAccount(makeAccount("awsacm", `  ${awsUrl} `));
+      assert.equal(aws["opts"].directoryUrl, awsUrl);
+      assert.equal(aws["opts"].backoffAttempts, 9);
+      const high = await createService("awsacm", 12).getAcmeClientByAccount(makeAccount());
+      assert.equal(high["opts"].backoffAttempts, 12);
+      const le = await createService("letsencrypt").getAcmeClientByAccount(makeAccount("letsencrypt", leUrl));
+      assert.equal(le["opts"].backoffAttempts, 6);
     } finally {
       utils.http.request = origReq;
     }
   });
 
-  it("预验证各类失败按错误类型附状态码、问题类型与对应排查引导；用户取消原样抛出", async () => {
-    const httpErr = (status: number, type: string, detail: string) =>
-      new HttpError({ name: "AxiosError", message: `Request failed with status code ${status}`, response: { status, data: { type, detail }, headers: {} }, config: { url: awsUrl, method: "post" } });
+  function prepareOrder(status: string, authzStatus: string) {
+    const service = createService("awsacm");
+    const calls: string[] = [];
+    const client = new Client({ directoryUrl: awsUrl, accountKey: "account-key", accountUrl: makeAccount().accountUri, logger });
+    service.getAcmeClientByAccount = async () => client;
+    const order = { status, url: "order", finalize: "finalize", authorizations: ["auth1", "auth2"] };
+    client["api"].createOrder = async (payload: { identifiers: { value: string }[] }) => {
+      calls.push("order");
+      assert.deepEqual(payload.identifiers, [{ type: "dns", value: "example.com" }, { type: "dns", value: "*.example.com" }]);
+      return { data: order, headers: { location: order.url } };
+    };
+    client["api"].getAuthorization = async (url: string) => {
+      calls.push(url);
+      return { data: { identifier: { value: "example.com" }, wildcard: url === "auth2", status: url === "auth2" ? authzStatus : "valid" } };
+    };
+    client["api"].apiRequest = async (url: string) => {
+      calls.push(url);
+      if (url === "order") return { data: { status: "ready" } };
+      if (url === "finalize") return { data: { status: "valid", certificate: "cert" } };
+      if (url === "cert") return { data: "CERT" };
+      throw new Error("不应发起挑战或停用授权");
+    };
+    const run = () => service.order({ email: "user@example.com", domains: ["example.com", "*.example.com"], csrInfo: {}, privateKeyType: "ec_256", acmeAccount: makeAccount() });
+    return { calls, run, service };
+  }
 
-    const cases: [string[], any, (msg: string) => void][] = [
-      [["example.com", "*.example.com"], new AuthorizationNotValidError(["*.example.com"]), m => { const l0 = m.split("\n")[0]; assert.match(l0, /\*\.example\.com/); assert.doesNotMatch(l0.replace("*.example.com", ""), /example\.com/); assert.ok(m.includes(AWS_ACM_LINKS.domainValidationDoc) && m.includes(AWS_ACM_LINKS.console)); }],
-      [["example.com"], new AcmeApiError("No valid domain validation", 403, "urn:ietf:params:acme:error:rejectedIdentifier", "No valid domain validation"), m => { assert.ok(m.includes("No valid domain validation（HTTP 403，urn:ietf:params:acme:error:rejectedIdentifier）")); assert.match(m, /CNAME/); }],
-      [["example.com"], new AcmeApiError("Disallowed Key Usage", 400, "urn:ietf:params:acme:error:badCSR", "Disallowed Key Usage"), m => { assert.ok(m.includes("Disallowed Key Usage（HTTP 400，urn:ietf:params:acme:error:badCSR）")); assert.match(m, /加密算法/); assert.doesNotMatch(m, /CNAME|域名验证」状态/); assert.ok(m.includes(AWS_ACM_LINKS.troubleshootingDoc)); }],
-      [["example.com"], httpErr(403, "urn:ietf:params:acme:error:unauthorized", "explicit deny in an identity-based policy"), m => { assert.ok(m.includes("explicit deny in an identity-based policy（HTTP 403，urn:ietf:params:acme:error:unauthorized）")); assert.match(m, /加密算法.*端点/); }],
-      [["example.com"], Object.assign(new Error("校验失败：urn:ietf:params:acme:error:badCSR"), { type: "urn:ietf:params:acme:error:badCSR" }), m => { assert.ok(m.includes("原因：校验失败：urn:ietf:params:acme:error:badCSR\n")); assert.equal(m.split("urn:ietf:params:acme:error:badCSR").length - 1, 1); assert.doesNotMatch(m, /HTTP 200|CNAME/); }],
-      [["example.com"], new Error("Operation is pending or processing"), m => { assert.match(m, /检查解析重试次数/); assert.match(m, /低于 9 时按 9 处理/); }],
-      [["example.com"], new FinalizeRateLimitedError(3, "Slow down", httpErr(429, "urn:ietf:params:acme:error:rateLimited", "Slow down")), m => { assert.ok(m.includes("已在同一订单上重试 3 次仍被限流：Slow down（urn:ietf:params:acme:error:rateLimited）")); assert.equal(m.split("HTTP 429").length - 1, 1); assert.match(m, /错开/); }],
-    ];
-
-    for (const [domains, err, check] of cases) {
-      const svc = await createMockedService("awsacm", { autoImpl: async () => { throw err; } });
-      await assert.rejects(() => orderPreValidated(svc, domains), assertNonRetryable(check));
+  it("预验证下单后直接签发并下载，pending 订单先等到 ready", async () => {
+    for (const status of ["ready", "pending"]) {
+      const { calls, run } = prepareOrder(status, "valid");
+      const cert = await run();
+      assert.equal(cert.crt, "CERT");
+      const expected = ["order", "auth1", "auth2"];
+      if (status === "pending") expected.push("order");
+      assert.deepEqual(calls, [...expected, "finalize", "cert"]);
     }
+  });
 
-    const cancelSvc = await createMockedService("awsacm", { autoImpl: async () => { throw new CancelError("用户取消"); } });
-    await assert.rejects(() => orderPreValidated(cancelSvc, ["example.com"]), (err: any) => err.name === "CancelError" && !(err instanceof NonRetryableException));
+  it("任一授权未通过时停止，不触发挑战、停用授权或提交签发", async () => {
+    const { calls, run } = prepareOrder("pending", "pending");
+    await assert.rejects(run, assertNonRetryable(message => assert.match(message, /预验证/)));
+    assert.deepEqual(calls, ["order", "auth1", "auth2"]);
+  });
+
+  it("已取消的任务不下单", async () => {
+    const { service, calls, run } = prepareOrder("ready", "valid");
+    service.options.signal = AbortSignal.abort();
+    await assert.rejects(run, { name: "CancelError" });
+    assert.deepEqual(calls, []);
   });
 });

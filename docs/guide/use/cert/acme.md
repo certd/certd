@@ -5,7 +5,7 @@ ACME 账号用于向所选证书颁发机构申请证书。关联同一账号的
 ## 生成并使用 ACME 账号
 
 1. 打开 **设置 → 授权管理**，新增类型为 **ACME账号** 的授权。
-2. 选择 **证书颁发机构**，填入邮箱。颁发机构要求 EAB 时，填入它提供的 **EAB KID** 和 **EAB HMAC Key**。Google 凭据获取步骤见 [Google 证书申请](../google/index.md)。选择 AWS ACM 时还要填写 ACME 端点的 Directory URL，见 [AWS ACM 证书申请](../aws-acm/index.md)。
+2. 选择 **证书颁发机构**，填入邮箱。颁发机构要求 EAB 时，填入它提供的 **EAB KID** 和 **EAB HMAC Key**。Google 凭据获取步骤见 [Google 证书申请](../google/index.md)。
 3. 点击 **生成ACME账号** 并保存授权。回到申请任务，选择相同颁发机构和刚保存的 **ACME账号**。
 4. 保留已有账号。只有需要更换账号或收到 EAB 失效、KID 变化等提示时，才在授权里开启 **修改ACME账号**，更新 EAB、重新生成后保存。使用 DNS 持久验证的流水线需要按新账号重新配置并验证 TXT。
 

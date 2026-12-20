@@ -7,9 +7,7 @@ import punycode from "punycode.js";
 import { IOssClient } from "../../../plugin-lib/index.js";
 import { NonRetryableException } from "@certd/lib-server";
 import { normalizePrivateKeyPem } from "./cert-key-reuse.js";
-import { checkAccountMatchesSslProvider, createAccountRequiredError, getSslProviderFeature, getValidDirectoryUrl, SslProviderFeature } from "./ssl-provider-features.js";
-/** RFC 8555 §6.7：颁发机构不接受 CSR 时返回的问题类型 */
-const ACME_BAD_CSR_ERROR_TYPE = "urn:ietf:params:acme:error:badCSR";
+import { checkAccountMatchesSslProvider, createAccountRequiredError, getSslProviderFeature, getValidDirectoryUrl } from "./ssl-provider-features.js";
 
 export async function createOrderCsr(req: {
   domains: string[];
@@ -259,18 +257,12 @@ export class AcmeService {
   async resolveUrlMapping(directoryUrl: string) {
     const urlMapping = this.buildUrlMapping(directoryUrl);
     // 显式配置了反向代理地址（如自定义ACME配置的 reverseProxy）时，直接启用 urlMapping，保证反代始终生效
-    if (this.options.reverseProxy || this.options.useMappingProxy) {
+    if (this.options.reverseProxy) {
       urlMapping.enabled = true;
       return urlMapping;
     }
-    // 仅当目录主机命中内置代理映射时才探测连通性；AWS ACM 等无内置代理映射的端点无需额外发 GET /directory
-    let host = "";
-    try {
-      host = new URL(directoryUrl).host;
-    } catch {
-      host = "";
-    }
-    if (!host || !Object.prototype.hasOwnProperty.call(urlMapping.mappings, host)) {
+    if (this.options.useMappingProxy) {
+      urlMapping.enabled = true;
       return urlMapping;
     }
     const isOk = await this.testDirectory(directoryUrl);
@@ -297,7 +289,7 @@ export class AcmeService {
       accountKey: conf.key,
       accountUrl: conf.accountUrl,
       externalAccountBinding: this.eab,
-      backoffAttempts: this.getBackoffAttempts(),
+      backoffAttempts: this.options.maxCheckRetryCount || 6,
       backoffMin: 5000,
       backoffMax: 30 * 1000,
       urlMapping,
@@ -615,14 +607,8 @@ export class AcmeService {
     preferredChain?: string;
     acmeAccount?: AcmeAccountInfo;
     reusePrivateKey?: string;
-    /** 预验证：域名已在颁发机构侧完成验证，不创建任何挑战，也不需要 DNS 授权与域名验证配置 */
-    preValidated?: boolean;
   }): Promise<CertInfo> {
-    const { email, csrInfo, dnsProvider, domainsVerifyPlan, profile, preferredChain, acmeAccount, preValidated } = options;
-    const sslProviderFeature = getSslProviderFeature(this.sslProvider);
-    if (preValidated && !sslProviderFeature?.preValidated) {
-      throw new NonRetryableException("预验证仅适用于 AWS ACM");
-    }
+    const { email, csrInfo, dnsProvider, domainsVerifyPlan, profile, preferredChain, acmeAccount } = options;
     const client: acme.Client = acmeAccount ? await this.getAcmeClientByAccount(acmeAccount) : await this.getAcmeClient(email);
 
     let domains = options.domains;
@@ -643,6 +629,7 @@ export class AcmeService {
       this.logger.info("复用上次证书私钥，保持证书公钥不变");
     }
 
+    const preValidated = getSslProviderFeature(this.sslProvider)?.preValidated;
     if (!preValidated && dnsProvider == null && domainsVerifyPlan == null) {
       throw new Error("dnsProvider 、 domainsVerifyPlan不能都为空");
     }
@@ -673,12 +660,12 @@ export class AcmeService {
         waitDnsDiffuseTime: this.options.waitDnsDiffuseTime,
         dnsServers: this.options.dnsServers,
       };
+      let crt: string;
       if (preValidated) {
-        // 有任何授权不是 valid 就立即失败，不创建挑战；提交签发被限流时在同一订单上有限重试
-        autoOptions.requireValidAuthorizations = true;
-        autoOptions.finalizeRateLimitRetry = sslProviderFeature.finalizeRateLimitRetry;
+        crt = await this.orderPreValidated(client, csr, preferredChain);
+      } else {
+        crt = await client.auto(autoOptions);
       }
-      const crt = await client.auto(autoOptions);
 
       const crtString = crt.toString();
       const cert: CertInfo = {
@@ -692,8 +679,8 @@ export class AcmeService {
       this.logger.info("证书申请成功");
       return cert;
     } catch (e) {
-      if (preValidated) {
-        throw this.wrapPreValidatedError(e, sslProviderFeature, [options.domains].flat());
+      if (preValidated && e?.name !== "CancelError") {
+        throw new NonRetryableException(`AWS ACM 证书申请失败：${e.message}`);
       }
       const message = e?.message;
       const REDUNDANT_WILDCARD_DOMAIN_ERROR = "redundant with a wildcard domain in the same request";
@@ -704,33 +691,29 @@ export class AcmeService {
     }
   }
 
-  /** 预验证失败包装为不可重试异常，附状态码/问题类型与排查引导；用户取消原样抛出 */
-  private wrapPreValidatedError(e: any, feature: SslProviderFeature, requestedDomains: string[]) {
-    if (e?.name === "CancelError") {
-      return e;
+  /** AWS ACM 在下单前完成域名验证，不走 auto() 的挑战创建、停用和 DNS 等待流程。 */
+  private async orderPreValidated(client: acme.Client, csr: Buffer, preferredChain?: string): Promise<string> {
+    if (this.options.signal?.aborted) {
+      throw new acme.CancelError("用户取消");
     }
-    const domains = e?.name === "AuthorizationNotValidError" && Array.isArray(e.domains) ? e.domains : requestedDomains;
-    let reason = e?.message || String(e);
-    let status: number | undefined;
-    let problemType: string | undefined = e?.type;
-    if (e?.name === "AcmeApiError") {
-      status = e.status;
-    } else if (e?.name !== "FinalizeRateLimitedError" && typeof e?.status === "number" && e?.response?.data) {
-      const problem = e.response.data.error || e.response.data;
-      status = e.status;
-      problemType = problem.type;
-      if (problem.detail) {
-        reason = problem.detail;
+    const { commonName, altNames } = acme.crypto.readCsrDomains(csr);
+    const domains = new Set<string>([commonName, ...altNames].filter(Boolean));
+    const identifiers = Array.from(domains, value => ({ type: "dns" as const, value }));
+    const order: acme.Order = await client.createOrder({ identifiers });
+    const authorizations: acme.Authorization[] = await client.getAuthorizations(order);
+    for (const authz of authorizations) {
+      if (authz.status !== "valid") {
+        throw new Error(`请先在 AWS ACM 完成域名 ${authz.identifier.value} 的预验证`);
       }
     }
-    const parts: string[] = [];
-    if (status) parts.push(`HTTP ${status}`);
-    if (problemType && !reason.includes(problemType)) parts.push(problemType);
-    if (parts.length > 0) {
-      reason = `${reason}（${parts.join("，")}）`;
+    if (order.status === "pending") {
+      await client.waitForValidStatus(order);
     }
-    const guidance = problemType === ACME_BAD_CSR_ERROR_TYPE ? feature.csrRejectedGuidance : feature.failureGuidance;
-    return new NonRetryableException([`${feature.title} 证书申请失败，涉及域名：${domains.join(", ")}`, `原因：${reason}`, "", guidance].join("\n"));
+    if (this.options.signal?.aborted) {
+      throw new acme.CancelError("用户取消");
+    }
+    const finalized = await client.finalizeOrder(order, csr);
+    return client.getCertificate(finalized, preferredChain);
   }
 
   /**

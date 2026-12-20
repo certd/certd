@@ -65,12 +65,6 @@ export interface ClientOptions {
     allowPrivateNetworks?: boolean;
 }
 
-export interface FinalizeRateLimitRetryOptions {
-    maxRetries: number;
-    delayMs: number;
-    jitterMs: number;
-}
-
 export interface ClientAutoOptions {
     csr: CsrBuffer | CsrString;
     challengeCreateFn: (
@@ -87,8 +81,6 @@ export interface ClientAutoOptions {
     waitDnsDiffuseTime?: number;
     dnsServers?: string[];
     allowPrivateNetworks?: boolean;
-    requireValidAuthorizations?: boolean;
-    finalizeRateLimitRetry?: FinalizeRateLimitRetryOptions;
 }
 
 export interface CertificateDomains {

@@ -43,7 +43,7 @@ function parseAccount(account?: string | AcmeAccountInfo): AcmeAccountInfo | nul
         directoryUrl: {
           title: "ACME Endpoint Directory URL",
           component: { placeholder: "https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory" },
-          helper: `Required when generating an AWS ACM account. Copy the ACME endpoint's EndpointUrl as is, in the format https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory.\n[AWS ACM ACME endpoints](${AWS_ACM_LINKS.endpointDoc})`,
+          helper: `Required when generating an AWS ACM account. Copy the ACME endpoint's EndpointUrl as is, in the format https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory.\n[AWS ACM ACME endpoints](${AWS_ACM_LINKS.endpointDoc})\nComplete [domain validation](${AWS_ACM_LINKS.domainValidationDoc}) in AWS ACM before requesting a certificate.`,
         },
         eabKid: {
           title: "EAB KID",
@@ -117,7 +117,7 @@ export class AcmeAccountAccess extends BaseAccess {
     component: {
       placeholder: "https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory",
     },
-    helper: `AWS ACM 生成账号时必须填写：原样复制 ACME 端点的 EndpointUrl，格式为 https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory\n[AWS ACM ACME 端点文档](${AWS_ACM_LINKS.endpointDoc})`,
+    helper: `AWS ACM 生成账号时必须填写：原样复制 ACME 端点的 EndpointUrl，格式为 https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory\n[AWS ACM ACME 端点文档](${AWS_ACM_LINKS.endpointDoc})\n申请证书前，请先在 AWS ACM 完成[域名预验证](${AWS_ACM_LINKS.domainValidationDoc})。`,
     // 不能设为必填：授权表单会把任何真值的 required 变成静态必填规则，已生成的账号改名时会因为表单上没有地址而无法保存。
     // 生成账号时的必填由服务端 getDirectoryUrl 校验保证。
     required: false,

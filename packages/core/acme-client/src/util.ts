@@ -210,8 +210,7 @@ function formatResponseError(resp) {
 
     if (resp.data) {
         if (resp.data.error) {
-            // 问题文档的 detail 可选（RFC 7807），没有时退回问题类型，不能把对象当字符串处理
-            result = resp.data.error.detail || resp.data.error.type || JSON.stringify(resp.data.error);
+            result = resp.data.error.detail || resp.data.error;
         }
         else {
             result = resp.data.detail || JSON.stringify(resp.data);

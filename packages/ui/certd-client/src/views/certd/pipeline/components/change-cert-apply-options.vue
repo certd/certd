@@ -62,15 +62,9 @@ function createInputColumn(field: string, inputDefine: any) {
   delete form.rules;
   form.required = false;
   if (field === "challengeType") {
-    // 批量修改只提供「自动匹配」；预验证从插件定义中带上（保持禁用），选择 AWS ACM 时由颁发机构联动设置
-    const preValidatedOption = form.component?.options?.find((item: any) => item.value === "pre-validated");
-    const options: any[] = [{ value: "auto", label: "自动匹配" }];
-    if (preValidatedOption) {
-      options.push(preValidatedOption);
-    }
     form.component = {
       ...form.component,
-      options,
+      options: [{ value: "auto", label: "自动匹配" }],
     };
   } else if (field === "successNotify") {
     form.component = {

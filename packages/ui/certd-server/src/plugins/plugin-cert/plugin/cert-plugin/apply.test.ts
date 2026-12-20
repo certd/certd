@@ -3,7 +3,7 @@ import { utils } from "@certd/basic";
 import { NonRetryableException } from "@certd/lib-server";
 import { CertApplyPlugin } from "./apply.js";
 import { AcmeService } from "./acme.js";
-import { AuthorizationNotValidError, CancelError } from "@certd/acme-client";
+import { CancelError } from "@certd/acme-client";
 
 describe("CertApplyPlugin dns-persist verify plan", () => {
   it("builds dns-persist fallback values from the ACME account issuer", () => {
@@ -406,27 +406,22 @@ describe("CertApplyPlugin AWS ACM 与预验证", () => {
     });
   });
 
-  it("AWS ACM 无论保存何种验证方式都走预验证且不读 DNS 授权；预验证用于其他颁发机构时失败", async () => {
+  it("AWS ACM 无论保存何种验证方式都走预验证且不读 DNS 授权", async () => {
     await withOrderSpy(async orders => {
-      for (const challengeType of ["dns", "auto", "pre-validated"]) {
+      for (const challengeType of ["dns", "auto", "http", "dns-persist"]) {
         const { plugin, readAccessIds, logs } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, challengeType });
         plugin.domainsVerifyPlan = { "example.com": { type: "cname" } };
         await assert.rejects(() => plugin.doCertApply(), /ORDER_CAPTURED/);
         const last = orders[orders.length - 1];
-        assert.equal(last.preValidated, true);
         assert.equal(last.dnsProvider, null);
         assert.equal(last.domainsVerifyPlan, null);
         assert.deepEqual(readAccessIds, [5]);
         assert.ok(logs.some(line => line.includes("AWS ACM") && line.includes("预验证")));
       }
-
-      const { plugin: bad, readAccessIds: badIds } = createPlugin({ sslProvider: "letsencrypt", challengeType: "pre-validated" });
-      await assert.rejects(() => bad.doCertApply(), (e: any) => e instanceof NonRetryableException && /预验证仅适用于 AWS ACM/.test(e.message));
-      assert.deepEqual(badIds, []);
     });
   });
 
-  it("私钥算法透传给端点不本地拦截；表单切换 AWS ACM 联动设预验证且不改加密算法", async () => {
+  it("私钥算法透传给端点不本地拦截；切换 AWS ACM 时隐藏验证配置，不改验证方式和加密算法", async () => {
     await withOrderSpy(async orders => {
       for (const privateKeyType of ["ec_384", "rsa_4096", "rsa_2048_pkcs1"]) {
         const { plugin } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, privateKeyType });
@@ -438,9 +433,15 @@ describe("CertApplyPlugin AWS ACM 与预验证", () => {
     const config = new Function("ctx", (CertApplyPlugin as any).define.input.sslProvider.mergeScript)({});
     const form = { challengeType: "dns", privateKeyType: "rsa_4096", acmeAccountAccessId: 3 };
     config.component.on.selectedChange({ form, $event: { value: "awsacm" } });
-    assert.deepEqual(form, { challengeType: "pre-validated", privateKeyType: "rsa_4096", acmeAccountAccessId: null });
-    config.component.on.selectedChange({ form, $event: { value: "letsencrypt" } });
-    assert.deepEqual(form, { challengeType: null, privateKeyType: "rsa_4096", acmeAccountAccessId: null });
+    assert.deepEqual(form, { challengeType: "dns", privateKeyType: "rsa_4096", acmeAccountAccessId: null });
+    const input = (CertApplyPlugin as any).define.input;
+    for (const field of ["challengeType", "dnsProviderType", "dnsProviderAccess", "domainsVerifyPlan", "skipLocalVerify", "waitDnsDiffuseTime"]) {
+      const script = new Function("ctx", input[field].mergeScript);
+      const { show } = script({ compute: <T>(fn: T) => fn });
+      const challengeType = field === "domainsVerifyPlan" ? "http" : "dns";
+      assert.equal(show({ form: { sslProvider: "awsacm", challengeType } }), false, field);
+      assert.equal(show({ form: { sslProvider: "letsencrypt", challengeType } }), true, field);
+    }
   });
 
   it("预验证下单失败或取消时不触发订单级重试", async () => {
@@ -449,9 +450,9 @@ describe("CertApplyPlugin AWS ACM 与预验证", () => {
     let orderCalls = 0;
     let thrown: any;
     AcmeService.prototype.order = async function (options: any) { orderCalls++; return origOrder.call(this, options); };
-    AcmeService.prototype.getAcmeClientByAccount = async () => ({ auto: async () => { throw thrown; } }) as any;
+    AcmeService.prototype.getAcmeClientByAccount = async () => ({ createOrder: async () => { throw thrown; } }) as any;
     try {
-      thrown = new AuthorizationNotValidError(["example.com"]);
+      thrown = new Error("No valid domain validation for example.com");
       const { plugin: p1 } = createPlugin({ sslProvider: "awsacm", accounts: { 5: awsAccount }, acmeAccountAccessId: 5, privateKeyType: "ec_256" });
       await assert.rejects(() => p1.doCertApply(), (e: any) => e instanceof NonRetryableException && /example\.com/.test(e.message));
       assert.equal(orderCalls, 1);

@@ -609,8 +609,7 @@ class AcmeClient {
             if (invalidStates.includes(resp.data.status)) {
                 abort();
                 this.log(`[${d}] : 检查状态 = ${resp.data.status} ： ${JSON.stringify(resp.data)}`);
-                // 保留颁发机构给出的问题类型（如 badCSR），供调用方区分失败类别；消息与以往一致
-                throw Object.assign(new Error("校验失败：" + util.formatResponseError(resp)), { type: resp.data.error?.type });
+                throw new Error("校验失败：" + util.formatResponseError(resp));
             }
             else if (pendingStates.includes(resp.data.status)) {
                 throw new Error(`[${d}] Operation is pending or processing（当前仍然在等待状态）`);

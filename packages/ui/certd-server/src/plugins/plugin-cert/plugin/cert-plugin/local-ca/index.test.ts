@@ -332,19 +332,3 @@ describe("CertApplyLocalCa 仅本地ACME凭证", () => {
     assert.equal(provider.extraHeaders, undefined);
   });
 });
-
-describe("CertApplyLocalCa 不继承 AWS ACM 预验证选项与说明", () => {
-  it("本地 CA 移除了预验证选项及 AWS ACM 说明，基类仍保留", async () => {
-    const { CertApplyPlugin } = await import("../apply.js");
-    const localInput = (CertApplyLocalCa as any).define.input;
-    const baseInput = (CertApplyPlugin as any).define.input;
-
-    assert.equal(localInput.challengeType.component.options.some((i: any) => i.value === "pre-validated"), false);
-    assert.equal(baseInput.challengeType.component.options.some((i: any) => i.value === "pre-validated"), true);
-    assert.match(localInput.challengeType.mergeScript, /value: "auto"/);
-    for (const key of ["challengeType", "sslProvider", "privateKeyType", "maxCheckRetryCount"]) {
-      assert.doesNotMatch(localInput[key].helper, /预验证|AWS/, key);
-      assert.match(baseInput[key].helper, /AWS ACM/, key);
-    }
-  });
-});

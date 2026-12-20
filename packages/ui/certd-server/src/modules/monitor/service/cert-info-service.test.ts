@@ -1,6 +1,4 @@
 import assert from "assert";
-import * as acme from "@certd/acme-client";
-import { utils } from "@certd/basic";
 import { CertInfoService } from "./cert-info-service.js";
 import { CertStatus } from "../entity/cert-info.js";
 import { AcmeService } from "../../../plugins/plugin-cert/plugin/cert-plugin/acme.js";
@@ -754,40 +752,6 @@ describe("CertInfoService", () => {
       }
 
       assert.equal(revokeArgs.acmeAccount.accountUri, "https://myca.example.com/acct/1");
-      assert.equal(updated.set.status, CertStatus.revoked);
-    });
-
-    it("证书记录关联 AWS ACM 账号时，使用账号记录的 Directory URL 吊销且不发多余目录探测", async () => {
-      const awsDirectoryUrl = "https://acm-acme-enroll.us-east-1.api.aws/11111111-2222-3333-4444-555555555555/directory";
-      const service = new CertInfoService();
-      const cert = createSelfSignedCert();
-      let updated: any = null;
-      service.info = async () => ({ id: 1, userId: 2, projectId: null, status: CertStatus.inactive, certInfo: JSON.stringify(cert), pipelineId: 5, acmeAccountAccessId: 9 } as any);
-      service.accessService = {
-        async getAccessById() {
-          return { getAccount: () => ({ accountKey: "account-key", accountUri: `${awsDirectoryUrl.replace(/\/directory$/, "")}/acct/1`, caType: "awsacm", email: "user@example.com", directoryUrl: awsDirectoryUrl }) };
-        },
-      } as any;
-      service.repository = { async update(where: any, set: any) { updated = { where, set }; return {} as any; } } as any;
-
-      const origRevoke = acme.Client.prototype.revokeCertificate;
-      const origReq = utils.http.request;
-      const clientUrls: string[] = [];
-      const probedUrls: string[] = [];
-      acme.Client.prototype.revokeCertificate = async function (this: any, crt: string) {
-        assert.equal(crt, cert.crt);
-        clientUrls.push(this.opts.directoryUrl);
-      };
-      utils.http.request = async (req: any) => { probedUrls.push(req.url); return {}; };
-      try {
-        await service.revoke(1, 2);
-      } finally {
-        utils.http.request = origReq;
-        acme.Client.prototype.revokeCertificate = origRevoke;
-      }
-
-      assert.deepEqual(clientUrls, [awsDirectoryUrl]);
-      assert.deepEqual(probedUrls, []);
       assert.equal(updated.set.status, CertStatus.revoked);
     });
 

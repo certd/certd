@@ -55,12 +55,6 @@ export interface ClientExternalAccountBindingOptions {
     hmacKey: string;
 }
 
-export interface FinalizeRateLimitRetryOptions {
-    maxRetries: number;
-    delayMs: number;
-    jitterMs: number;
-}
-
 export interface ClientAutoOptions {
     csr: CsrBuffer | CsrString;
     challengeCreateFn: (authz: Authorization, keyAuthorization: (challenge:rfc8555.Challenge)=>Promise<string>) => Promise<{recordReq?:any,recordRes?:any,dnsProvider?:any,challenge: rfc8555.Challenge,keyAuthorization:string,httpUploader?:any}>;
@@ -72,8 +66,6 @@ export interface ClientAutoOptions {
     signal?: AbortSignal;
     profile?:string;
     waitDnsDiffuseTime?: number;
-    requireValidAuthorizations?: boolean;
-    finalizeRateLimitRetry?: FinalizeRateLimitRetryOptions;
 }
 
 export class Client {
@@ -224,26 +216,6 @@ export const agents: any;
 
 export class CancelError extends Error {
     constructor(message?: string);
-}
-
-export class AuthorizationNotValidError extends Error {
-    domains: string[];
-    reasons: string[];
-    constructor(domains: string[], reasons?: string[]);
-}
-
-export class FinalizeRateLimitedError extends Error {
-    retries: number;
-    detail?: string;
-    type?: string;
-    constructor(retries: number, detail?: string, cause?: any);
-}
-
-export class AcmeApiError extends Error {
-    status: number;
-    type?: string;
-    detail?: string;
-    constructor(message: string, status: number, type?: string, detail?: string);
 }
 
 export function setLogger(fn: (message: any, ...args: any[]) => void): void;
