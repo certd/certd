@@ -403,6 +403,14 @@ describe("DBBackupPlugin", () => {
     assert.equal(fs.existsSync(plugin.backupDir), false);
   });
 
+  it("SQLite数据库备份失败时流水线插件必须抛出错误而不是返回成功", async () => {
+    const missingDb = path.join(workDir, "missing.sqlite");
+    const plugin = await loadRealBackupPlugin({ type: "sqlite", database: missingDb });
+    configureLocalBackup(plugin);
+    await assert.rejects(() => plugin.execute(), /SQLite数据库文件不存在/);
+    assert.equal(fs.existsSync(plugin.backupDir), false);
+  });
+
   it("无法获取数据库配置时失败而不是返回成功", async () => {
     const { plugin } = await loadPlugin();
     delete (plugin.ctx as any).serviceGetter;

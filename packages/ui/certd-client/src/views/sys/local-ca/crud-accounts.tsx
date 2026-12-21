@@ -8,7 +8,7 @@ import { useModal } from "/@/use/use-modal";
 import CertView from "/@/views/certd/pipeline/cert-view.vue";
 import { getSecretAccessToken } from "/@/views/certd/access/api";
 import { localCaApi } from "./api";
-import { useStepUp } from "./use-step-up";
+import { useStepUp } from "/@/use/use-step-up";
 
 export default function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
   const { t } = useI18n();

@@ -2,6 +2,21 @@ import fs from "node:fs";
 import type { DbBackupDumpOptions } from "./config.js";
 import { buildIsolatedEnv, isCommandNotFound, runProcess } from "./process-runner.js";
 
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
+
+async function assertSqliteBackupFile(filePath: string) {
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    const header = Buffer.alloc(SQLITE_MAGIC.length);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    if (bytesRead !== header.length || !header.equals(SQLITE_MAGIC)) {
+      throw new Error("SQLite备份文件无效：生成的文件不是有效的SQLite数据库");
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
 type BetterSqliteDatabase = {
   backup(destination: string): Promise<unknown>;
   close(): void;
@@ -62,14 +77,16 @@ async function tryDumpWithBetterSqlite3(opts: DbBackupDumpOptions): Promise<bool
     }
   }
   await fs.promises.chmod(opts.outputPath, 0o600);
+  await assertSqliteBackupFile(opts.outputPath);
   return true;
 }
 
 async function dumpWithSqlite3Cli(opts: DbBackupDumpOptions) {
   const escapedOutputPath = opts.outputPath.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"");
   const env = buildIsolatedEnv();
+  let result;
   try {
-    await runProcess({
+    result = await runProcess({
       cmd: "sqlite3",
       args: [opts.config.database, `.backup "${escapedOutputPath}"`],
       env,
@@ -83,7 +100,12 @@ async function dumpWithSqlite3Cli(opts: DbBackupDumpOptions) {
     }
     throw e;
   }
+  const stderr = String(result?.stderr || "").trim();
+  if (stderr) {
+    throw new Error(`SQLite一致性备份失败：${stderr}`);
+  }
   await fs.promises.chmod(opts.outputPath, 0o600);
+  await assertSqliteBackupFile(opts.outputPath);
 }
 
 export async function dumpSqlite(opts: DbBackupDumpOptions) {

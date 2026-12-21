@@ -13,7 +13,7 @@ import { useI18n } from "/src/locales";
 import { useMounted } from "/@/use/use-mounted";
 import { useModal } from "/@/use/use-modal";
 import CertView from "/@/views/certd/pipeline/cert-view.vue";
-import { useStepUp } from "../use-step-up";
+import { useStepUp } from "/@/use/use-step-up";
 import { localCaApi } from "../api";
 import createIssuedCertsCrudOptions from "../crud-issued-certs";
 
