@@ -107,50 +107,50 @@ describe("LoginService.generateScopedAccessToken", () => {
   });
 });
 
+function createPasswordLoginService(oauthOnly: boolean) {
+  const service = new LoginService();
+  (service as any).jwt = { expire: 3600 };
+  service.sysSettingsService = {
+    async getPublicSettings() {
+      return { oauthOnly };
+    },
+    async getSetting() {
+      return { jwtKey: "test-secret" };
+    },
+  } as any;
+  service.userService = {
+    async findOne() {
+      return {
+        id: 1,
+        username: "alice",
+        password: "hash",
+        passwordVersion: 1,
+        status: 1,
+      };
+    },
+    async checkPassword() {
+      return true;
+    },
+  } as any;
+  service.roleService = {
+    async getRoleIdsByUserId() {
+      return [];
+    },
+  } as any;
+  service.twoFactorService = {
+    async getSetting() {
+      return { authenticator: { enabled: false } };
+    },
+  } as any;
+  return service;
+}
+
 describe("LoginService.loginByPassword oauthOnly grace period", () => {
   const originalUptime = process.uptime;
 
   afterEach(() => {
     process.uptime = originalUptime;
   });
-
-  function createPasswordLoginService(oauthOnly: boolean) {
-    const service = new LoginService();
-    (service as any).jwt = { expire: 3600 };
-    service.sysSettingsService = {
-      async getPublicSettings() {
-        return { oauthOnly };
-      },
-      async getSetting() {
-        return { jwtKey: "test-secret" };
-      },
-    } as any;
-    service.userService = {
-      async findOne() {
-        return {
-          id: 1,
-          username: "alice",
-          password: "hash",
-          passwordVersion: 1,
-          status: 1,
-        };
-      },
-      async checkPassword() {
-        return true;
-      },
-    } as any;
-    service.roleService = {
-      async getRoleIdsByUserId() {
-        return [];
-      },
-    } as any;
-    service.twoFactorService = {
-      async getSetting() {
-        return { authenticator: { enabled: false } };
-      },
-    } as any;
-    return service;
-  }
 
   it("allows password login during the first ten minutes after startup", async () => {
     process.uptime = () => 10 * 60 - 1;
@@ -201,7 +201,7 @@ describe("LoginService password brute-force risk detection", () => {
   });
 
   function createBruteForceLoginService() {
-    const { service } = createPasswordLoginService(false);
+    const service = createPasswordLoginService(false);
     const risks: any[] = [];
     const notifications: any[] = [];
     service.userService = {

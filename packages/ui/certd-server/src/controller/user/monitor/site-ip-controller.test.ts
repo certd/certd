@@ -57,7 +57,7 @@ describe("SiteInfoController site ownership", () => {
     let updateCalled = false;
     controller.checkOwner = async (service, id, permission) => {
       ownerChecks.push([service, id, permission]);
-      if (id === 81) {
+      if (id === 22) {
         return {} as any;
       }
       throw new Error("target site write denied");
