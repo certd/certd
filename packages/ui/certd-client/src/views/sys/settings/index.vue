@@ -32,6 +32,9 @@
         <a-tab-pane key="mode" :tab="t('certd.sys.settings.adminModeSetting')">
           <SettingMode v-if="activeKey === 'mode'" />
         </a-tab-pane>
+        <a-tab-pane key="backup" :tab="t('certd.sys.settings.dbBackup.tab')">
+          <SettingBackup v-if="activeKey === 'backup'" />
+        </a-tab-pane>
       </a-tabs>
     </div>
   </fs-page>
@@ -47,6 +50,7 @@ import SettingPipeline from "/@/views/sys/settings/tabs/pipeline.vue";
 import SettingOauth from "/@/views/sys/settings/tabs/oauth.vue";
 import SettingMode from "/@/views/sys/settings/tabs/mode.vue";
 import SettingNetwork from "/@/views/sys/settings/tabs/network.vue";
+import SettingBackup from "/@/views/sys/settings/backup/index.vue";
 import { useRoute, useRouter } from "vue-router";
 import { ref } from "vue";
 import { useSettingStore } from "/@/store/settings";
