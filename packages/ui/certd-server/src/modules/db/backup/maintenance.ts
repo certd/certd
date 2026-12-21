@@ -7,6 +7,7 @@ class RestoreMaintenanceState {
   private activeHttpWrites = 0;
   private activeBackgroundTasks = 0;
   private waiters: Array<() => void> = [];
+  private enterListeners = new Set<() => void>();
   private leaveListeners = new Set<() => void>();
   private criticalReason: string | null = null;
   private criticalMarkerPath: string | null = null;
@@ -20,6 +21,7 @@ class RestoreMaintenanceState {
   }
 
   enterCriticalFailure(reason: string, markerPath?: string) {
+    const wasActive = this.active;
     this.active = true;
     this.criticalReason = reason;
     if (markerPath) {
@@ -30,6 +32,9 @@ class RestoreMaintenanceState {
       } catch (e) {
         logger.error(`[db-backup] 写入恢复故障保护标记失败：${markerPath}`, e);
       }
+    }
+    if (!wasActive) {
+      this.notifyEnterListeners();
     }
     logger.error(`[db-backup] 数据库恢复进入故障保护状态：${reason}`);
   }
@@ -65,9 +70,13 @@ class RestoreMaintenanceState {
       } catch (e) {
         // use default reason
       }
+      const wasActive = this.active;
       this.active = true;
       this.criticalReason = reason;
       this.criticalMarkerPath = markerPath;
+      if (!wasActive) {
+        this.notifyEnterListeners();
+      }
       logger.error(`[db-backup] 已恢复数据库恢复故障保护状态：${reason}`);
     } catch (e) {
       logger.error(`[db-backup] 读取恢复故障保护标记失败：${markerPath}`, e);
@@ -79,6 +88,16 @@ class RestoreMaintenanceState {
       httpWrites: this.activeHttpWrites,
       backgroundTasks: this.activeBackgroundTasks,
     };
+  }
+
+  private notifyEnterListeners() {
+    for (const listener of Array.from(this.enterListeners)) {
+      try {
+        listener();
+      } catch (e) {
+        logger.error("[db-backup] 维护态进入回调执行失败", e);
+      }
+    }
   }
 
   private notifyWaiters() {
@@ -130,6 +149,7 @@ class RestoreMaintenanceState {
 
   async enterRestore(timeoutMs = 30 * 1000) {
     let criticalRetry = false;
+    let entering = false;
     if (this.active) {
       if (!this.criticalReason) {
         throw new Error("已有数据库恢复任务正在执行");
@@ -137,6 +157,10 @@ class RestoreMaintenanceState {
       criticalRetry = true;
     } else {
       this.active = true;
+      entering = true;
+    }
+    if (entering) {
+      this.notifyEnterListeners();
     }
     const deadline = Date.now() + timeoutMs;
     while (this.activeHttpWrites > 0 || this.activeBackgroundTasks > 0) {
@@ -169,6 +193,13 @@ class RestoreMaintenanceState {
     logger.info(criticalRetry ? "[db-backup] 正在故障保护状态下重试数据库恢复" : "[db-backup] 已进入数据库恢复维护态");
   }
 
+  onEnterRestore(listener: () => void) {
+    this.enterListeners.add(listener);
+    return () => {
+      this.enterListeners.delete(listener);
+    };
+  }
+
   onLeaveRestore(listener: () => void) {
     this.leaveListeners.add(listener);
     return () => {
@@ -197,6 +228,10 @@ export function enterRestoreMaintenance(timeoutMs?: number) {
 
 export function leaveRestoreMaintenance() {
   restoreMaintenance.leaveRestore();
+}
+
+export function onRestoreMaintenanceEnter(listener: () => void) {
+  return restoreMaintenance.onEnterRestore(listener);
 }
 
 export function onRestoreMaintenanceLeave(listener: () => void) {

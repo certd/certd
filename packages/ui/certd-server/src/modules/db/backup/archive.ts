@@ -1,15 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { Transform } from "node:stream";
+import { Readable, Transform, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import JSZip from "jszip";
+import { Uint8ArrayReader, ZipWriter } from "@zip.js/zip.js";
 import type { ILogger } from "@certd/basic";
 import type { DbBackupType } from "./config.js";
 import { hashFile } from "./hash.js";
 import { withTempDir } from "./temp.js";
 import { verifyBackupZip } from "./zip-verify.js";
-import { createWinZipAes256Zip, type WinZipAesEntry } from "./zip-aes.js";
 import { normalizeZipEntryName } from "./zip-path.js";
 import type { DatabaseBackupSummary } from "./summary.js";
 import { createBackupManifestSignature, type BackupSigningKey, type BackupManifestSigner } from "./signing.js";
@@ -216,7 +215,7 @@ async function createArchiveInSnapshotDir(opts: {
   ];
 
   const uploadSnapshotFiles: Array<{ snapshotPath: string; manifestName: string; size: number }> = [];
-  const aesEntries: WinZipAesEntry[] = [{ name: dumpFilename, sourcePath: dumpSnapshotPath, size: dumpHash.size }];
+  const zipEntries: Array<{ name: string; sourcePath?: string; content?: Buffer; size: number }> = [{ name: dumpFilename, sourcePath: dumpSnapshotPath, size: dumpHash.size }];
   const uploadDirExists = Boolean(withUpload && uploadDir && fs.existsSync(uploadDir));
   const uploadFolderName = `upload-${formatLocalDateLabel(new Date())}`;
   if (uploadDirExists) {
@@ -232,7 +231,7 @@ async function createArchiveInSnapshotDir(opts: {
         sha256: fileHash.sha256,
       });
       uploadSnapshotFiles.push({ snapshotPath, manifestName, size: fileHash.size });
-      aesEntries.push({ name: manifestName, sourcePath: snapshotPath, size: fileHash.size });
+      zipEntries.push({ name: manifestName, sourcePath: snapshotPath, size: fileHash.size });
       index++;
     }
   }
@@ -255,36 +254,44 @@ async function createArchiveInSnapshotDir(opts: {
     throw new Error("缺少备份签名者，无法签署备份清单");
   }
 
+  const manifestBuffer = Buffer.from(JSON.stringify(manifest, null, 2), "utf8");
+  zipEntries.push({
+    name: "manifest.json",
+    content: manifestBuffer,
+    size: manifestBuffer.length,
+  });
+  const outputStream = fs.createWriteStream(outputZipPath, { flags: "wx", mode: 0o600 });
+  const zipWriterOptions: any = {
+    useWebWorkers: false,
+    bufferedWrite: false,
+  };
   if (zipPassword) {
-    const manifestBuffer = Buffer.from(JSON.stringify(manifest, null, 2), "utf8");
-    aesEntries.push({
-      name: "manifest.json",
-      content: manifestBuffer,
-      size: manifestBuffer.length,
-    });
-    await createWinZipAes256Zip({
-      outputPath: outputZipPath,
-      entries: aesEntries,
-      password: zipPassword,
-      logger,
-    });
-  } else {
-    const outputStream = fs.createWriteStream(outputZipPath);
-    const zip = new JSZip();
-    zip.file(dumpFilename, fs.createReadStream(dumpSnapshotPath), { binary: true, compression: "DEFLATE" });
-    if (uploadDirExists) {
-      zip.folder(uploadFolderName);
-      for (const entry of uploadSnapshotFiles) {
-        zip.file(entry.manifestName, fs.createReadStream(entry.snapshotPath), { binary: true, compression: "DEFLATE" });
+    zipWriterOptions.password = zipPassword;
+    zipWriterOptions.encryptionStrength = 3;
+    zipWriterOptions.zipCrypto = false;
+  }
+  const zipWriter = new ZipWriter(Writable.toWeb(outputStream), zipWriterOptions);
+  try {
+    for (const entry of zipEntries) {
+      let reader: any;
+      if (entry.content) {
+        reader = new Uint8ArrayReader(entry.content);
+      } else {
+        reader = Readable.toWeb(fs.createReadStream(entry.sourcePath as string));
       }
+      await zipWriter.add(entry.name, reader, { level: 6, uncompressedSize: entry.size });
     }
-    zip.file("manifest.json", JSON.stringify(manifest, null, 2));
-    const zipStream = zip.generateNodeStream({
-      type: "nodebuffer",
-      streamFiles: true,
-      compression: "DEFLATE",
-    });
-    await pipeline(zipStream, outputStream);
+    await zipWriter.close();
+    if (!outputStream.closed) {
+      await new Promise<void>((resolve, reject) => {
+        outputStream.once("close", () => resolve());
+        outputStream.once("error", reject);
+      });
+    }
+  } catch (e) {
+    outputStream.destroy();
+    await fs.promises.rm(outputZipPath, { force: true }).catch(() => undefined);
+    throw e;
   }
 
   const verifiedManifest = await verifyBackupZip(outputZipPath, { password: zipPassword });

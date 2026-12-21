@@ -5,7 +5,6 @@ export * from "./credentials.js";
 export * from "./ssl.js";
 export * from "./archive.js";
 export * from "./encryption.js";
-export * from "./crc32.js";
 export * from "./hash.js";
 export * from "./zip-verify.js";
 export * from "./zip-path.js";
