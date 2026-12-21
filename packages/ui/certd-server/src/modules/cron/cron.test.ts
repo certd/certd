@@ -64,4 +64,26 @@ describe("Cron 单次任务维护态暂存", () => {
     }
   });
 
+
+  it("进入数据库恢复维护态时直接暂停Cron服务，退出维护后恢复", async () => {
+    leaveRestoreMaintenance();
+    const cron = new Cron({
+      logger: {
+        info() {},
+        warn() {},
+        error() {},
+      },
+    });
+    cron.start();
+    try {
+      assert.equal(cron.paused, false);
+      await enterRestoreMaintenance();
+      assert.equal(cron.paused, true);
+      leaveRestoreMaintenance();
+      assert.equal(cron.paused, false);
+    } finally {
+      cron.stop();
+      leaveRestoreMaintenance();
+    }
+  });
 });

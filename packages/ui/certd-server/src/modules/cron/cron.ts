@@ -1,6 +1,11 @@
 import parser from "cron-parser";
 import { ILogger, logger } from "@certd/basic";
-import { beginRestoreBackgroundTask, isRestoreMaintenanceActive, onRestoreMaintenanceLeave } from "../db/backup/maintenance.js";
+import {
+  beginRestoreBackgroundTask,
+  isRestoreMaintenanceActive,
+  onRestoreMaintenanceEnter,
+  onRestoreMaintenanceLeave,
+} from "../db/backup/maintenance.js";
 
 export type CronTaskReq = {
   /**
@@ -53,14 +58,52 @@ export class Cron {
 
   queue: CronTask[] = [];
   pendingOnceTasks: Array<{ name: string; job: () => Promise<void> }> = [];
+  paused = false;
+  private started = false;
+  private timer: NodeJS.Timeout | null = null;
   constructor(opts: any) {
     this.logger = opts.logger || logger;
     this.immediateTriggerOnce = opts.immediateTriggerOnce;
-    onRestoreMaintenanceLeave(() => this.flushPendingOnceTasks());
+    onRestoreMaintenanceEnter(() => this.pause());
+    onRestoreMaintenanceLeave(() => {
+      this.resume();
+      this.flushPendingOnceTasks();
+    });
+  }
+
+  pause() {
+    if (this.paused) {
+      return;
+    }
+    this.paused = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.logger.info("[cron] 数据库恢复维护中，Cron服务已暂停");
+  }
+
+  resume() {
+    if (!this.paused) {
+      return;
+    }
+    this.paused = false;
+    if (this.started && !this.timer) {
+      this.startTimer();
+    }
+    this.logger.info("[cron] 数据库恢复维护结束，Cron服务已恢复");
+  }
+
+  stop() {
+    this.started = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
   }
 
   private runOnceTask(name: string, job: () => Promise<void>) {
-    if (isRestoreMaintenanceActive()) {
+    if (this.paused || isRestoreMaintenanceActive()) {
       this.pendingOnceTasks.push({ name, job });
       this.logger.warn(`[cron] 数据库恢复维护中，单次任务已暂存待维护结束后执行：${name}`);
       return;
@@ -74,7 +117,7 @@ export class Cron {
   }
 
   private flushPendingOnceTasks() {
-    if (this.pendingOnceTasks.length === 0 || isRestoreMaintenanceActive()) {
+    if (this.pendingOnceTasks.length === 0 || this.paused || isRestoreMaintenanceActive()) {
       return;
     }
     const tasks = this.pendingOnceTasks.splice(0, this.pendingOnceTasks.length);
@@ -86,11 +129,25 @@ export class Cron {
 
   start() {
     this.logger.info("[cron] start");
+    this.started = true;
     this.queue.forEach(task => {
       task.genNextTime();
     });
+    if (isRestoreMaintenanceActive()) {
+      this.pause();
+      return;
+    }
+    if (this.timer) {
+      clearInterval(this.timer);
+    }
+    this.startTimer();
+  }
 
-    setInterval(() => {
+  private startTimer() {
+    this.timer = setInterval(() => {
+      if (this.paused || isRestoreMaintenanceActive()) {
+        return;
+      }
       const now = new Date().getTime();
       for (const task of this.queue) {
         if (task.nextTime <= now) {

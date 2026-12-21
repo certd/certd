@@ -3,7 +3,7 @@ import { InjectEntityModel } from "@midwayjs/typeorm";
 import { In, MoreThan, Repository } from "typeorm";
 import { AccessService, BaseService, isEnterprise, NeedSuiteException, NeedVIPException, PageReq, PermissionException, SysPublicSettings, SysSettingsService, SysSiteInfo, ValidateException } from "@certd/lib-server";
 import { PipelineEntity } from "../entity/pipeline.js";
-import { beginRestoreBackgroundTask, isRestoreMaintenanceActive } from "../../db/backup/maintenance.js";
+import { beginRestoreBackgroundTask } from "../../db/backup/maintenance.js";
 import { PipelineDetail } from "../entity/vo/pipeline-detail.js";
 import { AfterTask, Executor, IAccessService, ICnameProxyService, INotificationService, Notification, Pipeline, pluginRegistry, ResultType, RunHistory, RunnableCollection, Step, SysInfo, UserInfo } from "@certd/pipeline";
 import { DbStorage } from "./db-storage.js";
@@ -727,10 +727,6 @@ export class PipelineService extends BaseService<PipelineEntity> {
    * wait=false 仍等待前置检查与初始化，返回执行信息后由后台继续运行。
    */
   async run(req: { id: number; triggerId?: string; stepId?: string; wait?: boolean }) {
-    if (isRestoreMaintenanceActive()) {
-      logger.warn(`流水线${req.id}在数据库恢复维护期间被跳过`);
-      return;
-    }
     const tracker = {
       release: beginRestoreBackgroundTask(),
       transferred: false,
