@@ -89,8 +89,6 @@ jobs:
           provenance: false
           sbom: false
           context: ./packages/ui/
-          build-args: |
-            GIT_COMMIT=${{ github.sha }}
           tags: |
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:latest
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:${{steps.get_certd_version.outputs.result}}
@@ -110,7 +108,6 @@ jobs:
           context: ./packages/ui/
           build-args: |
             base_type=slim
-            GIT_COMMIT=${{ github.sha }}
           tags: |
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:slim
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:${{steps.get_certd_version.outputs.result}}-slim
@@ -129,8 +126,6 @@ jobs:
           provenance: false
           sbom: false
           context: ./packages/ui/
-          build-args: |
-            GIT_COMMIT=${{ github.sha }}
           tags: |
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:armv7
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:${{steps.get_certd_version.outputs.result}}-armv7

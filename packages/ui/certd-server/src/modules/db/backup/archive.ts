@@ -68,7 +68,6 @@ export type BackupManifest = {
   format_version: 1;
   database_type: DbBackupType;
   certd_version?: string;
-  certd_commit?: string | null;
   backup_source?: BackupSource | null;
   created_at: string;
   database_summary?: DatabaseBackupSummary | null;
@@ -193,14 +192,13 @@ async function createArchiveInSnapshotDir(opts: {
   zipPassword?: string;
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
-  certdCommit?: string | null;
   backupSource?: BackupSource | null;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
   logger: ILogger;
   snapshotDir: string;
 }): Promise<{ manifest: BackupManifest; zipSize: number; zipSha256: string }> {
-  const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, zipPassword, databaseSummary, certdVersion, certdCommit, backupSource, signingKey, signManifest, logger, snapshotDir } = opts;
+  const { dumpPath, dumpFilename, dbType, outputZipPath, uploadDir, withUpload, zipPassword, databaseSummary, certdVersion, backupSource, signingKey, signManifest, logger, snapshotDir } = opts;
   const dumpSnapshotPath = path.join(snapshotDir, "dump_snapshot");
   const dumpHash = await snapshotFileWithHash(dumpPath, dumpSnapshotPath);
   if (dumpHash.size === 0) {
@@ -240,7 +238,6 @@ async function createArchiveInSnapshotDir(opts: {
     format_version: 1,
     database_type: dbType,
     ...(certdVersion ? { certd_version: certdVersion } : {}),
-    certd_commit: certdCommit ?? null,
     backup_source: backupSource ?? null,
     created_at: new Date().toISOString(),
     database_summary: databaseSummary ?? null,
@@ -321,7 +318,6 @@ export async function createBackupArchive(opts: {
   zipPassword?: string;
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
-  certdCommit?: string | null;
   backupSource?: BackupSource | null;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;

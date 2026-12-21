@@ -83,7 +83,5 @@ jobs:
           provenance: false
           sbom: false
           context: ./packages/ui/
-          build-args: |
-            GIT_COMMIT=${{ github.sha }}
           tags: |
             registry.cn-shenzhen.aliyuncs.com/handsfree/certd:${{steps.get_certd_version.outputs.result}}

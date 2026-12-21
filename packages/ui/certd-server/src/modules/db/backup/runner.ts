@@ -9,7 +9,7 @@ import { collectDatabaseSummary, formatDatabaseBackupSummary, type DatabaseBacku
 import { buildBackupBaseName, createBackupArchive, isStandardBackupFileName, normalizeBackupSource, type BackupSource } from "./archive.js";
 import type { BackupSigningKey, BackupManifestSigner } from "./signing.js";
 import { encryptBackupArchive } from "./encryption.js";
-import { getBackupProgramCommit, getCertdVersion } from "./program-info.js";
+import { getCertdVersion } from "./program-info.js";
 import { getDbBackupFileKind } from "./config.js";
 import { hashFile } from "./hash.js";
 import { withTempDir } from "./temp.js";
@@ -31,7 +31,6 @@ export type PrepareDatabaseBackupOptions = {
   pgDumpPath?: string;
   uniqueTag?: string;
   certdVersion?: string;
-  certdCommit?: string | null;
   backupSource?: "pipeline" | "manual" | "prerestore";
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
@@ -47,7 +46,6 @@ export type PreparedDatabaseBackup = {
   sha256: string;
   summary: DatabaseBackupSummary;
   certdVersion?: string;
-  certdCommit: string | null;
   encryption: BackupEncryptionMode;
   encryptionRequested?: BackupEncryptionMode;
   encryptionDowngraded?: boolean;
@@ -184,7 +182,6 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   const { config, tempDir, logger, signal } = opts;
   const filePrefix = normalizeBackupFilePrefix(opts.filePrefix);
   const certdVersion = opts.certdVersion ?? getCertdVersion();
-  const certdCommit = opts.certdCommit !== undefined ? opts.certdCommit : getBackupProgramCommit();
   const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
   const dbKind = getDbBackupFileKind(config.type);
   const backupSource = normalizeBackupSource(opts.backupSource);
@@ -243,7 +240,6 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
       zipPassword: zipPassword || undefined,
       databaseSummary,
       certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
-      certdCommit,
       backupSource,
       signingKey: opts.signingKey,
       signManifest: opts.signManifest,
@@ -335,7 +331,6 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     sha256: finalSha256,
     summary: databaseSummary,
     certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
-    certdCommit,
     encryption,
     encryptionRequested,
     encryptionDowngraded,

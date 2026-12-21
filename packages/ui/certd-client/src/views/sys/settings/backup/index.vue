@@ -371,7 +371,6 @@
                 <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseType')">{{ databaseTypeLabel }}</a-descriptions-item>
                 <a-descriptions-item :label="t('certd.sys.settings.dbBackup.createdAt')">{{ formatTime(manifest?.created_at) }}</a-descriptions-item>
                 <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdVersion')">{{ manifest?.certd_version || "-" }}</a-descriptions-item>
-                <a-descriptions-item :label="t('certd.sys.settings.dbBackup.certdCommit')">{{ manifest?.certd_commit || "-" }}</a-descriptions-item>
                 <a-descriptions-item :label="t('certd.sys.settings.dbBackup.backupSource')">{{ backupSourceLabel }}</a-descriptions-item>
                 <a-descriptions-item :label="t('certd.sys.settings.dbBackup.encryption')">{{ encryptionLabel }}</a-descriptions-item>
                 <a-descriptions-item :label="t('certd.sys.settings.dbBackup.databaseFile')">{{ restorePreview.databaseFile || "-" }}</a-descriptions-item>

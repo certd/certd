@@ -342,7 +342,6 @@ export default {
     databaseType: "数据库类型",
     createdAt: "备份时间",
     certdVersion: "Certd版本",
-    certdCommit: "备份程序提交号",
     backupSource: "备份来源",
     sourcePipeline: "定时备份",
     sourceManual: "手动备份",

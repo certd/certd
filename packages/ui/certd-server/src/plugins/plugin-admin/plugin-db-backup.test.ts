@@ -519,18 +519,7 @@ INSERT INTO e2e_sample VALUES (1, 'restore-ok');
     const plugin = await loadRealBackupPlugin({ type: "sqlite", database: dbPath });
     configureLocalBackup(plugin);
     plugin.withUpload = false;
-    const originalCommit = process.env.CERTD_GIT_COMMIT;
-    const testCommit = "0123456789abcdef0123456789abcdef01234567";
-    process.env.CERTD_GIT_COMMIT = testCommit;
-    try {
-      await plugin.execute();
-    } finally {
-      if (originalCommit === undefined) {
-        delete process.env.CERTD_GIT_COMMIT;
-      } else {
-        process.env.CERTD_GIT_COMMIT = originalCommit;
-      }
-    }
+    await plugin.execute();
 
     const files = await fs.promises.readdir(plugin.backupDir);
     assert.equal(files.length, 1);
@@ -539,7 +528,6 @@ INSERT INTO e2e_sample VALUES (1, 'restore-ok');
     const manifest = await verifyBackupZip(zipPath);
     assert.equal(manifest.database_type, "sqlite");
     assert.equal(manifest.backup_source, "pipeline");
-    assert.equal(manifest.certd_commit, "0123456789abcdef0123456789abcdef01234567");
     assert.ok(manifest.database_summary?.database_version?.startsWith("3."));
     assert.equal(manifest.database_summary?.admin_mode, "enterprise");
     assert.equal(manifest.database_summary?.user_count, 3);

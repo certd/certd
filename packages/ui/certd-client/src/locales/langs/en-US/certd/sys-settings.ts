@@ -348,7 +348,6 @@ export default {
     databaseType: "Database Type",
     createdAt: "Backup Time",
     certdVersion: "Certd Version",
-    certdCommit: "Backup Program Commit",
     backupSource: "Backup Source",
     sourcePipeline: "Scheduled Backup",
     sourceManual: "Manual Backup",

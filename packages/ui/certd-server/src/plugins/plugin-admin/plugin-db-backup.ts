@@ -14,7 +14,6 @@ import {
   detectLocalBackupEncryption,
   encryptBackupArchive,
   formatDatabaseBackupSummary,
-  getBackupProgramCommit,
   getDbBackupFileKind,
   hashFile,
   verifyBackupRsaKeyPair,
@@ -299,7 +298,6 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
     this.logger.info(`开始备份数据库，当前数据库类型：${dbConfig.type}`);
     const dbKind = getDbBackupFileKind(dbConfig.type);
     const certdVersion = getCertdVersion();
-    const certdCommit = getBackupProgramCommit();
     const versionLabel = certdVersion && certdVersion !== "unknown" ? `v${certdVersion.replace(/^v/i, "")}` : "vunknown";
     const now = dayjs();
     const dateLabel = now.format("YYYYMMDD");
@@ -355,7 +353,6 @@ export class DBBackupPlugin extends AbstractPlusTaskPlugin {
           zipPassword: zipPassword || undefined,
           databaseSummary,
           certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
-          certdCommit,
           backupSource: "pipeline",
           signManifest: manifest => signer.signManifest(manifest),
           logger: this.logger,
