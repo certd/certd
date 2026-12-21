@@ -21,7 +21,7 @@ describe("CertController project ownership", () => {
           return { cert: { crt: "certificate" } };
         },
       } as any;
-      controller.isAdmin = async () => true;
+      controller.isAdmin = () => true;
 
       await assert.rejects(() => controller[route](42));
       assert.equal(certificateRead, false);

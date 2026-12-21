@@ -7,7 +7,6 @@ import { statusUtil } from "/@/views/certd/pipeline/pipeline/utils/util.status";
 import { sysPipelineApi } from "./api";
 import { useSettingStore } from "/@/store/settings";
 import { useI18n } from "/@/locales";
-import createCrudOptionsUser from "/@/views/sys/authority/user/crud";
 import { useFormDialog } from "/@/use/use-dialog";
 
 export default function ({ crudExpose, context }: CreateCrudOptionsProps): CreateCrudOptionsRet {

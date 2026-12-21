@@ -16,6 +16,7 @@ import { AuditService } from "../sys/enterprise/service/audit-service.js";
 import { ProjectService } from "../sys/enterprise/service/project-service.js";
 import { LocalCaService } from "../local-ca/service/local-ca-service.js";
 import { AcmeServerService } from "../acme-server/service/acme-server-service.js";
+import { DbBackupSettingService } from "../db/db-backup-setting-service.js";
 
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
@@ -62,6 +63,9 @@ export class AutoCron {
   @Inject()
   acmeServerService: AcmeServerService;
 
+  @Inject()
+  dbBackupSettingService: DbBackupSettingService;
+
   async init() {
     logger.info("加载定时trigger开始");
     await this.pipelineService.onStartup(this.immediateTriggerOnce, this.onlyAdminUser);
@@ -78,6 +82,7 @@ export class AutoCron {
     this.registerLocalCaCrlRefreshCron();
     this.registerAcmeCleanupCron();
     this.registerLocalCaExportCleanupCron();
+    await this.dbBackupSettingService.reloadBackupSchedule();
 
     // await this.registerAuditCleanCron();
   }
