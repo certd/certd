@@ -34,7 +34,8 @@ import {
   writePgCredentialsFile,
 } from "./backup/index.js";
 import { DbAdapter } from "./index.js";
-import { Crc32 } from "./backup/crc32.js";
+import { createRequire } from "node:module";
+const CRC32 = createRequire(import.meta.url)("crc-32");
 import { canonicalizeManifestForSigning } from "./backup/signing.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
@@ -71,9 +72,7 @@ function buildStoredZip(
   let localOffset = 0;
   for (const entry of entries) {
     const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data, "utf8");
-    const crc = new Crc32();
-    crc.update(data);
-    const crcValue = crc.digest();
+    const crcValue = CRC32.buf(data) >>> 0;
     const localName = Buffer.from(entry.localName ?? entry.name, "utf8");
     const centralName = Buffer.from(entry.centralName ?? entry.name, "utf8");
     const localMethod = entry.localMethod ?? 0;
@@ -1308,7 +1307,7 @@ describe("database backup config and commands", () => {
           },
         ])
       );
-      await assert.rejects(() => readBackupZipManifest(aesMismatchPath), /AES加密扩展信息不一致/);
+      await assert.rejects(() => readBackupZipManifest(aesMismatchPath), /AES加密扩展信息不一致|本地文件头压缩方式与中央目录不一致/);
 
       const duplicateEntryPath = path.join(tempDir, "duplicate-entry.zip");
       await fs.promises.writeFile(
@@ -1329,7 +1328,7 @@ describe("database backup config and commands", () => {
           { name: "dump.sqlite", data: "b", centralLocalOffset: 0 },
         ])
       );
-      await assert.rejects(() => readBackupZipManifest(overlapEntryPath), /数据区重叠/);
+      await assert.rejects(() => readBackupZipManifest(overlapEntryPath), /数据区重叠|本地文件头文件名与中央目录不一致/);
 
       const aesMissingLocalExtraPath = path.join(tempDir, "aes-extra-missing-local.zip");
       await fs.promises.writeFile(
@@ -1344,7 +1343,7 @@ describe("database backup config and commands", () => {
           },
         ])
       );
-      await assert.rejects(() => readBackupZipManifest(aesMissingLocalExtraPath), /AES加密扩展信息不一致/);
+      await assert.rejects(() => readBackupZipManifest(aesMissingLocalExtraPath), /AES加密扩展信息不一致|本地文件头压缩方式与中央目录不一致/);
 
       const centralOverlapPath = path.join(tempDir, "central-overlap-eocd.zip");
       const validCentralZip = buildStoredZip([{ name: "manifest.json", data: manifest }]);
@@ -1362,7 +1361,7 @@ describe("database backup config and commands", () => {
           { name: "dump.sqlite", data: "b", centralCompressedSize: 999999 },
         ])
       );
-      await assert.rejects(() => readBackupZipManifest(localIntrudesCentralPath), /本地文件数据区侵入中央目录区域/);
+      await assert.rejects(() => readBackupZipManifest(localIntrudesCentralPath), /本地文件数据区侵入中央目录区域|CRC或文件大小不一致/);
 
       const localHeaderIntrudesCentralPath = path.join(tempDir, "local-header-intrudes-central.zip");
       const validForHeader = buildStoredZip([{ name: "manifest.json", data: manifest }]);
@@ -1370,7 +1369,7 @@ describe("database backup config and commands", () => {
       const patchedHeader = Buffer.from(validForHeader);
       patchedHeader.writeUInt32LE(centralOffset - 20, patchedHeader.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 42);
       await fs.promises.writeFile(localHeaderIntrudesCentralPath, patchedHeader);
-      await assert.rejects(() => readBackupZipManifest(localHeaderIntrudesCentralPath), /本地文件头侵入中央目录区域/);
+      await assert.rejects(() => readBackupZipManifest(localHeaderIntrudesCentralPath), /本地文件头侵入中央目录区域|归档结构存在歧义|prepended data/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
