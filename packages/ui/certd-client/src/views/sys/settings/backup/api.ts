@@ -53,6 +53,30 @@ export type DbBackupRunResult = {
   summary?: any;
 };
 
+export type DbBackupSchedule = {
+  cron: string;
+  filePrefix: string;
+  withUpload: boolean;
+  backupKey: string;
+  hasBackupPassword: boolean;
+  pgDumpPath: string;
+  retainDays: number;
+  maxBackupCount: number;
+};
+
+export type DbBackupScheduleSaveRequest = {
+  cron: string;
+  filePrefix: string;
+  withUpload: boolean;
+  backupPassword?: string;
+  clearBackupPassword?: boolean;
+  backupKey?: string;
+  pgDumpPath?: string;
+  retainDays: number;
+  maxBackupCount: number;
+  verifyToken: string;
+};
+
 export type DbBackupCredential = {
   dir?: string;
   filename: string;
@@ -234,6 +258,24 @@ export async function DownloadDbBackupFile(data: { dir?: string; filename: strin
     data,
     responseType: "blob",
     timeout: 30 * 60 * 1000,
+    showErrorNotify: false,
+  });
+}
+
+export async function GetDbBackupSchedule(): Promise<DbBackupSchedule> {
+  return await request({
+    url: `${apiPrefix}/schedule/get`,
+    method: "post",
+    data: {},
+    showErrorNotify: false,
+  });
+}
+
+export async function SaveDbBackupSchedule(data: DbBackupScheduleSaveRequest): Promise<DbBackupSchedule> {
+  return await request({
+    url: `${apiPrefix}/schedule/save`,
+    method: "post",
+    data,
     showErrorNotify: false,
   });
 }

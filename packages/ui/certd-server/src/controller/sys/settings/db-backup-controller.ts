@@ -163,6 +163,29 @@ export class SysDbBackupController extends BaseController {
     return this.ok(res);
   }
 
+  @Post("/schedule/get", { description: "sys:settings:view", summary: "查询定时数据库备份设置" })
+  async getSchedule() {
+    return this.ok(await this.service.getBackupSchedule());
+  }
+
+  @Post("/schedule/save", { description: "sys:settings:edit", summary: "保存定时数据库备份设置" })
+  async saveSchedule(@Body(ALL) body: any) {
+    this.assertStepUp(body?.verifyToken, "修改定时数据库备份设置");
+    const res = await this.service.saveBackupSchedule({
+      cron: body?.cron,
+      filePrefix: body?.filePrefix,
+      withUpload: body?.withUpload,
+      backupPassword: body?.backupPassword,
+      clearBackupPassword: body?.clearBackupPassword === true,
+      backupKey: body?.backupKey,
+      pgDumpPath: body?.pgDumpPath,
+      retainDays: body?.retainDays,
+      maxBackupCount: body?.maxBackupCount,
+    });
+    await this.auditLog({ content: `修改定时数据库备份设置（cron:${res.cron || "关闭"}，加密:${res.backupKey ? "RSA公钥" : res.hasBackupPassword ? "ZIP密码" : "无"}）` });
+    return this.ok(res);
+  }
+
   @Post("/signingKey/get", { description: "sys:settings:view", summary: "查询数据库备份签名公钥" })
   async getSigningKeys() {
     return this.ok(await this.service.getSigningKeys());

@@ -34,6 +34,14 @@ describe("SysDbBackupController 恢复2FA校验", () => {
         calls.push({ method: "saveBackupDir", dir });
         return { dir, resolvedDir: dir };
       },
+      async getBackupSchedule() {
+        calls.push({ method: "getBackupSchedule" });
+        return { cron: "0 0 3 * * *", filePrefix: "Certd_db_backup", withUpload: true, backupKey: "", hasBackupPassword: true, pgDumpPath: "", retainDays: 0, maxBackupCount: 0 };
+      },
+      async saveBackupSchedule(req: any) {
+        calls.push({ method: "saveBackupSchedule", req });
+        return { cron: req.cron, filePrefix: req.filePrefix, withUpload: req.withUpload, backupKey: req.backupKey || "", hasBackupPassword: Boolean(req.backupPassword), pgDumpPath: req.pgDumpPath || "", retainDays: req.retainDays || 0, maxBackupCount: req.maxBackupCount || 0 };
+      },
       async previewBackup(req: any) {
         return { needCredential: false, encryption: "plain", manifest: { format_version: 1, database_type: "sqlite", created_at: "", files: [] }, databaseFile: "dump.sqlite" };
       },
@@ -322,6 +330,34 @@ describe("SysDbBackupController 恢复2FA校验", () => {
     assert.equal(keys.data.local.keyId, "local-key");
     assert.equal(calls.length, 4);
   });
+  it("定时备份配置接口要求2FA并记录审计", async () => {
+    const { controller, calls } = createController();
+    const audit: any[] = [];
+    controller.auditLog = async (bean: any) => audit.push(bean);
+    const info = await controller.getSchedule();
+    assert.equal(info.data.cron, "0 0 3 * * *");
+    await assert.rejects(() => controller.saveSchedule({ cron: "0 0 3 * * *", backupPassword: "secret" }), /请重新完成 2FA/);
+    assert.equal(calls.filter(item => item.method === "saveBackupSchedule").length, 0);
+
+    issueToken("schedule-token", 7);
+    const saved = await controller.saveSchedule({
+      cron: "0 0 3 * * *",
+      filePrefix: "Scheduled",
+      withUpload: true,
+      backupPassword: "secret",
+      retainDays: 7,
+      maxBackupCount: 3,
+      verifyToken: "schedule-token",
+    });
+    assert.equal(saved.data.cron, "0 0 3 * * *");
+    assert.equal(saved.data.filePrefix, "Scheduled");
+    const call = calls.find(item => item.method === "saveBackupSchedule");
+    assert.equal(call.req.backupPassword, "secret");
+    assert.equal(call.req.retainDays, 7);
+    assert.equal(call.req.maxBackupCount, 3);
+    assert.match(audit[0].content, /修改定时数据库备份设置/);
+  });
+
   it("删除备份文件接口要求2FA并记录审计", async () => {
     const { controller, calls } = createController();
     const audit: any[] = [];

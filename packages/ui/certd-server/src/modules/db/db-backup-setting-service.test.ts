@@ -13,6 +13,7 @@ import {
   buildBackupSigningKeyFromPrivate,
   canonicalizeManifestForSigning,
   createBackupArchive,
+  generateBackupRsaKeyPair,
   checkBackupInstanceIdentity,
   listLocalBackupFiles,
   restoreDatabaseFromBackup,
@@ -923,5 +924,133 @@ describe("DbBackupSettingService 恢复严重故障保护", () => {
       leaveRestoreMaintenance();
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("DbBackupSettingService 系统定时备份", () => {
+  function createScheduleService() {
+    const setting: any = {
+      backupDir: "certd_backup",
+      scheduleCron: "",
+      scheduleFilePrefix: "Certd_db_backup",
+      scheduleWithUpload: true,
+      scheduleBackupKey: "",
+      schedulePasswordEncrypted: "",
+      schedulePgDumpPath: "",
+      scheduleRetainDays: 0,
+      scheduleMaxBackupCount: 0,
+    };
+    const savedSettings: any[] = [];
+    const cronTasks = new Map<string, any>();
+    const removeCalls: string[] = [];
+    const service = new DbBackupSettingService();
+    service.sysSettingsService = {
+      async getSetting() {
+        return setting;
+      },
+      async saveSetting(bean: any) {
+        Object.assign(setting, bean);
+        savedSettings.push(JSON.parse(JSON.stringify(bean)));
+      },
+    } as any;
+    (service as any).cron = {
+      remove(name: string) {
+        removeCalls.push(name);
+        cronTasks.delete(name);
+      },
+      register(req: any) {
+        cronTasks.set(req.name, req);
+      },
+    };
+    const encryptService = new EncryptService();
+    encryptService.encryptor = new Encryptor(Buffer.alloc(32, 2).toString("base64"));
+    service.encryptService = encryptService;
+    return { service, setting, savedSettings, cronTasks, removeCalls };
+  }
+
+  it("保存定时任务时加密密码、注册Cron，并支持关闭与清空密码", async () => {
+    const { service, setting, cronTasks, removeCalls } = createScheduleService();
+    const saved = await service.saveBackupSchedule({
+      cron: "0 0 3 * * *",
+      filePrefix: "Certd_db_backup",
+      withUpload: false,
+      backupPassword: "schedule-secret",
+      retainDays: 7,
+      maxBackupCount: 3,
+      pgDumpPath: "/usr/bin/pg_dump",
+    });
+    assert.equal(saved.cron, "0 0 3 * * *");
+    assert.equal(saved.filePrefix, "Certd_db_backup");
+    assert.equal(saved.withUpload, false);
+    assert.equal(saved.hasBackupPassword, true);
+    assert.equal(saved.retainDays, 7);
+    assert.equal(saved.maxBackupCount, 3);
+    assert.notEqual(setting.schedulePasswordEncrypted, "schedule-secret");
+    assert.equal(setting.schedulePasswordEncrypted.includes("schedule-secret"), false);
+    assert.equal(cronTasks.get("databaseBackup")?.cron, "0 0 3 * * *");
+    assert.equal(typeof cronTasks.get("databaseBackup")?.job, "function");
+
+    let runCount = 0;
+    (service as any).runScheduledBackup = async () => {
+      runCount++;
+      return { filename: "scheduled.zip", encryption: "password" };
+    };
+    await cronTasks.get("databaseBackup").job();
+    assert.equal(runCount, 1);
+
+    const disabled = await service.saveBackupSchedule({
+      cron: "",
+      filePrefix: "Certd_db_backup",
+      withUpload: true,
+      clearBackupPassword: true,
+    });
+    assert.equal(disabled.cron, "");
+    assert.equal(disabled.hasBackupPassword, false);
+    assert.equal(setting.schedulePasswordEncrypted, "");
+    assert.equal(cronTasks.has("databaseBackup"), false);
+    assert.ok(removeCalls.includes("databaseBackup"));
+  });
+
+  it("校验定时任务Cron、加密配置和保留数量", async () => {
+    const { service } = createScheduleService();
+    await assert.rejects(
+      () => service.saveBackupSchedule({ cron: "invalid cron", backupPassword: "password" }),
+      /Cron表达式无效/
+    );
+    await assert.rejects(
+      () => service.saveBackupSchedule({ cron: "0 0 3 * * *" }),
+      /定时备份必须配置ZIP密码或RSA公钥加密/
+    );
+    await assert.rejects(
+      () => service.saveBackupSchedule({ cron: "0 0 3 * * *", backupKey: "not-a-key" }),
+      /RSA公钥|公钥/
+    );
+    await assert.rejects(
+      () => service.saveBackupSchedule({ cron: "0 0 3 * * *", backupPassword: "password", maxBackupCount: -1 }),
+      /最多保留备份数量必须是非负整数/
+    );
+
+    const keyPair = await generateBackupRsaKeyPair(2048);
+    const saved = await service.saveBackupSchedule({
+      cron: "* * 3 * * *",
+      backupKey: keyPair.publicKey,
+      filePrefix: "MyBackup",
+      withUpload: true,
+    });
+    assert.equal(saved.cron, "0 0 3 * * *");
+    assert.equal(saved.backupKey, keyPair.publicKey.trim());
+  });
+
+  it("读取和重载定时备份配置", async () => {
+    const { service, setting, cronTasks } = createScheduleService();
+    setting.scheduleCron = "0 30 4 * * *";
+    setting.scheduleFilePrefix = "ReloadBackup";
+    setting.schedulePasswordEncrypted = "encrypted";
+    const info = await service.getBackupSchedule();
+    assert.equal(info.cron, "0 30 4 * * *");
+    assert.equal(info.filePrefix, "ReloadBackup");
+    assert.equal(info.hasBackupPassword, true);
+    await service.reloadBackupSchedule();
+    assert.equal(cronTasks.get("databaseBackup")?.cron, "0 30 4 * * *");
   });
 });

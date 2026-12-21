@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import parser from "cron-parser";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { cache, logger } from "@certd/basic";
 import { BaseSettings, EncryptService, SysSettingsService } from "@certd/lib-server";
 import { DbAdapter } from "./index.js";
+import { Cron } from "../cron/cron.js";
 import { enterRestoreMaintenance, leaveRestoreMaintenance, restoreMaintenance } from "./backup/maintenance.js";
 import {
   DEFAULT_BACKUP_DIR,
@@ -15,6 +17,9 @@ import {
   detectPgDumpAvailable,
   inferBackupSourceFromFilename,
   listLocalBackupFiles,
+  loadBackupPublicKey,
+  normalizeBackupFilePrefix,
+  normalizeRetainDays,
   previewBackupArchive,
   readBackupZipManifest,
   resolveBackupFile,
@@ -28,6 +33,14 @@ export class DbBackupSetting extends BaseSettings {
   static __key__ = "sys.db.backup";
   static __title__ = "数据库备份设置";
   backupDir = DEFAULT_BACKUP_DIR;
+  scheduleCron = "";
+  scheduleFilePrefix = DEFAULT_FILE_PREFIX;
+  scheduleWithUpload = true;
+  scheduleBackupKey = "";
+  schedulePasswordEncrypted = "";
+  schedulePgDumpPath = "";
+  scheduleRetainDays = 0;
+  scheduleMaxBackupCount = 0;
 }
 
 const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
@@ -55,6 +68,18 @@ export type DbBackupRestoreRequest = DbBackupPreviewRequest & {
   acceptInstanceMismatchRisk?: boolean;
 };
 
+export type DbBackupScheduleRequest = {
+  cron?: string;
+  filePrefix?: string;
+  withUpload?: boolean;
+  backupPassword?: string;
+  clearBackupPassword?: boolean;
+  backupKey?: string;
+  pgDumpPath?: string;
+  retainDays?: number;
+  maxBackupCount?: number;
+};
+
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
 export class DbBackupSettingService {
@@ -69,6 +94,9 @@ export class DbBackupSettingService {
 
   @Inject()
   encryptService: EncryptService;
+
+  @Inject()
+  cron: Cron;
 
   @Config("staticFile")
   staticFileConfig: any;
@@ -102,6 +130,182 @@ export class DbBackupSettingService {
       await this.sysSettingsService.saveSetting(setting);
     }
     return { dir: normalizedDir, resolvedDir };
+  }
+
+  private async ensureEncryptorReady() {
+    if (!this.encryptService.encryptor) {
+      await this.encryptService.doInit();
+    }
+  }
+
+  private normalizeScheduleCron(value?: string) {
+    let cron = String(value ?? "").trim();
+    if (!cron) {
+      return "";
+    }
+    if (cron.startsWith("* * ")) {
+      cron = "0 0 " + cron.substring(4);
+    } else if (cron.startsWith("* ")) {
+      cron = "0 " + cron.substring(2);
+    }
+    try {
+      parser.parseExpression(cron);
+    } catch (e) {
+      throw new Error("定时备份Cron表达式无效");
+    }
+    return cron;
+  }
+
+  private normalizeScheduleMaxBackupCount(value: any) {
+    if (value == null || value === "") {
+      return 0;
+    }
+    const count = Number(value);
+    if (!Number.isInteger(count) || count < 0) {
+      throw new Error("最多保留备份数量必须是非负整数");
+    }
+    return count;
+  }
+
+  async getBackupSchedule() {
+    const setting = await this.getDbBackupSetting();
+    return {
+      cron: setting.scheduleCron || "",
+      filePrefix: setting.scheduleFilePrefix || DEFAULT_FILE_PREFIX,
+      withUpload: setting.scheduleWithUpload !== false,
+      backupKey: setting.scheduleBackupKey || "",
+      hasBackupPassword: Boolean(setting.schedulePasswordEncrypted),
+      pgDumpPath: setting.schedulePgDumpPath || "",
+      retainDays: Number(setting.scheduleRetainDays || 0),
+      maxBackupCount: Number(setting.scheduleMaxBackupCount || 0),
+    };
+  }
+
+  async saveBackupSchedule(req: DbBackupScheduleRequest) {
+    const setting = await this.getDbBackupSetting();
+    const cron = this.normalizeScheduleCron(req.cron);
+    const filePrefix = normalizeBackupFilePrefix(req.filePrefix);
+    const retainDays = normalizeRetainDays(req.retainDays);
+    const maxBackupCount = this.normalizeScheduleMaxBackupCount(req.maxBackupCount);
+    const backupKey = String(req.backupKey || "").trim();
+    if (backupKey) {
+      loadBackupPublicKey(backupKey);
+    }
+    if (req.clearBackupPassword === true) {
+      setting.schedulePasswordEncrypted = "";
+    }
+    const newPassword = String(req.backupPassword || "");
+    if (newPassword) {
+      await this.ensureEncryptorReady();
+      setting.schedulePasswordEncrypted = this.encryptService.encrypt(newPassword);
+    }
+    if (cron && !backupKey && !setting.schedulePasswordEncrypted) {
+      throw new Error("定时备份必须配置ZIP密码或RSA公钥加密");
+    }
+    setting.scheduleCron = cron;
+    setting.scheduleFilePrefix = filePrefix;
+    setting.scheduleWithUpload = req.withUpload !== false;
+    setting.scheduleBackupKey = backupKey;
+    setting.schedulePgDumpPath = String(req.pgDumpPath || "").trim();
+    setting.scheduleRetainDays = retainDays;
+    setting.scheduleMaxBackupCount = maxBackupCount;
+    if (this.sysSettingsService) {
+      await this.sysSettingsService.saveSetting(setting);
+    }
+    this.applyBackupSchedule(setting);
+    return await this.getBackupSchedule();
+  }
+
+  applyBackupSchedule(setting: DbBackupSetting) {
+    if (!this.cron) {
+      return;
+    }
+    const name = "databaseBackup";
+    this.cron.remove(name);
+    const cron = String(setting.scheduleCron || "").trim();
+    if (!cron) {
+      return;
+    }
+    this.cron.register({
+      name,
+      cron,
+      job: async () => {
+        logger.info("[db-backup] 开始执行系统定时数据库备份");
+        const res = await this.runScheduledBackup();
+        logger.info(`[db-backup] 系统定时数据库备份完成：${res.filename}（加密:${res.encryption}）`);
+      },
+    });
+  }
+
+  async reloadBackupSchedule() {
+    const setting = await this.getDbBackupSetting();
+    this.applyBackupSchedule(setting);
+  }
+
+  private async pruneScheduledBackupFiles(backupDir: string, filePrefix: string, maxBackupCount: number) {
+    if (maxBackupCount <= 0) {
+      return;
+    }
+    const token = `${filePrefix}_pipeline_`;
+    const entries = await fs.promises.readdir(backupDir, { withFileTypes: true });
+    const candidates: Array<{ file: string; filePath: string; mtimeMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      const name = entry.name;
+      const isBackupFile = name.endsWith(".dump") || name.endsWith(".zip") || name.endsWith(".zip.enc");
+      if (!name.startsWith(token) || !isBackupFile) {
+        continue;
+      }
+      const filePath = path.join(backupDir, name);
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (stat.isFile()) {
+          candidates.push({ file: name, filePath, mtimeMs: stat.mtimeMs });
+        }
+      } catch (e) {
+        // ignore disappeared files
+      }
+    }
+    if (candidates.length <= maxBackupCount) {
+      return;
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of candidates.slice(maxBackupCount)) {
+      await fs.promises.unlink(item.filePath).catch(e => logger.warn(`[db-backup] 删除超过保留数量的定时备份失败：${item.filePath}，${e?.message || e}`));
+      logger.info(`[db-backup] 删除超过保留数量的定时备份：${item.filePath}`);
+    }
+  }
+
+  async runScheduledBackup() {
+    const setting = await this.getDbBackupSetting();
+    const config = this.getDbBackupConfig();
+    const backupDir = await this.resolveConfiguredBackupDir();
+    let backupPassword = "";
+    if (setting.schedulePasswordEncrypted) {
+      await this.ensureEncryptorReady();
+      backupPassword = this.encryptService.decrypt(setting.schedulePasswordEncrypted);
+    }
+    const filePrefix = normalizeBackupFilePrefix(setting.scheduleFilePrefix);
+    const retainDays = normalizeRetainDays(setting.scheduleRetainDays);
+    const maxBackupCount = this.normalizeScheduleMaxBackupCount(setting.scheduleMaxBackupCount);
+    const result = await runLocalDatabaseBackup({
+      config,
+      backupDir,
+      filePrefix,
+      withUpload: setting.scheduleWithUpload !== false,
+      backupPassword: backupPassword || undefined,
+      backupKey: setting.scheduleBackupKey || undefined,
+      retainDays,
+      pgDumpPath: setting.schedulePgDumpPath || undefined,
+      allowMysqlEngineCheckFailure: false,
+      backupSource: "pipeline",
+      signManifest: manifest => this.signingService.signManifest(manifest),
+      logger,
+    });
+    await this.pruneScheduledBackupFiles(backupDir, filePrefix, maxBackupCount);
+    return result;
   }
 
   private async resolveConfiguredBackupDir() {
