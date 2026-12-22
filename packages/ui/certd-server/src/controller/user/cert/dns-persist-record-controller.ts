@@ -77,14 +77,15 @@ export class DnsPersistRecordController extends CrudController<DnsPersistRecordS
   }
 
   @Post("/check", { description: Constants.per.authOnly, summary: "校验DNS持久验证记录" })
-  async check(@Body(ALL) body: { hostRecord: string; recordValue: string }) {
-    return this.ok(await this.service.checkRecord(body));
+  async check(@Body(ALL) body: { hostRecord: string; recordValue: string; wildcard?: boolean }) {
+    const result = await this.service.checkRecord(body);
+    return this.ok(result.recordName != null);
   }
 
   @Post("/verify", { description: Constants.per.authOnly, summary: "验证DNS持久验证记录" })
-  async verify(@Body(ALL) body: { id: number }) {
+  async verify(@Body(ALL) body: { id: number; wildcard?: boolean }) {
     await this.checkOwner(this.getService(), body.id, "write");
-    return this.ok(await this.service.verify(body.id));
+    return this.ok(await this.service.verify(body.id, body.wildcard === true));
   }
 
   @Post("/triggerVerify", { description: Constants.per.authOnly, summary: "后台验证DNS持久验证记录" })

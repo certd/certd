@@ -1,5 +1,6 @@
 import assert from "assert";
-import { getDnsPersistIssuer } from "@certd/acme-client";
+import dnsSdk from "node:dns";
+import { getDnsPersistIssuer, setWalkFromAuthoritative } from "@certd/acme-client";
 import { buildDnsPersistRecordValue, DnsPersistRecordService } from "./dns-persist-record-service.js";
 
 describe("DnsPersistRecordService", () => {
@@ -336,7 +337,7 @@ describe("DnsPersistRecordService", () => {
         savedStatuses.push(saved.status);
       },
     };
-    (service as any).checkRecord = async () => true;
+    (service as any).checkRecord = async () => ({ recordName: "_validation-persist.example.com", coversSubdomains: true, rejectReasons: [] });
 
     const triggered = await service.triggerVerify(91);
 
@@ -347,5 +348,148 @@ describe("DnsPersistRecordService", () => {
 
     assert.deepEqual(savedStatuses, ["validating", "valid"]);
     assert.equal(saved.status, "valid");
+  });
+
+  describe("getByDomain parent record reuse", () => {
+    const parentRecord = {
+      id: 1,
+      domain: "example.com",
+      mainDomain: "example.com",
+      caType: "google",
+      acmeAccountAccessId: 12,
+      userId: 1,
+      hostRecord: "_validation-persist",
+      recordValue: "pki.goog; accounturi=https://pki.goog/acct/1; policy=wildcard",
+      policy: "wildcard",
+      status: "valid",
+      disabled: false,
+    };
+
+    function createService(records: any[]) {
+      const service = new DnsPersistRecordService();
+      const added: string[] = [];
+      const matches = (record: any, where: any) => {
+        return Object.entries(where).every(([key, value]: [string, any]) => {
+          const inValues = value?._value;
+          return Array.isArray(inValues) ? inValues.includes(record[key]) : record[key] === value;
+        });
+      };
+      (service as any).repository = {
+        async findOne(options: any) {
+          return records.find(record => matches(record, options.where)) || null;
+        },
+        async find(options: any) {
+          return records.filter(record => matches(record, options.where));
+        },
+      };
+      (service as any).getAcmeAccount = async () => {
+        return { accessId: 12, caType: "google", account: { accountUri: "https://pki.goog/acct/1", issuer: "pki.goog" } };
+      };
+      (service as any).add = async (param: any) => {
+        added.push(param.domain);
+        return { ...param, id: 99, status: "pending" };
+      };
+      (service as any).tryAutoCreateDnsTxt = async () => {};
+      return { service, added };
+    }
+
+    const request = { acmeAccountAccessId: 12, userId: 1, createOnNotFound: true };
+
+    it("reuses the valid parent record for subdomains and deeper wildcards", async () => {
+      for (const domain of ["www.example.com", "a.b.example.com", "*.b.example.com"]) {
+        const { service, added } = createService([parentRecord]);
+        const record = await service.getByDomain({ ...request, domain });
+        assert.equal(record.id, 1);
+        assert.deepEqual(added, []);
+      }
+    });
+
+    it("prefers the nearest valid parent record", async () => {
+      const nearest = { ...parentRecord, id: 2, domain: "b.example.com", hostRecord: "_validation-persist.b" };
+      const { service } = createService([parentRecord, nearest]);
+      const record = await service.getByDomain({ ...request, domain: "a.b.example.com" });
+      assert.equal(record.id, 2);
+    });
+
+    it("prefers a valid parent over an unverified same-level record", async () => {
+      const pending = { ...parentRecord, id: 3, domain: "www.example.com", status: "pending" };
+      const { service } = createService([parentRecord, pending]);
+      const record = await service.getByDomain({ ...request, domain: "www.example.com" });
+      assert.equal(record.id, 1);
+    });
+
+    it("accepts a verified non-wildcard record only when no wildcard certificate is requested", async () => {
+      const fqdnOnly = { ...parentRecord, id: 4, domain: "www.example.com", policy: null };
+      const { service } = createService([fqdnOnly]);
+      let upgraded = false;
+      (service as any).upgradeToWildcardRecord = async () => {
+        upgraded = true;
+      };
+      (service as any).buildRecordByAcmeAccount = async () => ({});
+
+      const record = await service.getByDomain({ ...request, domain: "www.example.com", wildcard: false });
+      assert.equal(record.id, 4);
+      assert.equal(upgraded, false);
+
+      await service.getByDomain({ ...request, domain: "www.example.com", wildcard: true });
+      assert.equal(upgraded, true);
+    });
+
+    it("creates a same-level record when no parent record is usable", async () => {
+      const unusable = [{ status: "pending" }, { policy: null }, { disabled: true }, { acmeAccountAccessId: 13 }, { userId: 2 }];
+      for (const override of unusable) {
+        const { service, added } = createService([{ ...parentRecord, ...override }]);
+        const record = await service.getByDomain({ ...request, domain: "www.example.com" });
+        assert.equal(record.id, 99);
+        assert.deepEqual(added, ["www.example.com"]);
+      }
+    });
+  });
+
+  it("verifies user-created TXT by scope and saves the observed policy", async () => {
+    const dns: any = dnsSdk.promises;
+    const originResolveTxt = dns.resolveTxt;
+    const originResolveCname = dns.resolveCname;
+    let txt = "";
+    dns.resolveTxt = async (name: string) => (name === "_validation-persist.example.com" ? [[txt]] : []);
+    dns.resolveCname = async () => [];
+    setWalkFromAuthoritative(false);
+
+    let saved: any = {
+      id: 92,
+      domain: "example.com",
+      mainDomain: "example.com",
+      hostRecord: "_validation-persist",
+      recordValue: "pki.goog; accounturi=https://pki.goog/acct/1; policy=wildcard",
+      policy: "wildcard",
+      status: "pending",
+    };
+    const service = new DnsPersistRecordService();
+    (service as any).repository = {
+      async findOne() {
+        return saved;
+      },
+      async save(param: any) {
+        saved = { ...saved, ...param };
+      },
+    };
+
+    try {
+      txt = "pki.goog;AccountURI=https://pki.goog/acct/1";
+      assert.equal(await service.verify(92, true), false);
+      assert.equal(saved.status, "failed");
+
+      assert.equal(await service.verify(92), true);
+      assert.equal(saved.status, "valid");
+      assert.equal(saved.policy, null);
+
+      txt = "pki.goog; policy=wildcard; accounturi=https://pki.goog/acct/1";
+      assert.equal(await service.verify(92, true), true);
+      assert.equal(saved.policy, "wildcard");
+    } finally {
+      setWalkFromAuthoritative(true);
+      dns.resolveTxt = originResolveTxt;
+      dns.resolveCname = originResolveCname;
+    }
   });
 });

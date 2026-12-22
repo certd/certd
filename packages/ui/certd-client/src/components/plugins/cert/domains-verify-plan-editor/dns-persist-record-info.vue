@@ -116,8 +116,14 @@ async function doVerify() {
   }
   loading.value = true;
   try {
-    const ok = await Verify(dnsPersistRecord.value.id);
-    notification[ok ? "success" : "error"]({ message: ok ? "校验成功" : "未找到匹配的TXT记录，请稍后重试" });
+    const ok = await Verify(dnsPersistRecord.value.id, props.wildcard);
+    if (ok) {
+      notification.success({ message: "校验成功" });
+    } else if (props.wildcard) {
+      notification.error({ message: "未找到匹配的TXT记录，申请泛域名证书时记录必须带 policy=wildcard，请检查后重试" });
+    } else {
+      notification.error({ message: "未找到匹配的TXT记录，请稍后重试" });
+    }
     await loadRecord();
   } finally {
     loading.value = false;
