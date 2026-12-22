@@ -10,14 +10,17 @@ import {
   DEFAULT_BACKUP_DIR,
   DEFAULT_FILE_PREFIX,
   DbBackupSigningService,
-  assertBackupZipManifestEntry,
+  assertBackupArchiveEntry,
   checkBackupInstanceIdentity,
+  detectBackupEncryption,
   detectPgDumpAvailable,
   inferBackupSourceFromFilename,
   isStandardBackupFileName,
   listLocalBackupFiles,
+  loadBackupPublicKey,
   normalizeBackupFilePrefix,
   normalizeRetainDays,
+  readBackupArchiveManifest,
   readBackupZipManifest,
   restoreDatabaseFromBackup,
   runLocalDatabaseBackup,
@@ -32,6 +35,8 @@ export class DbBackupSetting extends BaseSettings {
   scheduleCron = "";
   scheduleFilePrefix = DEFAULT_FILE_PREFIX;
   scheduleWithUpload = true;
+  scheduleBackupKey = "";
+  schedulePasswordEncrypted = "";
   schedulePgDumpPath = "";
   scheduleRetainDays = 0;
   scheduleMaxBackupCount = 0;
@@ -41,17 +46,25 @@ export type DbBackupRunRequest = {
   dir?: string;
   filePrefix?: string;
   withUpload?: boolean;
+  backupPassword?: string;
+  backupKey?: string;
   pgDumpPath?: string;
 };
 
 export type DbBackupPreviewRequest = {
   dir?: string;
   filename: string;
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
 };
 
 export type DbBackupRestoreRequest = {
   dir?: string;
   filename: string;
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
@@ -61,6 +74,9 @@ export type DbBackupScheduleRequest = {
   cron?: string;
   filePrefix?: string;
   withUpload?: boolean;
+  backupPassword?: string;
+  clearBackupPassword?: boolean;
+  backupKey?: string;
   pgDumpPath?: string;
   retainDays?: number;
   maxBackupCount?: number;
@@ -91,6 +107,12 @@ export class DbBackupSettingService {
 
   getDbBackupConfig() {
     return this.dbAdapter.getBackupConfig();
+  }
+
+  private async ensureEncryptorReady() {
+    if (!this.encryptService.encryptor) {
+      await this.encryptService.doInit();
+    }
   }
 
   async getDbBackupSetting(): Promise<DbBackupSetting> {
@@ -245,18 +267,29 @@ export class DbBackupSettingService {
     return "trusted";
   }
 
-  private async inspectFileInfo(filePath: string, filename: string, localKeyId?: string | null, trustedPublicKeys?: string[]) {
+  private async inspectFileInfo(
+    filePath: string,
+    filename: string,
+    encryption: "none" | "password" | "key" | "unknown",
+    localKeyId?: string | null,
+    trustedPublicKeys?: string[]
+  ) {
     let backupSource = inferBackupSourceFromFilename(filename);
+    if (encryption === "password" || encryption === "key") {
+      return { signatureSource: "encrypted" as const, backupSource };
+    }
     let signatureSource: "local" | "trusted" | "unknown" = "unknown";
-    try {
-      const manifest = await readBackupZipManifest(filePath);
-      if (manifest?.backup_source) {
-        backupSource = manifest.backup_source;
+    if (encryption === "none") {
+      try {
+        const manifest = await readBackupZipManifest(filePath);
+        if (manifest?.backup_source) {
+          backupSource = manifest.backup_source;
+        }
+        const signature = verifyBackupManifestSignature(manifest, trustedPublicKeys || []);
+        signatureSource = this.getSignatureSource(signature, localKeyId);
+      } catch (e) {
+        signatureSource = "unknown";
       }
-      const signature = verifyBackupManifestSignature(manifest, trustedPublicKeys || []);
-      signatureSource = this.getSignatureSource(signature, localKeyId);
-    } catch (e) {
-      signatureSource = "unknown";
     }
     return { signatureSource, backupSource };
   }
@@ -269,7 +302,7 @@ export class DbBackupSettingService {
     const files = [];
     for (const file of listed.files) {
       const filePath = path.join(listed.dir, file.name);
-      const info = await this.inspectFileInfo(filePath, file.name, localKeyId, trustedPublicKeys);
+      const info = await this.inspectFileInfo(filePath, file.name, file.encryption, localKeyId, trustedPublicKeys);
       files.push({ ...file, source: info.signatureSource, backupSource: info.backupSource });
     }
     return { ...listed, files };
@@ -283,6 +316,8 @@ export class DbBackupSettingService {
       backupDir,
       filePrefix: req.filePrefix,
       withUpload: req.withUpload,
+      backupPassword: req.backupPassword,
+      backupKey: req.backupKey,
       retainDays: 0,
       pgDumpPath: req.pgDumpPath,
       allowMysqlEngineCheckFailure: false,
@@ -301,7 +336,27 @@ export class DbBackupSettingService {
   async previewBackup(req: DbBackupPreviewRequest) {
     const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await this.resolveBackupFile(backupDir, req.filename);
-    const manifest = await readBackupZipManifest(file.filePath);
+    const encryption = await detectBackupEncryption(file.filePath);
+    if (encryption === "unknown") {
+      throw new Error("备份文件格式无效或不是支持的备份归档");
+    }
+    if (encryption === "password" && !req.password) {
+      return {
+        needCredential: true,
+        encryption: "password" as const,
+      };
+    }
+    if (encryption === "key" && !req.privateKey) {
+      return {
+        needCredential: true,
+        encryption: "key" as const,
+      };
+    }
+    const manifest = await readBackupArchiveManifest(file.filePath, {
+      password: req.password,
+      privateKey: req.privateKey,
+      privateKeyPassphrase: req.privateKeyPassphrase,
+    });
     const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
     const internalSigningKey = await this.signingService.loadExistingSigningKey();
     const signature = verifyBackupManifestSignature(manifest, trustedSigningPublicKeys);
@@ -309,8 +364,10 @@ export class DbBackupSettingService {
       current: internalSigningKey ? { instanceId: internalSigningKey.instanceId, keyId: internalSigningKey.keyId } : null,
       signature: manifest.signature,
     });
+    const encryptionType = encryption === "none" ? "plain" : encryption;
     return {
       needCredential: false,
+      encryption: encryptionType as "plain" | "password" | "key",
       manifest,
       databaseFile: this.resolveDatabaseFile(manifest),
       filenameModified: !isStandardBackupFileName(file.filename),
@@ -353,6 +410,9 @@ export class DbBackupSettingService {
       result = await restoreDatabaseFromBackup({
         filePath: file.filePath,
         config,
+        password: req.password,
+        privateKey: req.privateKey,
+        privateKeyPassphrase: req.privateKeyPassphrase,
         pgDumpPath: req.pgDumpPath,
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
@@ -452,7 +512,7 @@ export class DbBackupSettingService {
   async deleteBackupFile(req: { dir?: string; filename: string }) {
     const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await this.resolveBackupFile(backupDir, req.filename);
-    await assertBackupZipManifestEntry(file.filePath);
+    await assertBackupArchiveEntry(file.filePath);
     await fs.promises.unlink(file.filePath);
     logger.info(`[db-backup] 已删除备份文件：${file.filePath}`);
     return { filename: file.filename };
@@ -520,12 +580,36 @@ export class DbBackupSettingService {
     return count;
   }
 
+  private async resolveSchedulePassword(setting: DbBackupSetting) {
+    if (!setting.schedulePasswordEncrypted) {
+      return "";
+    }
+    try {
+      await this.ensureEncryptorReady();
+      return this.encryptService.decrypt(setting.schedulePasswordEncrypted);
+    } catch (e) {
+      logger.error("[db-backup] 定时备份密码解密失败（BACKUP_SCHEDULE_PASSWORD_DECRYPT_FAILED），请检查系统加密密钥是否变化并重新设置定时备份ZIP密码");
+      throw new Error("定时备份密码无法解密，请检查系统加密密钥是否变化，并在系统设置-备份与恢复中重新设置定时备份ZIP密码");
+    }
+  }
+
   async getBackupSchedule() {
     const setting = await this.getDbBackupSetting();
+    let backupPasswordInvalid = false;
+    if (setting.schedulePasswordEncrypted) {
+      try {
+        await this.resolveSchedulePassword(setting);
+      } catch (e) {
+        backupPasswordInvalid = true;
+      }
+    }
     return {
       cron: setting.scheduleCron || "",
       filePrefix: setting.scheduleFilePrefix || DEFAULT_FILE_PREFIX,
       withUpload: setting.scheduleWithUpload !== false,
+      backupKey: setting.scheduleBackupKey || "",
+      hasBackupPassword: Boolean(setting.schedulePasswordEncrypted),
+      backupPasswordInvalid,
       pgDumpPath: setting.schedulePgDumpPath || "",
       retainDays: Number(setting.scheduleRetainDays || 0),
       maxBackupCount: Number(setting.scheduleMaxBackupCount || 0),
@@ -534,12 +618,31 @@ export class DbBackupSettingService {
 
   async saveBackupSchedule(req: DbBackupScheduleRequest) {
     const setting = await this.getDbBackupSetting();
-    setting.scheduleCron = this.normalizeScheduleCron(req.cron);
-    setting.scheduleFilePrefix = normalizeBackupFilePrefix(req.filePrefix);
+    const cron = this.normalizeScheduleCron(req.cron);
+    const filePrefix = normalizeBackupFilePrefix(req.filePrefix);
+    const pgDumpPath = String(req.pgDumpPath || "").trim();
+    const retainDays = normalizeRetainDays(req.retainDays);
+    const maxBackupCount = this.normalizeScheduleMaxBackupCount(req.maxBackupCount);
+    const backupKey = String(req.backupKey || "").trim();
+    if (backupKey) {
+      loadBackupPublicKey(backupKey);
+    }
+    let schedulePasswordEncrypted = setting.schedulePasswordEncrypted;
+    const newPassword = String(req.backupPassword || "");
+    if (req.clearBackupPassword === true) {
+      schedulePasswordEncrypted = "";
+    } else if (newPassword) {
+      await this.ensureEncryptorReady();
+      schedulePasswordEncrypted = this.encryptService.encrypt(newPassword);
+    }
+    setting.scheduleCron = cron;
+    setting.scheduleFilePrefix = filePrefix;
     setting.scheduleWithUpload = req.withUpload !== false;
-    setting.schedulePgDumpPath = String(req.pgDumpPath || "").trim();
-    setting.scheduleRetainDays = normalizeRetainDays(req.retainDays);
-    setting.scheduleMaxBackupCount = this.normalizeScheduleMaxBackupCount(req.maxBackupCount);
+    setting.scheduleBackupKey = backupKey;
+    setting.schedulePasswordEncrypted = schedulePasswordEncrypted;
+    setting.schedulePgDumpPath = pgDumpPath;
+    setting.scheduleRetainDays = retainDays;
+    setting.scheduleMaxBackupCount = maxBackupCount;
     if (this.sysSettingsService) {
       await this.sysSettingsService.saveSetting(setting);
     }
@@ -584,7 +687,7 @@ export class DbBackupSettingService {
       if (!entry.isFile()) {
         continue;
       }
-      const isBackupFile = entry.name.endsWith(".dump") || entry.name.endsWith(".zip");
+      const isBackupFile = entry.name.endsWith(".dump") || entry.name.endsWith(".zip") || entry.name.endsWith(".zip.enc");
       if (!entry.name.startsWith(token) || !isBackupFile) {
         continue;
       }
@@ -615,11 +718,14 @@ export class DbBackupSettingService {
     const filePrefix = normalizeBackupFilePrefix(setting.scheduleFilePrefix);
     const retainDays = normalizeRetainDays(setting.scheduleRetainDays);
     const maxBackupCount = this.normalizeScheduleMaxBackupCount(setting.scheduleMaxBackupCount);
+    const backupPassword = await this.resolveSchedulePassword(setting);
     const result = await runLocalDatabaseBackup({
       config,
       backupDir,
       filePrefix,
       withUpload: setting.scheduleWithUpload !== false,
+      backupPassword: backupPassword || undefined,
+      backupKey: setting.scheduleBackupKey || undefined,
       retainDays,
       pgDumpPath: setting.schedulePgDumpPath || undefined,
       allowMysqlEngineCheckFailure: false,

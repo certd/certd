@@ -98,3 +98,94 @@ describe("SysDbBackupController 恢复数据库", () => {
     await assert.rejects(() => controller.restore({ filename: "backup.zip", verifyToken }), /2FA/);
   });
 });
+
+describe("SysDbBackupController 加密参数透传", () => {
+  it("备份、预览、定时设置和恢复接口透传加密参数且审计不包含密码或私钥", async () => {
+    const { controller, calls } = createController();
+    const audits: string[] = [];
+    controller.auditLog = async (entry: any) => {
+      audits.push(String(entry?.content || ""));
+    };
+    const password = "zip-secret-password";
+    const backupKey = "-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----";
+    const privateKey = "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----";
+    const privateKeyPassphrase = "private-key-passphrase";
+
+    const runBody: any = { dir: "/tmp/backups", filePrefix: "enc", withUpload: false, backupPassword: password, backupKey };
+    await controller.run(runBody);
+    assert.deepEqual(calls.runBackup[0], {
+      dir: "/tmp/backups",
+      filePrefix: "enc",
+      withUpload: false,
+      pgDumpPath: undefined,
+      backupPassword: password,
+      backupKey,
+    });
+    assert.equal(runBody.backupPassword, undefined);
+
+    const previewBody: any = { dir: "/tmp/backups", filename: "enc.zip", password, privateKey, privateKeyPassphrase };
+    await controller.preview(previewBody);
+    assert.deepEqual(calls.previewBackup[0], {
+      dir: "/tmp/backups",
+      filename: "enc.zip",
+      password,
+      privateKey,
+      privateKeyPassphrase,
+    });
+    assert.equal(previewBody.password, undefined);
+    assert.equal(previewBody.privateKey, undefined);
+    assert.equal(previewBody.privateKeyPassphrase, undefined);
+
+    const scheduleToken = token("valid-schedule-enc-token", 7);
+    await controller.saveSchedule({
+      cron: "0 0 3 * * *",
+      filePrefix: "enc",
+      withUpload: false,
+      backupPassword: password,
+      clearBackupPassword: true,
+      backupKey,
+      verifyToken: scheduleToken,
+    });
+    assert.deepEqual(calls.saveBackupSchedule[0], {
+      cron: "0 0 3 * * *",
+      filePrefix: "enc",
+      withUpload: false,
+      pgDumpPath: undefined,
+      retainDays: undefined,
+      maxBackupCount: undefined,
+      backupPassword: password,
+      clearBackupPassword: true,
+      backupKey,
+    });
+
+    const restoreToken = token("valid-restore-enc-token", 7);
+    const restoreBody: any = {
+      dir: "/tmp/backups",
+      filename: "enc.zip",
+      password,
+      privateKey,
+      privateKeyPassphrase,
+      overwriteUploads: false,
+      acceptInstanceMismatchRisk: false,
+      verifyToken: restoreToken,
+    };
+    await controller.restore(restoreBody);
+    assert.deepEqual(calls.restoreBackup[0], {
+      dir: "/tmp/backups",
+      filename: "enc.zip",
+      pgDumpPath: undefined,
+      overwriteUploads: false,
+      acceptInstanceMismatchRisk: false,
+      password,
+      privateKey,
+      privateKeyPassphrase,
+    });
+    assert.equal(restoreBody.password, undefined);
+    assert.equal(restoreBody.privateKey, undefined);
+    assert.equal(restoreBody.privateKeyPassphrase, undefined);
+    const auditText = audits.join("\n");
+    assert.equal(auditText.includes(password), false);
+    assert.equal(auditText.includes(privateKeyPassphrase), false);
+    assert.equal(auditText.includes("BEGIN PRIVATE KEY"), false);
+  });
+});

@@ -12,6 +12,9 @@ import { createBackupManifestSignature, type BackupSigningKey, type BackupManife
 
 export type BackupSource = "pipeline" | "manual" | "prerestore";
 
+export type BackupEncryption = "none" | "password" | "key";
+export type BackupEncryptionInfo = BackupEncryption | "unknown";
+
 export function normalizeBackupSource(source?: BackupSource | null): BackupSource {
   if (source === "pipeline" || source === "manual" || source === "prerestore") {
     return source;
@@ -42,7 +45,7 @@ export function buildBackupBaseName(opts: {
 
 export function isStandardBackupFileName(filename: string) {
   const lower = String(filename || "").toLowerCase();
-  return lower.endsWith(".zip");
+  return lower.endsWith(".zip") || lower.endsWith(".zip.enc");
 }
 
 export type BackupManifestFile = {
@@ -71,6 +74,316 @@ export type BackupManifest = {
   files: BackupManifestFile[];
   signature?: BackupManifestSignature;
 };
+
+const KEY_ARCHIVE_MAGIC = Buffer.from("CDBKKEY1", "ascii");
+const KEY_FORMAT_VERSION = 1;
+const KEY_CIPHER_AES_256_GCM = 1;
+const KEY_ALG_RSA_OAEP_SHA256 = 1;
+const KEY_HEADER_FIXED_LENGTH = 28;
+const KEY_IV_LENGTH = 12;
+const KEY_TAG_LENGTH = 16;
+const KEY_MAX_WRAPPED_KEY_LENGTH = 16 * 1024;
+const KEY_MIN_RSA_MODULUS_LENGTH = 2048;
+const KEY_MAX_OVERHEAD_BYTES = KEY_HEADER_FIXED_LENGTH + KEY_MAX_WRAPPED_KEY_LENGTH + KEY_TAG_LENGTH;
+
+type ParsedKeyArchiveHeader = {
+  wrappedKeyLength: number;
+  iv: Buffer;
+  headerLength: number;
+  cipherEnd: number;
+};
+
+function buildKeyArchiveHeader(wrappedKeyLength: number, iv: Buffer) {
+  const header = Buffer.alloc(KEY_HEADER_FIXED_LENGTH);
+  KEY_ARCHIVE_MAGIC.copy(header, 0);
+  header.writeUInt8(KEY_FORMAT_VERSION, 8);
+  header.writeUInt8(KEY_CIPHER_AES_256_GCM, 9);
+  header.writeUInt8(KEY_ALG_RSA_OAEP_SHA256, 10);
+  header.writeUInt8(0, 11);
+  header.writeUInt32BE(wrappedKeyLength, 12);
+  iv.copy(header, 16);
+  return header;
+}
+
+function parseKeyArchiveHeader(header: Buffer, fileSize: number): ParsedKeyArchiveHeader {
+  if (!header.subarray(0, KEY_ARCHIVE_MAGIC.length).equals(KEY_ARCHIVE_MAGIC)) {
+    throw new Error("加密备份文件格式无效");
+  }
+  if (header.readUInt8(8) !== KEY_FORMAT_VERSION || header.readUInt8(9) !== KEY_CIPHER_AES_256_GCM || header.readUInt8(10) !== KEY_ALG_RSA_OAEP_SHA256) {
+    throw new Error("不支持的加密备份文件版本或算法");
+  }
+  const wrappedKeyLength = header.readUInt32BE(12);
+  if (wrappedKeyLength <= 0 || wrappedKeyLength > KEY_MAX_WRAPPED_KEY_LENGTH) {
+    throw new Error("加密备份文件密钥头长度无效");
+  }
+  const headerLength = KEY_HEADER_FIXED_LENGTH + wrappedKeyLength;
+  if (fileSize < headerLength + KEY_TAG_LENGTH) {
+    throw new Error("加密备份文件不完整或已损坏");
+  }
+  return {
+    wrappedKeyLength,
+    iv: Buffer.from(header.subarray(16, 16 + KEY_IV_LENGTH)),
+    headerLength,
+    cipherEnd: fileSize - KEY_TAG_LENGTH,
+  };
+}
+
+function normalizePemInput(value: string, label: string) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) {
+    throw new Error(`${label}不能为空`);
+  }
+  return trimmed;
+}
+
+export function loadBackupPublicKey(publicKey: string): crypto.KeyObject {
+  const pem = normalizePemInput(publicKey, "RSA公钥");
+  if (pem.includes("PRIVATE KEY")) {
+    throw new Error("只能提供公钥，不能使用私钥作为公钥");
+  }
+  let key: crypto.KeyObject;
+  try {
+    if (pem.includes("-----BEGIN CERTIFICATE-----")) {
+      key = new crypto.X509Certificate(pem).publicKey;
+    } else {
+      key = crypto.createPublicKey(pem);
+    }
+  } catch (e) {
+    throw new Error("RSA公钥格式无效，请提供PEM格式RSA公钥或证书");
+  }
+  if (key.asymmetricKeyType !== "rsa") {
+    throw new Error("备份加密公钥仅支持RSA");
+  }
+  const modulusLength = Number(key.asymmetricKeyDetails?.modulusLength || 0);
+  if (modulusLength < KEY_MIN_RSA_MODULUS_LENGTH) {
+    throw new Error(`RSA公钥长度不足：至少需要${KEY_MIN_RSA_MODULUS_LENGTH}位`);
+  }
+  return key;
+}
+
+export function loadBackupPrivateKey(privateKey: string, passphrase?: string): crypto.KeyObject {
+  const pem = normalizePemInput(privateKey, "RSA私钥");
+  if (pem.includes("PUBLIC KEY")) {
+    throw new Error("只能提供私钥，不能使用公钥作为私钥");
+  }
+  let key: crypto.KeyObject;
+  try {
+    key = crypto.createPrivateKey({ key: pem, passphrase });
+  } catch (e) {
+    throw new Error("RSA私钥格式无效、口令错误或私钥文件无法读取");
+  }
+  if (key.asymmetricKeyType !== "rsa") {
+    throw new Error("备份解密私钥仅支持RSA");
+  }
+  const modulusLength = Number(key.asymmetricKeyDetails?.modulusLength || 0);
+  if (modulusLength < KEY_MIN_RSA_MODULUS_LENGTH) {
+    throw new Error(`RSA私钥长度不足：至少需要${KEY_MIN_RSA_MODULUS_LENGTH}位`);
+  }
+  return key;
+}
+
+async function writeAll(handle: fs.promises.FileHandle, buffer: Buffer) {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const result = await handle.write(buffer, offset, buffer.length - offset, null);
+    if (result.bytesWritten <= 0) {
+      throw new Error("写入备份文件失败");
+    }
+    offset += result.bytesWritten;
+  }
+}
+
+export async function encryptBackupFile(opts: {
+  inputPath: string;
+  outputPath: string;
+  publicKey: string;
+  limits?: Partial<BackupZipLimits>;
+}): Promise<{ size: number; sha256: string }> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  const inputStat = await fs.promises.stat(opts.inputPath);
+  if (!inputStat.isFile()) {
+    throw new Error("待加密备份文件不存在或不是普通文件");
+  }
+  if (inputStat.size > limits.maxArchiveBytes) {
+    throw new Error(`备份文件大小超过限制（${inputStat.size} > ${limits.maxArchiveBytes} 字节）`);
+  }
+  const publicKey = loadBackupPublicKey(opts.publicKey);
+  const aesKey = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(KEY_IV_LENGTH);
+  let wrappedKey: Buffer;
+  try {
+    wrappedKey = crypto.publicEncrypt(
+      { key: publicKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+      aesKey
+    );
+  } catch (e) {
+    throw new Error("RSA公钥加密失败，请检查公钥是否正确");
+  }
+  if (wrappedKey.length <= 0 || wrappedKey.length > KEY_MAX_WRAPPED_KEY_LENGTH) {
+    throw new Error("RSA公钥加密结果长度无效");
+  }
+  // 密钥加密文件布局：固定头 + RSA包装密钥 + AES-GCM密文 + 16字节认证标签
+  const header = buildKeyArchiveHeader(wrappedKey.length, iv);
+
+  const outputHandle = await fs.promises.open(opts.outputPath, "wx", 0o600);
+  try {
+    await writeAll(outputHandle, header);
+    await writeAll(outputHandle, wrappedKey);
+    const cipher = crypto.createCipheriv("aes-256-gcm", aesKey, iv, { authTagLength: KEY_TAG_LENGTH });
+    cipher.setAAD(Buffer.concat([header, wrappedKey]));
+    const source = fs.createReadStream(opts.inputPath);
+    for await (const chunk of source) {
+      const encrypted = cipher.update(chunk as Buffer);
+      if (encrypted.length > 0) {
+        await writeAll(outputHandle, encrypted);
+      }
+    }
+    const finalBlock = cipher.final();
+    if (finalBlock.length > 0) {
+      await writeAll(outputHandle, finalBlock);
+    }
+    await writeAll(outputHandle, cipher.getAuthTag());
+    await outputHandle.chmod(0o600);
+    await outputHandle.close();
+  } catch (e) {
+    await outputHandle.close().catch(() => undefined);
+    await fs.promises.rm(opts.outputPath, { force: true }).catch(() => undefined);
+    throw e;
+  }
+  return await hashFile(opts.outputPath);
+}
+
+async function readExact(handle: fs.promises.FileHandle, length: number, position: number) {
+  const buffer = Buffer.alloc(length);
+  let offset = 0;
+  while (offset < length) {
+    const result = await handle.read(buffer, offset, length - offset, position + offset);
+    if (result.bytesRead <= 0) {
+      throw new Error("备份文件不完整或已损坏");
+    }
+    offset += result.bytesRead;
+  }
+  return buffer;
+}
+
+export async function decryptBackupFile(opts: {
+  inputPath: string;
+  outputPath: string;
+  privateKey: string;
+  passphrase?: string;
+  limits?: Partial<BackupZipLimits>;
+}): Promise<void> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  const maxEncryptedBytes = limits.maxArchiveBytes + KEY_MAX_OVERHEAD_BYTES;
+  const maxDecryptedBytes = limits.maxArchiveBytes;
+  const privateKey = loadBackupPrivateKey(opts.privateKey, opts.passphrase);
+  const handle = await fs.promises.open(opts.inputPath, "r");
+  let headerLen = 0;
+  let wrappedKey: Buffer;
+  let iv: Buffer;
+  let authTag: Buffer;
+  let headerAad: Buffer;
+  let cipherEnd = 0;
+  try {
+    const stat = await handle.stat();
+    if (stat.size > maxEncryptedBytes) {
+      throw new Error(`加密备份文件大小超过限制（${stat.size} > ${maxEncryptedBytes} 字节）`);
+    }
+    if (stat.size < KEY_HEADER_FIXED_LENGTH + KEY_TAG_LENGTH) {
+      throw new Error("加密备份文件不完整或已损坏");
+    }
+    const fixedHeader = await readExact(handle, KEY_HEADER_FIXED_LENGTH, 0);
+    const headerInfo = parseKeyArchiveHeader(fixedHeader, stat.size);
+    headerLen = headerInfo.headerLength;
+    iv = headerInfo.iv;
+    wrappedKey = await readExact(handle, headerInfo.wrappedKeyLength, KEY_HEADER_FIXED_LENGTH);
+    headerAad = Buffer.concat([fixedHeader, wrappedKey]);
+    cipherEnd = headerInfo.cipherEnd;
+    authTag = await readExact(handle, KEY_TAG_LENGTH, cipherEnd);
+    const decryptedBytes = cipherEnd - headerLen;
+    if (decryptedBytes > maxDecryptedBytes) {
+      throw new Error(`解密后的备份文件大小超过限制（${decryptedBytes} > ${maxDecryptedBytes} 字节）`);
+    }
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  let aesKey: Buffer;
+  try {
+    aesKey = crypto.privateDecrypt(
+      { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+      wrappedKey
+    );
+  } catch (e) {
+    throw new Error("备份文件解密失败：私钥不匹配或口令错误");
+  }
+  if (aesKey.length !== 32) {
+    throw new Error("备份文件解密失败：密钥长度无效");
+  }
+  const outputHandle = await fs.promises.open(opts.outputPath, "wx", 0o600);
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", aesKey, iv, { authTagLength: KEY_TAG_LENGTH });
+    decipher.setAAD(headerAad);
+    decipher.setAuthTag(authTag);
+    let writtenBytes = 0;
+    if (cipherEnd > headerLen) {
+      const source = fs.createReadStream(opts.inputPath, { start: headerLen, end: cipherEnd - 1 });
+      for await (const chunk of source) {
+        const decrypted = decipher.update(chunk as Buffer);
+        writtenBytes += decrypted.length;
+        if (writtenBytes > maxDecryptedBytes) {
+          throw new Error(`解密后的备份文件大小超过限制（> ${maxDecryptedBytes} 字节）`);
+        }
+        if (decrypted.length > 0) {
+          await writeAll(outputHandle, decrypted);
+        }
+      }
+    }
+    const finalBlock = decipher.final();
+    writtenBytes += finalBlock.length;
+    if (writtenBytes > maxDecryptedBytes) {
+      throw new Error(`解密后的备份文件大小超过限制（> ${maxDecryptedBytes} 字节）`);
+    }
+    if (finalBlock.length > 0) {
+      await writeAll(outputHandle, finalBlock);
+    }
+    await outputHandle.chmod(0o600);
+    await outputHandle.close();
+  } catch (e) {
+    await outputHandle.close().catch(() => undefined);
+    await fs.promises.rm(opts.outputPath, { force: true }).catch(() => undefined);
+    throw new Error("备份文件解密失败：私钥不匹配、口令错误或文件已损坏");
+  }
+}
+
+export async function inspectBackupZipEncryption(zipPath: string, opts: { limits?: Partial<BackupZipLimits> } = {}): Promise<"plain" | "password"> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  const opened = await openZip(zipPath, limits);
+  try {
+    const encrypted = opened.entries.some(entry => !entry.directory && entry.encrypted);
+    return encrypted ? "password" : "plain";
+  } finally {
+    await opened.close();
+  }
+}
+
+export async function detectBackupEncryption(filePath: string): Promise<BackupEncryptionInfo> {
+  try {
+    const handle = await fs.promises.open(filePath, "r");
+    try {
+      const magic = Buffer.alloc(KEY_ARCHIVE_MAGIC.length);
+      const result = await handle.read(magic, 0, magic.length, 0);
+      if (result.bytesRead === magic.length && magic.equals(KEY_ARCHIVE_MAGIC)) {
+        return "key";
+      }
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+    const zipEncryption = await inspectBackupZipEncryption(filePath);
+    return zipEncryption === "password" ? "password" : "none";
+  } catch (e) {
+    return "unknown";
+  }
+}
 
 type UploadFileEntry = {
   fullPath: string;
@@ -189,6 +502,7 @@ async function createArchiveInSnapshotDir(opts: {
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
   backupSource?: BackupSource | null;
+  zipPassword?: string;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
   logger: ILogger;
@@ -253,11 +567,18 @@ async function createArchiveInSnapshotDir(opts: {
     content: manifestBuffer,
     size: manifestBuffer.length,
   });
+  const zipPassword = String(opts.zipPassword || "");
   const outputStream = fs.createWriteStream(outputZipPath, { flags: "wx", mode: 0o600 });
-  const zipWriter = new ZipWriter(Writable.toWeb(outputStream), {
+  const zipWriterOptions: any = {
     useWebWorkers: false,
     bufferedWrite: false,
-  });
+  };
+  if (zipPassword) {
+    zipWriterOptions.password = zipPassword;
+    zipWriterOptions.encryptionStrength = 3;
+    zipWriterOptions.zipCrypto = false;
+  }
+  const zipWriter = new ZipWriter(Writable.toWeb(outputStream), zipWriterOptions);
   try {
     for (const entry of zipEntries) {
       let reader: any;
@@ -281,7 +602,7 @@ async function createArchiveInSnapshotDir(opts: {
     throw e;
   }
 
-  const verifiedManifest = await verifyBackupZip(outputZipPath);
+  const verifiedManifest = await verifyBackupZip(outputZipPath, { password: zipPassword || undefined });
   if (JSON.stringify(verifiedManifest) !== JSON.stringify(manifest)) {
     throw new Error("备份ZIP归档校验失败：manifest与归档内容不一致");
   }
@@ -308,6 +629,7 @@ export async function createBackupArchive(opts: {
   databaseSummary?: DatabaseBackupSummary | null;
   certdVersion?: string;
   backupSource?: BackupSource | null;
+  zipPassword?: string;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
   logger: ILogger;
@@ -473,6 +795,18 @@ function translateZipError(error: unknown, entryName?: string): Error {
   if (message === "Unsafe filename") {
     return new Error(`不安全的ZIP条目路径：${err?.filename || ""}${label}`);
   }
+  if (message === "Invalid password") {
+    return new Error(`备份ZIP密码错误或认证失败${label}`);
+  }
+  if (message === "Invalid authentication code") {
+    return new Error(`备份ZIP认证码校验失败：密码错误或文件已篡改${label}`);
+  }
+  if (message === "File contains encrypted entry") {
+    return new Error("备份ZIP已使用密码加密，请提供ZIP密码");
+  }
+  if (message === "Encryption method not supported" || message === "Compression method not supported") {
+    return new Error(`备份ZIP使用了不支持的加密或压缩格式${label}：${message}`);
+  }
   if (message === "Invalid CRC32") {
     return new Error(`备份ZIP条目CRC校验失败${label}`);
   }
@@ -558,11 +892,23 @@ function validateZipEntries(entries: Entry[], limits: BackupZipLimits): FileEntr
     throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
   }
   for (const entry of fileEntries) {
-    if (entry.encrypted) {
-      throw new Error("当前系统备份不支持加密备份文件");
-    }
+    validateSupportedEncryption(entry);
   }
   return fileEntries;
+}
+
+function validateSupportedEncryption(entry: FileEntry) {
+  if (!entry.encrypted) {
+    return;
+  }
+  if (entry.zipCrypto || !entry.extraFieldAES) {
+    throw new Error(`备份ZIP使用了不支持的加密格式（${entry.filename}）`);
+  }
+  const aes = entry.extraFieldAES;
+  const vendor = Buffer.from(aes.data.subarray(2, 4)).toString("ascii");
+  if (aes.vendorVersion !== 2 || aes.strength !== 3 || vendor !== "AE") {
+    throw new Error(`备份ZIP本地文件头与中央目录的AES加密扩展信息不一致或加密参数无效（仅支持WinZip AES-256 AE-2）：${entry.filename}`);
+  }
 }
 
 function assertEntryWithinLimits(entry: FileEntry, limits: BackupZipLimits) {
@@ -574,23 +920,15 @@ function assertEntryWithinLimits(entry: FileEntry, limits: BackupZipLimits) {
   }
 }
 
-async function writeAll(handle: fs.promises.FileHandle, buffer: Buffer) {
-  let offset = 0;
-  while (offset < buffer.length) {
-    const result = await handle.write(buffer, offset, buffer.length - offset, null);
-    if (result.bytesWritten <= 0) {
-      throw new Error("写入备份ZIP解压文件失败");
-    }
-    offset += result.bytesWritten;
-  }
-}
-
 async function processEntry(
   entry: FileEntry,
-  opts: { maxBytes?: number; outputPath?: string; limits: BackupZipLimits; deadline: number }
+  opts: { password?: string; maxBytes?: number; outputPath?: string; limits: BackupZipLimits; deadline: number }
 ): Promise<{ size: number; sha256: string; data?: Buffer }> {
   const { limits, deadline } = opts;
   assertEntryWithinLimits(entry, limits);
+  if (entry.encrypted && !opts.password) {
+    throw new Error("备份ZIP已使用密码加密，请提供ZIP密码");
+  }
   if (Date.now() > deadline) {
     throw new Error(`备份ZIP处理超时（${entry.filename}）`);
   }
@@ -628,12 +966,14 @@ async function processEntry(
   });
   try {
     await entry.getData(sink, {
+      password: opts.password,
       useWebWorkers: false,
       strictness: "strict",
       checkAmbiguity: true,
       checkLocalDirectory: true,
       checkLocalFilename: true,
       checkCrc32: true,
+      checkAuthenticationCode: true,
       checkOverlappingEntry: true,
     });
     if (size !== entry.uncompressedSize) {
@@ -645,6 +985,9 @@ async function processEntry(
       data: opts.maxBytes !== undefined ? Buffer.concat(collected) : undefined,
     };
   } catch (e) {
+    if (outputHandle) {
+      await fs.promises.rm(opts.outputPath as string, { force: true }).catch(() => undefined);
+    }
     throw translateZipError(e, entry.filename);
   } finally {
     if (outputHandle) {
@@ -653,7 +996,7 @@ async function processEntry(
   }
 }
 
-async function checkMetadataAndOverlaps(entries: FileEntry[], opts: { skipEntry?: FileEntry; deadline: number }) {
+async function checkMetadataAndOverlaps(entries: FileEntry[], opts: { password?: string; skipEntry?: FileEntry; deadline: number }) {
   for (const entry of entries) {
     if (entry === opts.skipEntry) {
       continue;
@@ -663,6 +1006,7 @@ async function checkMetadataAndOverlaps(entries: FileEntry[], opts: { skipEntry?
     }
     try {
       await entry.getData(new WritableStream<Uint8Array>(), {
+        password: opts.password || "metadata-only",
         useWebWorkers: false,
         strictness: "strict",
         checkAmbiguity: true,
@@ -688,9 +1032,41 @@ function validateManifestStructure(manifest: any) {
   }
 }
 
+export async function readBackupArchiveManifest(
+  filePath: string,
+  opts: { password?: string; privateKey?: string; privateKeyPassphrase?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
+): Promise<any> {
+  const encryption = await detectBackupEncryption(filePath);
+  if (encryption === "unknown") {
+    throw new Error("备份文件格式无效或不是支持的备份归档");
+  }
+  if (encryption === "none") {
+    return await readBackupZipManifest(filePath, { limits: opts.limits, timeoutMs: opts.timeoutMs });
+  }
+  if (encryption === "password") {
+    if (!opts.password) {
+      throw new Error("备份ZIP已使用密码加密，请提供ZIP密码");
+    }
+    return await readBackupZipManifest(filePath, { password: opts.password, limits: opts.limits, timeoutMs: opts.timeoutMs });
+  }
+  if (!opts.privateKey) {
+    throw new Error("备份文件已使用RSA公钥加密，请提供对应私钥");
+  }
+  return await withTempDir("certd_backup_decrypt_", async tempDir => {
+    const zipPath = path.join(tempDir, "decrypted_backup.zip");
+    await decryptBackupFile({
+      inputPath: filePath,
+      outputPath: zipPath,
+      privateKey: opts.privateKey as string,
+      passphrase: opts.privateKeyPassphrase,
+    });
+    return await readBackupZipManifest(zipPath, { limits: opts.limits, timeoutMs: opts.timeoutMs });
+  });
+}
+
 export async function readBackupZipManifest(
   zipPath: string,
-  opts: { limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
+  opts: { password?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
 ): Promise<any> {
   const limits = resolveBackupZipLimits(opts.limits);
   const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
@@ -701,7 +1077,7 @@ export async function readBackupZipManifest(
     if (manifests.length !== 1) {
       throw new Error("备份ZIP必须且只能包含一个manifest.json");
     }
-    const manifestResult = await processEntry(manifests[0], { maxBytes: 1024 * 1024, limits, deadline });
+    const manifestResult = await processEntry(manifests[0], { password: opts.password, maxBytes: 1024 * 1024, limits, deadline });
     let manifest: any;
     try {
       manifest = JSON.parse((manifestResult.data as Buffer).toString("utf8"));
@@ -709,14 +1085,17 @@ export async function readBackupZipManifest(
       throw new Error("备份ZIP中的manifest.json格式损坏");
     }
     validateManifestStructure(manifest);
-    await checkMetadataAndOverlaps(fileEntries, { skipEntry: manifests[0], deadline });
+    await checkMetadataAndOverlaps(fileEntries, { password: opts.password, skipEntry: manifests[0], deadline });
     return manifest;
   } finally {
     await opened.close();
   }
 }
 
-export async function verifyBackupZip(zipPath: string, opts: { limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}): Promise<BackupManifest> {
+export async function verifyBackupZip(
+  zipPath: string,
+  opts: { password?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
+): Promise<BackupManifest> {
   const limits = resolveBackupZipLimits(opts.limits);
   const deadline = Date.now() + (opts.timeoutMs ?? limits.timeoutMs);
   const opened = await openZip(zipPath, limits);
@@ -727,7 +1106,7 @@ export async function verifyBackupZip(zipPath: string, opts: { limits?: Partial<
       throw new Error("备份ZIP必须且只能包含一个manifest.json");
     }
     const manifestEntry = manifests[0];
-    const manifestResult = await processEntry(manifestEntry, { maxBytes: 1024 * 1024, limits, deadline });
+    const manifestResult = await processEntry(manifestEntry, { password: opts.password, maxBytes: 1024 * 1024, limits, deadline });
     let manifest: any;
     try {
       manifest = JSON.parse((manifestResult.data as Buffer).toString("utf8"));
@@ -754,7 +1133,7 @@ export async function verifyBackupZip(zipPath: string, opts: { limits?: Partial<
       if (!expected) {
         throw new Error(`备份ZIP包含manifest中未记录的文件：${entry.filename}`);
       }
-      const verified = await processEntry(entry, { limits, deadline });
+      const verified = await processEntry(entry, { password: opts.password, limits, deadline });
       if (verified.size !== expected.size || verified.sha256 !== expected.sha256) {
         throw new Error(`备份ZIP条目与manifest校验不一致：${entry.filename}`);
       }
@@ -787,11 +1166,37 @@ export async function assertBackupZipManifestEntry(zipPath: string, opts: { limi
   }
 }
 
+export async function assertBackupArchiveEntry(filePath: string): Promise<void> {
+  const encryption = await detectBackupEncryption(filePath);
+  if (encryption === "unknown") {
+    throw new Error("目标文件不是有效的备份文件，禁止删除");
+  }
+  if (encryption === "key") {
+    const handle = await fs.promises.open(filePath, "r");
+    try {
+      const stat = await handle.stat();
+      if (stat.size < KEY_HEADER_FIXED_LENGTH + KEY_TAG_LENGTH) {
+        throw new Error("目标文件不是有效的加密备份文件，禁止删除");
+      }
+      const header = await readExact(handle, KEY_HEADER_FIXED_LENGTH, 0);
+      try {
+        parseKeyArchiveHeader(header, stat.size);
+      } catch (e) {
+        throw new Error("目标文件不是有效的加密备份文件，禁止删除");
+      }
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+    return;
+  }
+  await assertBackupZipManifestEntry(filePath);
+}
+
 export async function extractBackupZipEntryToFile(
   zipPath: string,
   entryName: string,
   outputPath: string,
-  opts: { limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
+  opts: { password?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
 ): Promise<{ size: number; sha256: string }> {
   const normalizedName = normalizeZipEntryName(entryName);
   const limits = resolveBackupZipLimits(opts.limits);
@@ -804,6 +1209,7 @@ export async function extractBackupZipEntryToFile(
       throw new Error(`备份ZIP中不存在条目：${entryName}`);
     }
     const result = await processEntry(entry, {
+      password: opts.password,
       outputPath,
       limits,
       deadline,
