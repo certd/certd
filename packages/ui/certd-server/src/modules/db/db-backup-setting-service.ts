@@ -595,8 +595,10 @@ export class DbBackupSettingService {
 
   async getBackupSchedule() {
     const setting = await this.getDbBackupSetting();
+    const backupKey = setting.scheduleBackupKey || "";
     let backupPasswordInvalid = false;
-    if (setting.schedulePasswordEncrypted) {
+    // RSA 公钥优先于ZIP密码，配置公钥时不依赖旧密码是否可解密
+    if (!backupKey && setting.schedulePasswordEncrypted) {
       try {
         await this.resolveSchedulePassword(setting);
       } catch (e) {
@@ -607,7 +609,7 @@ export class DbBackupSettingService {
       cron: setting.scheduleCron || "",
       filePrefix: setting.scheduleFilePrefix || DEFAULT_FILE_PREFIX,
       withUpload: setting.scheduleWithUpload !== false,
-      backupKey: setting.scheduleBackupKey || "",
+      backupKey,
       hasBackupPassword: Boolean(setting.schedulePasswordEncrypted),
       backupPasswordInvalid,
       pgDumpPath: setting.schedulePgDumpPath || "",
@@ -718,14 +720,15 @@ export class DbBackupSettingService {
     const filePrefix = normalizeBackupFilePrefix(setting.scheduleFilePrefix);
     const retainDays = normalizeRetainDays(setting.scheduleRetainDays);
     const maxBackupCount = this.normalizeScheduleMaxBackupCount(setting.scheduleMaxBackupCount);
-    const backupPassword = await this.resolveSchedulePassword(setting);
+    const backupKey = setting.scheduleBackupKey || "";
+    const backupPassword = backupKey ? "" : await this.resolveSchedulePassword(setting);
     const result = await runLocalDatabaseBackup({
       config,
       backupDir,
       filePrefix,
       withUpload: setting.scheduleWithUpload !== false,
       backupPassword: backupPassword || undefined,
-      backupKey: setting.scheduleBackupKey || undefined,
+      backupKey: backupKey || undefined,
       retainDays,
       pgDumpPath: setting.schedulePgDumpPath || undefined,
       allowMysqlEngineCheckFailure: false,

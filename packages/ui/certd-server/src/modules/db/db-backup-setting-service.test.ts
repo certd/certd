@@ -626,4 +626,48 @@ describe("DbBackupSettingService 系统备份管理", () => {
     }
   });
 
+
+  sqliteIt("同时配置RSA公钥和ZIP密码时，旧密码无法解密不阻断定时备份", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-enc-schedule-key-priority-"));
+    try {
+      const { service, encryptService, dbConfig } = createServiceFixture(tempDir);
+      const dbPath = path.join(tempDir, "source.sqlite");
+      execFileSync("sqlite3", [dbPath, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'rsa-priority');"]);
+      dbConfig.database = dbPath;
+      const backupDir = path.join(tempDir, "backups");
+      await service.saveBackupDir(backupDir);
+      const keyPair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      await service.saveBackupSchedule({
+        cron: "0 0 3 * * *",
+        filePrefix: "RsaPriority",
+        withUpload: false,
+        backupKey: keyPair.publicKey,
+        backupPassword: "old-secret",
+      });
+
+      // 模拟系统加密密钥变化导致旧ZIP密码无法解密
+      encryptService.encryptor = new Encryptor(Buffer.alloc(32, 11).toString("base64"));
+      const schedule = await service.getBackupSchedule();
+      assert.equal(schedule.backupKey.trim(), keyPair.publicKey.trim());
+      assert.equal(schedule.hasBackupPassword, true);
+      assert.equal(schedule.backupPasswordInvalid, false);
+
+      const result = await service.runScheduledBackup();
+      assert.equal(result.encryption, "key");
+      assert.match(result.filename, /^RsaPriority_pipeline_.*-encrypt\.zip\.enc$/);
+      const preview = await service.previewBackup({ filename: result.filename, privateKey: keyPair.privateKey });
+      assert.equal(preview.signature.status, "valid");
+      assert.equal(preview.encryption, "key");
+      const restored = await service.restoreBackup({ filename: result.filename, privateKey: keyPair.privateKey });
+      assert.equal(restored.encryption, "key");
+      assert.equal(execFileSync("sqlite3", [dbPath, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "rsa-priority");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
 });
