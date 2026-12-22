@@ -220,7 +220,7 @@ async function onDomainsChanged(domains: string[]) {
     const httpPlan = planItem.httpVerifyPlan;
     const dnsPersistPlan = planItem.dnsPersistVerifyPlan;
     for (const subDomain of domainGroupItem.keySubDomains) {
-      const wildcard = true;
+      const wildcard = domainGroupItem.domains.includes(`*.${subDomain}`);
       if (!cnameOrigin[subDomain]) {
         //@ts-ignore
         planItem.cnameVerifyPlan[subDomain] = {

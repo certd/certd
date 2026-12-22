@@ -2,7 +2,7 @@ import { BaseService } from "@certd/lib-server";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
 import { In, Repository } from "typeorm";
-import { createChallengeFn, getDnsPersistIssuer } from "@certd/acme-client";
+import { createChallengeFn, getDnsPersistCandidateDomains, getDnsPersistIssuer, parseDnsPersistRecord } from "@certd/acme-client";
 import { AccessService } from "@certd/lib-server";
 import { http, logger, utils } from "@certd/basic";
 import { createDnsProvider, DomainParser } from "@certd/plugin-lib";
@@ -27,6 +27,12 @@ export type DnsPersistRecordBuildReq = {
   commonAcmeAccountAccessId?: number;
   wildcard?: boolean;
   persistUntil?: number;
+};
+
+export type DnsPersistCheckResult = {
+  recordName: string | null;
+  coversSubdomains: boolean;
+  rejectReasons: string[];
 };
 
 @Provide()
@@ -219,10 +225,48 @@ export class DnsPersistRecordService extends BaseService<DnsPersistRecordEntity>
     }
   }
 
-  async checkRecord(req: { hostRecord: string; recordValue: string }) {
-    const { walkTxtRecord } = createChallengeFn();
-    const values = await walkTxtRecord(req.hostRecord);
-    return values.includes(req.recordValue);
+  /**
+   * 按签发方、账号及泛域名要求校验TXT记录，不要求与 recordValue 逐字相同（用户可能自行创建）
+   */
+  async checkRecord(req: { hostRecord: string; recordValue: string; wildcard?: boolean }): Promise<DnsPersistCheckResult> {
+    const { findDnsPersistRecord } = createChallengeFn();
+    const domain = req.hostRecord.replace(/^_validation-persist\./, "");
+    const expectedRecord = parseDnsPersistRecord(req.recordValue);
+    return await findDnsPersistRecord({
+      domain,
+      wildcard: req.wildcard === true,
+      issuerDomainNames: [expectedRecord.issuerDomainName],
+      accountUri: expectedRecord.accountUri,
+    });
+  }
+
+  /**
+   * 查找可直接复用的上级持久验证记录，存在多条时取最接近的一级
+   */
+  private async findValidParentRecord(req: { domain: string; caType: string; acmeAccountAccessId: number; userId: number; projectId?: number }) {
+    const parentDomains = getDnsPersistCandidateDomains(req.domain).slice(1);
+    if (parentDomains.length === 0) {
+      return null;
+    }
+    const userProjectQuery = this.buildUserProjectQuery(req.userId, req.projectId);
+    const records = await this.find({
+      where: {
+        domain: In(parentDomains),
+        caType: req.caType,
+        acmeAccountAccessId: req.acmeAccountAccessId,
+        policy: "wildcard",
+        status: "valid",
+        disabled: false,
+        ...userProjectQuery,
+      },
+    });
+    for (const parentDomain of parentDomains) {
+      const matched = records.find(item => item.domain === parentDomain);
+      if (matched) {
+        return matched;
+      }
+    }
+    return null;
   }
 
   async getByDomain(req: DnsPersistRecordBuildReq & { userId: number; projectId?: number; createOnNotFound?: boolean }) {
@@ -237,6 +281,21 @@ export class DnsPersistRecordService extends BaseService<DnsPersistRecordEntity>
         ...userProjectQuery,
       },
     });
+    const hasWildcardPolicy = record?.policy === "wildcard";
+    const requiresWildcardPolicy = req.wildcard !== false;
+    if (record?.status === "valid" && (hasWildcardPolicy || !requiresWildcardPolicy)) {
+      return record;
+    }
+    const parentRecord = await this.findValidParentRecord({
+      domain,
+      caType: account.caType,
+      acmeAccountAccessId: account.accessId,
+      userId: req.userId,
+      projectId: req.projectId,
+    });
+    if (parentRecord) {
+      return parentRecord;
+    }
     if (!record && req.createOnNotFound) {
       record = await this.add({
         ...req,
@@ -274,20 +333,35 @@ export class DnsPersistRecordService extends BaseService<DnsPersistRecordEntity>
     });
   }
 
-  async verify(id: number) {
+  async verify(id: number, wildcard = false) {
     const record = await this.info(id);
     if (!record) {
       throw new Error("DNS持久验证记录不存在");
     }
-    const ok = await this.checkRecord({
+    const result = await this.checkRecord({
       hostRecord: await this.buildFullHostRecord(record),
       recordValue: record.recordValue,
+      wildcard,
     });
+    if (!result.recordName) {
+      logger.warn(`DNS持久验证记录校验失败(${record.domain}):${result.rejectReasons.join("；") || "没有TXT记录"}`);
+      await this.update({
+        id: record.id,
+        status: "failed",
+      });
+      return false;
+    }
+    // 保存实际生效的策略，没有 policy=wildcard 的记录只能用于该域名自身
+    let policy: string | null = null;
+    if (result.coversSubdomains) {
+      policy = "wildcard";
+    }
     await this.update({
       id: record.id,
-      status: ok ? "valid" : "failed",
+      status: "valid",
+      policy,
     });
-    return ok;
+    return true;
   }
 
   async triggerVerify(id: number) {
@@ -407,10 +481,12 @@ export class DnsPersistRecordService extends BaseService<DnsPersistRecordEntity>
       value: record.recordValue,
     };
     const recordRes = await dnsProvider.createRecord(recordReq);
-    const verified = await this.checkRecord({
+    const checkResult = await this.checkRecord({
       hostRecord: await this.buildFullHostRecord(record),
       recordValue: record.recordValue,
+      wildcard: true,
     });
+    const verified = checkResult.recordName != null;
     await this.update({
       id: record.id,
       dnsProviderType: provider.dnsProviderType,

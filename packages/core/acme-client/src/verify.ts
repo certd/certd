@@ -11,6 +11,7 @@ import axios from './axios.js'
 import * as util from './util.js'
 import { isPublicUnicastIp } from './util.js'
 import { isAlpnCertificateAuthorizationValid } from './crypto/index.js'
+import { getDnsPersistCandidateDomains, matchDnsPersistRecord, parseDnsPersistRecord } from './dns-persist.js'
 import { utils } from '@certd/basic'
 
 const dns = dnsSdk.promises
@@ -105,7 +106,9 @@ export function createChallengeFn(opts = {}) {
             if (txtRecords && txtRecords.length) {
                 log(`找到 ${txtRecords.length} 条 TXT记录（ ${recordName}）`);
                 log(`TXT records: ${JSON.stringify(txtRecords)}`);
-                records = records.concat(...txtRecords);
+                // 一条TXT可由多个字符串组成，需拼接后作为一条记录处理
+                const recordTexts = txtRecords.map((chunks) => chunks.join(''));
+                records = records.concat(recordTexts);
             }
         } catch (e) {
             log(`解析 TXT 记录出错, ${recordName} :${e.message}`);
@@ -208,21 +211,72 @@ export function createChallengeFn(opts = {}) {
         return true;
     }
 
-    async function verifyDnsPersistChallenge(authz, challenge, keyAuthorization, prefix = '_validation-persist.') {
-        const recordName = `${prefix}${authz.identifier.value.replace(/^\*\./, '')}`;
-        log(`本地校验DNS持久验证TXT记录: ${recordName}`);
-        let recordValues = await walkTxtRecord(recordName, 0, walkFromAuthoritative);
-        recordValues = [...new Set(recordValues)];
-        const expected = challenge.expectedRecordValue;
-        if (!expected) {
-            log(`未提供dns-persist-01本地校验期望值，跳过精确匹配，仅确认TXT记录存在`);
-            return true;
+    /**
+     * 查找可用于指定域名的DNS持久验证TXT记录，从同级域名开始逐级向上，直到可注册主域名
+     *
+     * draft-ietf-acme-dns-persist-01 第5、6节：用于泛域名或子域名时，记录必须带 policy=wildcard。
+     *
+     * @param {object} req
+     * @param {string} req.domain 待验证域名
+     * @param {boolean} req.wildcard 是否申请该域名的泛域名证书
+     * @param {string[]} req.issuerDomainNames 可接受的签发方域名
+     * @param {string} req.accountUri ACME账号地址
+     * @returns {Promise<{recordName: string|null, coversSubdomains: boolean, rejectReasons: string[]}>} 未找到时 recordName 为 null
+     */
+    async function findDnsPersistRecord({ domain, wildcard, issuerDomainNames, accountUri }) {
+        const candidateDomains = getDnsPersistCandidateDomains(domain);
+        const rejectReasons = [];
+        for (const candidateDomain of candidateDomains) {
+            const recordName = `_validation-persist.${candidateDomain}`;
+            log(`本地校验DNS持久验证TXT记录: ${recordName}`);
+            let recordValues = [];
+            try {
+                recordValues = await walkTxtRecord(recordName);
+            } catch (e) {
+                log(e.message);
+            }
+
+            let matched = false;
+            let coversSubdomains = false;
+            for (const recordValue of new Set(recordValues)) {
+                const result = matchDnsPersistRecord(recordValue, { issuerDomainNames, accountUri });
+                if (result.matched) {
+                    matched = true;
+                    coversSubdomains = coversSubdomains || result.coversSubdomains;
+                } else {
+                    rejectReasons.push(`${recordName}:${result.reason}`);
+                }
+            }
+
+            const isParentDomain = candidateDomain !== candidateDomains[0];
+            const requiresWildcardPolicy = wildcard || isParentDomain;
+            if (matched && (coversSubdomains || !requiresWildcardPolicy)) {
+                return { recordName, coversSubdomains, rejectReasons };
+            }
+            if (matched) {
+                rejectReasons.push(`${recordName}:记录缺少policy=wildcard，不能用于泛域名或子域名`);
+            }
         }
-        log(`DNS查询成功, 找到 ${recordValues.length} 条TXT记录：${recordValues}`);
-        if (!recordValues.length || !recordValues.includes(expected)) {
-            throw new Error(`没有找到需要的DNS持久验证TXT记录: ${recordName}，请稍后重试，期望:${expected},结果:${recordValues}`);
+        return { recordName: null, coversSubdomains: false, rejectReasons };
+    }
+
+    async function verifyDnsPersistChallenge(authz, challenge) {
+        const domain = authz.identifier.value;
+        // 优先使用CA在挑战中给出的签发方和账号，缺失时（部分CA未实现）取Certd记录中的值
+        let issuerDomainNames = challenge['issuer-domain-names'];
+        let accountUri = challenge.accounturi;
+        if (!issuerDomainNames || !accountUri) {
+            const expectedRecord = parseDnsPersistRecord(challenge.expectedRecordValue || '');
+            issuerDomainNames = issuerDomainNames || [expectedRecord.issuerDomainName];
+            accountUri = accountUri || expectedRecord.accountUri;
         }
-        log(`DNS持久验证记录匹配成功（${challenge.type}/${recordName}）:${expected}`);
+
+        const result = await findDnsPersistRecord({ domain, wildcard: authz.wildcard === true, issuerDomainNames, accountUri });
+        if (!result.recordName) {
+            const reasons = result.rejectReasons.join('；') || '没有TXT记录';
+            throw new Error(`没有找到可用的DNS持久验证TXT记录: ${domain}（已检查同级及上级域名），请稍后重试，原因:${reasons}`);
+        }
+        log(`DNS持久验证记录匹配成功（${challenge.type}/${result.recordName}）`);
         return true;
     }
 
@@ -262,6 +316,7 @@ export function createChallengeFn(opts = {}) {
         },
         walkTxtRecord,
         walkDnsChallengeRecord,
+        findDnsPersistRecord,
     }
 
 }
