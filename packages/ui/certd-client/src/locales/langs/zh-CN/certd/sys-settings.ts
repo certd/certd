@@ -412,7 +412,7 @@ export default {
     privateKeyPassphrasePlaceholder: "如私钥设置了口令请输入",
     decryptPreview: "解密预览",
     credentialServerHint:
-      "解密凭据（ZIP密码或RSA私钥）会通过请求发送到 Certd 服务端内存用于本次解密，不会保存到数据库；请仅在可信 HTTPS 环境下使用，并确保反向代理未开启请求体/调试日志记录，恢复成功后请尽快重启 Certd 服务释放内存。",
+      "解密凭据（ZIP密码或RSA私钥）会通过请求发送到 Certd 服务端内存用于本次解密，不会保存到数据库；请仅在可信 HTTPS 环境下使用，并确保反向代理未开启请求体/调试日志记录，恢复成功后请尽快重启 Certd 服务以减少敏感凭据在进程内存中的驻留。",
     passwordStrength: "密码强度估计（仅作启发式提示，不代表实际安全性）：{strength}",
     passwordStrengthWeak: "弱",
     passwordStrengthMedium: "中",
@@ -430,7 +430,7 @@ export default {
     restoreSuccess: "数据库已恢复",
     restoreFailed: "恢复数据库失败",
     restoreRestartConfirm: "我知道了",
-    restoreRestartTip: "请立即重启 Certd 服务，以重新加载恢复后的数据库和缓存，并释放本次恢复请求中用于解密的私钥/密码内存。确认不再需要回退前，请勿刷新或继续写数据库。",
+    restoreRestartTip: "请立即重启 Certd 服务，以重新加载恢复后的数据库和缓存，并减少本次恢复请求中用于解密的私钥/密码在进程内存中的驻留。确认不再需要回退前，请勿刷新或继续写数据库。",
     restoreStepUpTitle: "恢复数据库验证",
     restoreStepUpDesc: "恢复数据库前请完成 2FA 或 Passkey 验证",
     restoreStepUpMismatchDesc: "备份实例身份与当前实例不一致，恢复后系统设置和签名密钥可能被覆盖；请确认已了解风险并完成 2FA 或 Passkey 验证",

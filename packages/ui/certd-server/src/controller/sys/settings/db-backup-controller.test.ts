@@ -4,9 +4,15 @@ import { SysDbBackupController } from "./db-backup-controller.js";
 
 function createController() {
   const calls: Record<string, any[]> = {};
+  const snapshot = (payload: any) => {
+    if (payload && typeof payload === "object") {
+      return { ...payload };
+    }
+    return payload;
+  };
   const record = (name: string) => async (payload: any) => {
     calls[name] = calls[name] || [];
-    calls[name].push(payload);
+    calls[name].push(snapshot(payload));
     return { ok: true, payload };
   };
   const controller: any = new SysDbBackupController();
@@ -24,7 +30,7 @@ function createController() {
     previewBackup: record("previewBackup"),
     restoreBackup: async (payload: any) => {
       calls.restoreBackup = calls.restoreBackup || [];
-      calls.restoreBackup.push(payload);
+      calls.restoreBackup.push(snapshot(payload));
       return {
         manifest: { database_type: "sqlite" },
         signature: { status: "valid" },
@@ -187,5 +193,74 @@ describe("SysDbBackupController 加密参数透传", () => {
     assert.equal(auditText.includes(password), false);
     assert.equal(auditText.includes(privateKeyPassphrase), false);
     assert.equal(auditText.includes("BEGIN PRIVATE KEY"), false);
+  });
+});
+
+describe("SysDbBackupController 敏感参数清理", () => {
+  it("复制后的请求参数在调用后被清理，二次验证失败时也清理原始请求体", async () => {
+    const { controller } = createController();
+    const refs: Record<string, any> = {};
+
+    controller.service.runBackup = async (payload: any) => {
+      refs.run = payload;
+      return { ok: true };
+    };
+    const runBody: any = { dir: "/tmp/backups", filePrefix: "x", backupPassword: "p" };
+    await controller.run(runBody);
+    assert.equal(runBody.backupPassword, undefined);
+    assert.equal(refs.run.backupPassword, undefined);
+
+    controller.service.previewBackup = async (payload: any) => {
+      refs.preview = payload;
+      return { ok: true };
+    };
+    const previewBody: any = { dir: "/tmp/backups", filename: "x.zip", password: "p", privateKey: "k", privateKeyPassphrase: "pp" };
+    await controller.preview(previewBody);
+    assert.equal(previewBody.password, undefined);
+    assert.equal(previewBody.privateKey, undefined);
+    assert.equal(previewBody.privateKeyPassphrase, undefined);
+    assert.equal(refs.preview.password, undefined);
+    assert.equal(refs.preview.privateKey, undefined);
+    assert.equal(refs.preview.privateKeyPassphrase, undefined);
+
+    const deniedRestore: any = { filename: "x.zip", password: "p", privateKey: "k", privateKeyPassphrase: "pp" };
+    await assert.rejects(() => controller.restore(deniedRestore), /2FA/);
+    assert.equal(deniedRestore.password, undefined);
+    assert.equal(deniedRestore.privateKey, undefined);
+    assert.equal(deniedRestore.privateKeyPassphrase, undefined);
+
+    const deniedSchedule: any = { cron: "0 0 3 * * *", backupPassword: "p" };
+    await assert.rejects(() => controller.saveSchedule(deniedSchedule), /2FA/);
+    assert.equal(deniedSchedule.backupPassword, undefined);
+
+    const restoreToken = token("valid-clean-restore-token", 7);
+    controller.service.restoreBackup = async (payload: any) => {
+      refs.restore = payload;
+      return {
+        manifest: { database_type: "sqlite" },
+        signature: { status: "valid" },
+        instanceCheck: { status: "same", requiresConfirmation: false },
+        preRestoreBackup: null,
+        uploads: undefined,
+      };
+    };
+    const restoreBody: any = { filename: "x.zip", password: "p", privateKey: "k", privateKeyPassphrase: "pp", verifyToken: restoreToken };
+    await controller.restore(restoreBody);
+    assert.equal(restoreBody.password, undefined);
+    assert.equal(restoreBody.privateKey, undefined);
+    assert.equal(restoreBody.privateKeyPassphrase, undefined);
+    assert.equal(refs.restore.password, undefined);
+    assert.equal(refs.restore.privateKey, undefined);
+    assert.equal(refs.restore.privateKeyPassphrase, undefined);
+
+    const scheduleToken = token("valid-clean-schedule-token", 7);
+    controller.service.saveBackupSchedule = async (payload: any) => {
+      refs.schedule = payload;
+      return { cron: "0 0 3 * * *" };
+    };
+    const scheduleBody: any = { cron: "0 0 3 * * *", filePrefix: "x", backupPassword: "p", verifyToken: scheduleToken };
+    await controller.saveSchedule(scheduleBody);
+    assert.equal(scheduleBody.backupPassword, undefined);
+    assert.equal(refs.schedule.backupPassword, undefined);
   });
 });

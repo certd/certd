@@ -61,8 +61,9 @@ export class SysDbBackupController extends BaseController {
 
   @Post("/run", { description: "sys:settings:edit", summary: "手动执行数据库备份" })
   async run(@Body(ALL) body: any) {
+    let runReq: any;
     try {
-      const runReq: any = {
+      runReq = {
         dir: body?.dir,
         filePrefix: body?.filePrefix,
         withUpload: body?.withUpload,
@@ -79,13 +80,15 @@ export class SysDbBackupController extends BaseController {
       return this.ok(res);
     } finally {
       this.clearSensitiveBody(body);
+      this.clearSensitiveBody(runReq);
     }
   }
 
   @Post("/preview", { description: "sys:settings:view", summary: "预览数据库备份内容" })
   async preview(@Body(ALL) body: any) {
+    let previewReq: any;
     try {
-      const previewReq: any = {
+      previewReq = {
         dir: body?.dir,
         filename: body?.filename,
       };
@@ -101,14 +104,16 @@ export class SysDbBackupController extends BaseController {
       return this.ok(await this.service.previewBackup(previewReq));
     } finally {
       this.clearSensitiveBody(body);
+      this.clearSensitiveBody(previewReq);
     }
   }
 
   @Post("/restore", { description: "sys:settings:edit", summary: "恢复数据库备份" })
   async restore(@Body(ALL) body: any) {
-    this.assertStepUp(body?.verifyToken, "恢复数据库备份");
+    let restoreReq: any;
     try {
-      const restoreReq: any = {
+      this.assertStepUp(body?.verifyToken, "恢复数据库备份");
+      restoreReq = {
         dir: body?.dir,
         filename: body?.filename,
         pgDumpPath: body?.pgDumpPath,
@@ -139,7 +144,7 @@ export class SysDbBackupController extends BaseController {
         uploadMessage = `上传文件已解压到 ${uploads.dir}（${uploads.fileCount}个文件），请手动复制覆盖需要的文件。`;
       }
     }
-    const credentialReleaseTip = body?.privateKey || body?.password ? "，并释放本次请求中用于解密的凭据内存" : "";
+    const credentialReleaseTip = body?.privateKey || body?.password ? "，同时减少本次请求中用于解密的凭据在进程内存中的驻留" : "";
     let message = `数据库已恢复，请立即重启Certd服务以确保数据库连接和缓存生效${credentialReleaseTip}。`;
     if (preRestoreFilename) {
       message = `数据库已恢复；恢复前已自动生成备份：${preRestoreFilename}。请立即重启Certd服务以确保数据库连接和缓存生效${credentialReleaseTip}。`;
@@ -166,6 +171,7 @@ export class SysDbBackupController extends BaseController {
     });
     } finally {
       this.clearSensitiveBody(body);
+      this.clearSensitiveBody(restoreReq);
     }
   }
 
@@ -184,9 +190,10 @@ export class SysDbBackupController extends BaseController {
 
   @Post("/schedule/save", { description: "sys:settings:edit", summary: "保存定时数据库备份设置" })
   async saveSchedule(@Body(ALL) body: any) {
-    this.assertStepUp(body?.verifyToken, "修改定时数据库备份设置");
+    let scheduleReq: any;
     try {
-      const scheduleReq: any = {
+      this.assertStepUp(body?.verifyToken, "修改定时数据库备份设置");
+      scheduleReq = {
         cron: body?.cron,
         filePrefix: body?.filePrefix,
         withUpload: body?.withUpload,
@@ -208,6 +215,7 @@ export class SysDbBackupController extends BaseController {
       return this.ok(res);
     } finally {
       this.clearSensitiveBody(body);
+      this.clearSensitiveBody(scheduleReq);
     }
   }
 

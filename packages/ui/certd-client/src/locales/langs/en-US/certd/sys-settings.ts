@@ -419,7 +419,7 @@ export default {
     privateKeyPassphrasePlaceholder: "Enter the passphrase if the private key is encrypted",
     decryptPreview: "Decrypt & Preview",
     credentialServerHint:
-      "Decryption credentials (ZIP password or RSA private key) are sent to the Certd server memory via the request for this decryption and are not stored in the database. Use them only over trusted HTTPS, ensure the reverse proxy does not log request bodies or debug payloads, and restart Certd as soon as possible after restore to release the in-memory credentials.",
+      "Decryption credentials (ZIP password or RSA private key) are sent to the Certd server memory via the request for this decryption and are not stored in the database. Use them only over trusted HTTPS, ensure the reverse proxy does not log request bodies or debug payloads, and restart Certd as soon as possible after restore to reduce in-memory retention of sensitive credentials.",
     passwordStrength: "Estimated password strength (heuristic only, not a security guarantee): {strength}",
     passwordStrengthWeak: "Weak",
     passwordStrengthMedium: "Medium",
@@ -439,7 +439,7 @@ export default {
     restoreFailed: "Failed to restore database",
     restoreRestartConfirm: "OK",
     restoreRestartTip:
-      "Restart Certd immediately to reload the restored database and caches, and to release the private key/password memory used for decryption. Do not refresh or continue writing to the database until you no longer need rollback.",
+      "Restart Certd immediately to reload the restored database and caches, and to reduce in-memory retention of the private key/password used for decryption. Do not refresh or continue writing to the database until you no longer need rollback.",
     restoreStepUpTitle: "Verify Database Restore",
     restoreStepUpDesc: "Complete 2FA or Passkey verification before restoring the database.",
     restoreStepUpMismatchDesc: "The backup instance identity differs from this instance, and system settings or signing keys may be overwritten after restore. Confirm the risk and complete 2FA or Passkey verification.",
