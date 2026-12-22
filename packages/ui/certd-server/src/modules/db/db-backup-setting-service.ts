@@ -333,9 +333,18 @@ export class DbBackupSettingService {
     return files.find(file => file.name.toLowerCase().endsWith(expectedExt))?.name || files[0]?.name || null;
   }
 
-  async previewBackup(req: DbBackupPreviewRequest) {
+  async getBackupFileIdentity(req: { dir?: string; filename: string }) {
     const backupDir = await this.resolveRequestBackupDir(req.dir);
     const file = await this.resolveBackupFile(backupDir, req.filename);
+    return {
+      dir: backupDir,
+      filename: file.filename,
+      filePath: file.filePath,
+    };
+  }
+
+  async previewBackup(req: DbBackupPreviewRequest) {
+    const file = await this.getBackupFileIdentity(req);
     const encryption = await detectBackupEncryption(file.filePath);
     if (encryption === "unknown") {
       throw new Error("备份文件格式无效或不是支持的备份归档");

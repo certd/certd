@@ -367,7 +367,8 @@ export async function inspectBackupZipEncryption(zipPath: string, opts: { limits
   const limits = resolveBackupZipLimits(opts.limits);
   const opened = await openZip(zipPath, limits);
   try {
-    const encrypted = opened.entries.some(entry => !entry.directory && entry.encrypted);
+    const fileEntries = validateZipEntries(opened.entries, limits);
+    const encrypted = fileEntries.length > 0 && fileEntries.every(entry => entry.encrypted);
     return encrypted ? "password" : "plain";
   } finally {
     await opened.close();
@@ -899,8 +900,15 @@ function validateZipEntries(entries: Entry[], limits: BackupZipLimits): FileEntr
   if (fileEntries.length > limits.maxEntries) {
     throw new Error(`备份ZIP条目数量超过限制（${fileEntries.length} > ${limits.maxEntries}）`);
   }
+  let encryptedCount = 0;
   for (const entry of fileEntries) {
     validateSupportedEncryption(entry);
+    if (entry.encrypted) {
+      encryptedCount++;
+    }
+  }
+  if (encryptedCount > 0 && encryptedCount !== fileEntries.length) {
+    throw new Error("备份ZIP包含混合加密条目，已拒绝：必须全部加密或全部未加密");
   }
   return fileEntries;
 }

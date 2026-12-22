@@ -28,6 +28,11 @@ function createController() {
     deleteTrustedSigningKey: record("deleteTrustedSigningKey"),
     runBackup: record("runBackup"),
     previewBackup: record("previewBackup"),
+    getBackupFileIdentity: async (req: any) => ({
+      dir: req?.dir || "",
+      filename: req?.filename || "",
+      filePath: `/canonical/backups/${String(req?.filename || "")}`,
+    }),
     restoreBackup: async (payload: any) => {
       calls.restoreBackup = calls.restoreBackup || [];
       calls.restoreBackup.push(snapshot(payload));
@@ -266,43 +271,52 @@ describe("SysDbBackupController 敏感参数清理", () => {
 });
 
 describe("SysDbBackupController 预览解密失败限流", () => {
-  it("连续解密失败达到上限后拒绝并记录不含凭据的审计，成功后重置计数", async () => {
+  it("成功预览普通备份不重置加密备份或用户失败计数，不同路径写法共享同一文件限流", async () => {
     const { controller } = createController();
     const audits: string[] = [];
     controller.auditLog = async (entry: any) => {
       audits.push(String(entry?.content || ""));
     };
-    const oldGetUserId = controller.getUserId;
     controller.getUserId = () => 70;
-    let calls = 0;
-    let shouldFail = true;
-    controller.service.previewBackup = async () => {
-      calls++;
-      if (shouldFail) {
+    let previewCalls = 0;
+    controller.service.previewBackup = async (payload: any) => {
+      previewCalls++;
+      if (payload.filename === "encrypted.zip") {
         throw new Error("备份ZIP密码错误或认证失败");
       }
       return { ok: true };
     };
+    const keysForFile = (filePath: string) => (controller as any).getPreviewFailureKeys(filePath);
+    const encryptedKeys = keysForFile("/canonical/backups/encrypted.zip");
+    const plainKeys = keysForFile("/canonical/backups/plain.zip");
     const secret = "wrong-password-secret";
-    await assert.rejects(() => controller.preview({ filename: "first.zip", password: "bad" }), /密码错误/);
-    shouldFail = false;
-    await controller.preview({ filename: "first.zip", password: "good" });
-    shouldFail = true;
-    calls = 0;
-    audits.length = 0;
-    for (let index = 0; index < 5; index++) {
-      const body: any = { filename: "locked.zip", password: secret, privateKey: "private-key-secret" };
-      await assert.rejects(() => controller.preview(body), /密码错误/);
-      assert.equal(body.password, undefined);
-      assert.equal(body.privateKey, undefined);
+    try {
+      for (let index = 0; index < 4; index++) {
+        const dir = index % 2 === 0 ? "/tmp/a" : "/tmp/a/../a";
+        const body: any = { dir, filename: "encrypted.zip", password: secret, privateKey: "private-key-secret" };
+        await assert.rejects(() => controller.preview(body), /密码错误/);
+        assert.equal(body.password, undefined);
+        assert.equal(body.privateKey, undefined);
+      }
+      await controller.preview({ filename: "plain.zip" });
+      assert.equal(securityCache.get(encryptedKeys.fileKey), 4);
+      assert.equal(securityCache.get(encryptedKeys.userKey), 4);
+      assert.equal(securityCache.get(plainKeys.fileKey), undefined);
+
+      await assert.rejects(() => controller.preview({ dir: "/tmp/b", filename: "encrypted.zip", password: secret }), /密码错误/);
+      assert.equal(securityCache.get(encryptedKeys.fileKey), 5);
+      assert.equal(securityCache.get(encryptedKeys.userKey), 5);
+      const blockedBody: any = { filename: "other.zip", password: secret };
+      await assert.rejects(() => controller.preview(blockedBody), /过于频繁/);
+      assert.equal(blockedBody.password, undefined);
+      assert.equal(previewCalls, 6);
+      assert.equal(audits.length, 5);
+      assert.equal(audits.join("\n").includes(secret), false);
+      assert.equal(audits.join("\n").includes("private-key-secret"), false);
+    } finally {
+      securityCache.delete(encryptedKeys.userKey);
+      securityCache.delete(encryptedKeys.fileKey);
+      securityCache.delete(plainKeys.fileKey);
     }
-    const blockedBody: any = { filename: "other.zip", password: secret };
-    await assert.rejects(() => controller.preview(blockedBody), /过于频繁/);
-    assert.equal(blockedBody.password, undefined);
-    assert.equal(calls, 5);
-    assert.equal(audits.length, 5);
-    assert.equal(audits.join("\n").includes(secret), false);
-    assert.equal(audits.join("\n").includes("private-key-secret"), false);
-    controller.getUserId = oldGetUserId;
   });
 });

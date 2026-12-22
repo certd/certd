@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { ALL, Body, Controller, Inject, Post, Provide } from "@midwayjs/core";
 import { BaseController, PermissionException } from "@certd/lib-server";
 import { securityCache } from "@certd/basic";
@@ -27,13 +28,12 @@ export class SysDbBackupController extends BaseController {
     delete body.backupPassword;
   }
 
-  private getPreviewFailureKeys(body: any) {
+  private getPreviewFailureKeys(filePath: string) {
     const userId = this.getUserId();
-    const dir = String(body?.dir || "").slice(0, 256);
-    const filename = String(body?.filename || "").slice(0, 256);
+    const fileId = crypto.createHash("sha256").update(filePath).digest("hex");
     return {
       userKey: `db-backup:preview-fail:user:${userId}`,
-      fileKey: `db-backup:preview-fail:file:${userId}:${dir}:${filename}`,
+      fileKey: `db-backup:preview-fail:file:${userId}:${fileId}`,
     };
   }
 
@@ -58,8 +58,8 @@ export class SysDbBackupController extends BaseController {
     });
   }
 
-  private clearPreviewFailures(keys: { userKey: string; fileKey: string }) {
-    securityCache.delete(keys.userKey);
+  private clearPreviewFileFailure(keys: { userKey: string; fileKey: string }) {
+    // 仅允许成功预览同一规范化文件后清除该文件计数，不能重置用户全局计数
     securityCache.delete(keys.fileKey);
   }
 
@@ -141,11 +141,15 @@ export class SysDbBackupController extends BaseController {
       if (body?.privateKeyPassphrase !== undefined) {
         previewReq.privateKeyPassphrase = body.privateKeyPassphrase;
       }
-      failureKeys = this.getPreviewFailureKeys(body);
+      const identity = await this.service.getBackupFileIdentity({
+        dir: previewReq.dir,
+        filename: previewReq.filename,
+      });
+      failureKeys = this.getPreviewFailureKeys(identity.filePath);
       this.assertPreviewRateLimit(failureKeys);
       try {
         const res = await this.service.previewBackup(previewReq);
-        this.clearPreviewFailures(failureKeys);
+        this.clearPreviewFileFailure(failureKeys);
         return this.ok(res);
       } catch (e) {
         if (this.isPreviewCredentialError(e)) {

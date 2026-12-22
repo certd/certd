@@ -4,7 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { Writable } from "node:stream";
 import esmock from "esmock";
+import { Uint8ArrayReader, ZipWriter } from "@zip.js/zip.js";
 import {
   assertBackupArchiveEntry,
   assertBackupZipManifestEntry,
@@ -392,5 +394,104 @@ describe("系统备份：RSA加密失败清理", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+
+describe("系统备份：ZIP混合加密拒绝", () => {
+  async function writeZip(zipPath: string, entries: Array<{ name: string; content: Buffer; encrypted: boolean }>) {
+    const outputStream = fs.createWriteStream(zipPath, { flags: "wx", mode: 0o600 });
+    const zipWriter = new ZipWriter(Writable.toWeb(outputStream), { useWebWorkers: false, bufferedWrite: false });
+    for (const entry of entries) {
+      const options: any = { uncompressedSize: entry.content.length };
+      if (entry.encrypted) {
+        options.password = "mixed-secret";
+        options.encryptionStrength = 3;
+        options.zipCrypto = false;
+      }
+      await zipWriter.add(entry.name, new Uint8ArrayReader(entry.content), options);
+    }
+    await zipWriter.close();
+    if (!outputStream.closed) {
+      await new Promise<void>((resolve, reject) => {
+        outputStream.once("close", () => resolve());
+        outputStream.once("error", reject);
+      });
+    }
+  }
+
+  function buildManifest(dbContent: Buffer) {
+    return Buffer.from(
+      JSON.stringify({
+        format_version: 1,
+        database_type: "sqlite",
+        created_at: new Date().toISOString(),
+        files: [{ name: "database.sqlite", size: dbContent.length, sha256: crypto.createHash("sha256").update(dbContent).digest("hex") }],
+      }),
+      "utf8"
+    );
+  }
+
+  it("manifest加密/数据库明文、manifest明文/数据库加密、上传文件明文均被拒绝，全部加密正常", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-mixed-encryption-"));
+    try {
+      const dbContent = Buffer.from("sqlite-data");
+      const manifest = buildManifest(dbContent);
+      const cases = [
+        {
+          name: "manifest-encrypted-db-plain.zip",
+          entries: [
+            { name: "manifest.json", content: manifest, encrypted: true },
+            { name: "database.sqlite", content: dbContent, encrypted: false },
+          ],
+        },
+        {
+          name: "manifest-plain-db-encrypted.zip",
+          entries: [
+            { name: "manifest.json", content: manifest, encrypted: false },
+            { name: "database.sqlite", content: dbContent, encrypted: true },
+          ],
+        },
+        {
+          name: "upload-plain.zip",
+          entries: [
+            { name: "manifest.json", content: manifest, encrypted: true },
+            { name: "database.sqlite", content: dbContent, encrypted: true },
+            { name: "upload-20261222/upload.txt", content: Buffer.from("upload"), encrypted: false },
+          ],
+        },
+      ];
+      for (const item of cases) {
+        const zipPath = path.join(tempDir, item.name);
+        await writeZip(zipPath, item.entries);
+        assert.equal(await detectBackupEncryption(zipPath), "unknown", item.name);
+        await assert.rejects(() => inspectBackupZipEncryption(zipPath), /混合加密/, item.name);
+        await assert.rejects(() => readBackupZipManifest(zipPath, { password: "mixed-secret" }), /混合加密/, item.name);
+        await assert.rejects(() => verifyBackupZip(zipPath, { password: "mixed-secret" }), /混合加密/, item.name);
+        const outputPath = path.join(tempDir, `${item.name}.out`);
+        await assert.rejects(
+          () => extractBackupZipEntryToFile(zipPath, "database.sqlite", outputPath, { password: "mixed-secret" }),
+          /混合加密/,
+          item.name
+        );
+        assert.equal(fs.existsSync(outputPath), false);
+      }
+
+      const allEncryptedPath = path.join(tempDir, "all-encrypted.zip");
+      await writeZip(allEncryptedPath, [
+        { name: "manifest.json", content: manifest, encrypted: true },
+        { name: "database.sqlite", content: dbContent, encrypted: true },
+      ]);
+      assert.equal(await detectBackupEncryption(allEncryptedPath), "password");
+      assert.equal(await inspectBackupZipEncryption(allEncryptedPath), "password");
+      const verified = await verifyBackupZip(allEncryptedPath, { password: "mixed-secret" });
+      assert.equal(verified.format_version, 1);
+      const extractedPath = path.join(tempDir, "all-encrypted.out");
+      const extracted = await extractBackupZipEntryToFile(allEncryptedPath, "database.sqlite", extractedPath, { password: "mixed-secret" });
+      assert.equal(extracted.size, dbContent.length);
+      assert.deepEqual(await fs.promises.readFile(extractedPath), dbContent);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
 
 });
