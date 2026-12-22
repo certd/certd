@@ -86,6 +86,19 @@ describe("DbBackupSettingService 系统备份管理", () => {
     }
   });
 
+  (process.platform === "win32" ? it.skip : it)("拒绝指向系统根目录的符号链接作为备份目录", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-root-link-"));
+    try {
+      const { service } = createServiceFixture(tempDir);
+      const rootLink = path.join(tempDir, "root-link");
+      await fs.promises.symlink(path.parse(tempDir).root, rootLink);
+      await assert.rejects(() => service.validateBackupDir(rootLink), /不能为系统根目录/);
+      await assert.rejects(() => service.saveBackupDir(rootLink), /不能为系统根目录/);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("备份列表、预览与删除使用系统设置中的签名公钥校验，并拒绝路径穿越", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-manage-"));
     try {

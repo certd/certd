@@ -172,6 +172,9 @@ export class DbBackupSettingService {
       throw new Error("备份目录不能为系统根目录");
     }
     const canonical = await this.canonicalizeForCheck(resolved);
+    if (canonical === path.parse(canonical).root) {
+      throw new Error("备份目录不能为系统根目录");
+    }
     const forbiddenRoots = await this.getForbiddenBackupRoots();
     for (const root of forbiddenRoots) {
       if (canonical === root || canonical.startsWith(root + path.sep)) {
