@@ -84,6 +84,7 @@ const KEY_IV_LENGTH = 12;
 const KEY_TAG_LENGTH = 16;
 const KEY_MAX_WRAPPED_KEY_LENGTH = 16 * 1024;
 const KEY_MIN_RSA_MODULUS_LENGTH = 2048;
+const KEY_MAX_RSA_MODULUS_LENGTH = 8192;
 const KEY_MAX_OVERHEAD_BYTES = KEY_HEADER_FIXED_LENGTH + KEY_MAX_WRAPPED_KEY_LENGTH + KEY_TAG_LENGTH;
 
 type ParsedKeyArchiveHeader = {
@@ -161,6 +162,9 @@ export function loadBackupPublicKey(publicKey: string): crypto.KeyObject {
   if (modulusLength < KEY_MIN_RSA_MODULUS_LENGTH) {
     throw new Error(`RSA公钥长度不足：至少需要${KEY_MIN_RSA_MODULUS_LENGTH}位`);
   }
+  if (modulusLength > KEY_MAX_RSA_MODULUS_LENGTH) {
+    throw new Error(`RSA公钥长度超过限制：不能超过${KEY_MAX_RSA_MODULUS_LENGTH}位`);
+  }
   return key;
 }
 
@@ -181,6 +185,9 @@ export function loadBackupPrivateKey(privateKey: string, passphrase?: string): c
   const modulusLength = Number(key.asymmetricKeyDetails?.modulusLength || 0);
   if (modulusLength < KEY_MIN_RSA_MODULUS_LENGTH) {
     throw new Error(`RSA私钥长度不足：至少需要${KEY_MIN_RSA_MODULUS_LENGTH}位`);
+  }
+  if (modulusLength > KEY_MAX_RSA_MODULUS_LENGTH) {
+    throw new Error(`RSA私钥长度超过限制：不能超过${KEY_MAX_RSA_MODULUS_LENGTH}位`);
   }
   return key;
 }

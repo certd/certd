@@ -18,6 +18,8 @@ import {
   encryptBackupFile,
   extractBackupZipEntryToFile,
   inspectBackupZipEncryption,
+  loadBackupPrivateKey,
+  loadBackupPublicKey,
   readBackupArchiveManifest,
   readBackupZipManifest,
   verifyBackupManifestSignature,
@@ -25,6 +27,68 @@ import {
 } from "./index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
+
+function derLength(length: number) {
+  if (length < 128) {
+    return Buffer.from([length]);
+  }
+  const bytes: number[] = [];
+  let value = length;
+  while (value > 0) {
+    bytes.unshift(value & 0xff);
+    value >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derInteger(buffer: Buffer) {
+  let data = buffer;
+  if (data[0] & 0x80) {
+    data = Buffer.concat([Buffer.from([0]), data]);
+  }
+  return Buffer.concat([Buffer.from([0x02]), derLength(data.length), data]);
+}
+
+function buildSyntheticRsaModulus(modulusBits: number) {
+  const modulus = Buffer.alloc(Math.ceil(modulusBits / 8), 0x11);
+  const remainder = modulusBits % 8;
+  const topBit = remainder === 0 ? 0x80 : 1 << (remainder - 1);
+  modulus[0] = topBit | 0x01;
+  return modulus;
+}
+
+function buildSyntheticRsaPublicKeyPem(modulusBits: number) {
+  const modulus = buildSyntheticRsaModulus(modulusBits);
+  const rsaPublicKey = Buffer.concat([derInteger(modulus), derInteger(Buffer.from([0x01, 0x00, 0x01]))]);
+  const rsaPublicKeySeq = Buffer.concat([Buffer.from([0x30]), derLength(rsaPublicKey.length), rsaPublicKey]);
+  const algorithm = Buffer.from("06092a864886f70d0101010500", "hex");
+  const algorithmSeq = Buffer.concat([Buffer.from([0x30]), derLength(algorithm.length), algorithm]);
+  const bitString = Buffer.concat([Buffer.from([0x03]), derLength(rsaPublicKeySeq.length + 1), Buffer.from([0x00]), rsaPublicKeySeq]);
+  const spki = Buffer.concat([algorithmSeq, bitString]);
+  const spkiSeq = Buffer.concat([Buffer.from([0x30]), derLength(spki.length), spki]);
+  const base64 = spkiSeq.toString("base64").match(/.{1,64}/g) || [];
+  return `-----BEGIN PUBLIC KEY-----\n${base64.join("\n")}\n-----END PUBLIC KEY-----\n`;
+}
+
+function buildSyntheticRsaPrivateKeyPem(modulusBits: number) {
+  const modulus = buildSyntheticRsaModulus(modulusBits);
+  const parts = [
+    derInteger(Buffer.from([0])),
+    derInteger(modulus),
+    derInteger(Buffer.from([0x01, 0x00, 0x01])),
+    derInteger(Buffer.from([1])),
+    derInteger(Buffer.from([2])),
+    derInteger(Buffer.from([3])),
+    derInteger(Buffer.from([1])),
+    derInteger(Buffer.from([1])),
+    derInteger(Buffer.from([1])),
+  ];
+  const body = Buffer.concat(parts);
+  const seq = Buffer.concat([Buffer.from([0x30]), derLength(body.length), body]);
+  const base64 = seq.toString("base64").match(/.{1,64}/g) || [];
+  return `-----BEGIN RSA PRIVATE KEY-----\n${base64.join("\n")}\n-----END RSA PRIVATE KEY-----\n`;
+}
+
 
 function hasSqlite3Cli() {
   try {
@@ -493,5 +557,15 @@ describe("系统备份：ZIP混合加密拒绝", () => {
     }
   });
 });
+
+
+  it("RSA公钥和私钥统一限制2048至8192位，8192位通过、超上限拒绝", () => {
+    assert.equal(loadBackupPublicKey(buildSyntheticRsaPublicKeyPem(8192)).asymmetricKeyDetails?.modulusLength, 8192);
+    assert.equal(loadBackupPrivateKey(buildSyntheticRsaPrivateKeyPem(8192)).asymmetricKeyDetails?.modulusLength, 8192);
+    assert.throws(() => loadBackupPublicKey(buildSyntheticRsaPublicKeyPem(8256)), /公钥长度超过限制.*8192/);
+    assert.throws(() => loadBackupPrivateKey(buildSyntheticRsaPrivateKeyPem(8256)), /私钥长度超过限制.*8192/);
+    assert.throws(() => loadBackupPublicKey(buildSyntheticRsaPublicKeyPem(2047)), /公钥长度不足.*2048/);
+    assert.throws(() => loadBackupPrivateKey(buildSyntheticRsaPrivateKeyPem(2047)), /私钥长度不足.*2048/);
+  });
 
 });

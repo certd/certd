@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { securityCache } from "@certd/basic";
+import { DbBackupSettingService } from "../../../modules/db/db-backup-setting-service.js";
 import { SysDbBackupController } from "./db-backup-controller.js";
 
 function createController() {
@@ -317,6 +322,62 @@ describe("SysDbBackupController 预览解密失败限流", () => {
       securityCache.delete(encryptedKeys.userKey);
       securityCache.delete(encryptedKeys.fileKey);
       securityCache.delete(plainKeys.fileKey);
+    }
+  });
+});
+
+describe("SysDbBackupController 预览限流真实路径集成", () => {
+  it("不同目录写法经服务端真实路径解析后命中同一文件限流", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-controller-path-"));
+    try {
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      const filename = "encrypted.zip";
+      await fs.promises.writeFile(path.join(backupDir, filename), "dummy");
+      const settingService: any = new DbBackupSettingService();
+      settingService.dataDir = path.join(tempDir, "data");
+      settingService.staticFileConfig = { dirs: {} };
+      settingService.sysSettingsService = {
+        async getSetting(type: any) {
+          const bean = new type();
+          bean.backupDir = backupDir;
+          return bean;
+        },
+        async saveSetting() {},
+      };
+      const controller: any = new SysDbBackupController();
+      controller.getUserId = () => 77;
+      controller.ok = (value: any) => value;
+      controller.auditLog = async () => {};
+      controller.service = {
+        getBackupFileIdentity: settingService.getBackupFileIdentity.bind(settingService),
+        previewBackup: async () => {
+          throw new Error("备份ZIP密码错误或认证失败");
+        },
+      };
+      const canonical = await settingService.getBackupFileIdentity({ filename });
+      const expectedRealPath = await fs.promises.realpath(path.join(backupDir, filename));
+      assert.equal(canonical.filePath, expectedRealPath);
+      const altDir = `${backupDir}${path.sep}..${path.sep}backups`;
+      const altIdentity = await settingService.getBackupFileIdentity({ dir: altDir, filename });
+      assert.equal(altIdentity.filePath, expectedRealPath);
+      const keys = (controller as any).getPreviewFailureKeys(expectedRealPath);
+      try {
+        for (let index = 0; index < 5; index++) {
+          const dir = index % 2 === 0 ? backupDir : altDir;
+          const body: any = { dir, filename, password: "wrong-password" };
+          await assert.rejects(() => controller.preview(body), /密码错误/);
+        }
+        await assert.rejects(() => controller.preview({ dir: altDir, filename, password: "wrong-password" }), /过于频繁/);
+        assert.equal(securityCache.get(keys.userKey), 5);
+        assert.equal(securityCache.get(keys.fileKey), 5);
+        assert.equal(crypto.createHash("sha256").update(expectedRealPath).digest("hex").length, 64);
+      } finally {
+        securityCache.delete(keys.userKey);
+        securityCache.delete(keys.fileKey);
+      }
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
 });
