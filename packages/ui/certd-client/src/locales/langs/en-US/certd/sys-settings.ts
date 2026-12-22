@@ -388,7 +388,8 @@ export default {
     deleteFailed: "Failed to delete backup file",
     backupPassword: "ZIP Password",
     backupPasswordPlaceholder: "Optional; encrypt backup with WinZip AES-256",
-    backupPasswordHelper: "The backup ZIP will be encrypted with WinZip AES-256 password encryption. When an RSA public key is also provided, RSA key encryption takes precedence.",
+    backupPasswordHelper:
+      "ZIP password encryption is a compatibility option (WinZip AES-256 with PBKDF2-HMAC-SHA1, 1000 iterations). RSA public-key encryption is recommended for long-term backups and takes precedence when both are provided.",
     backupKey: "RSA Encryption Public Key",
     backupKeyPlaceholder: "Paste a PEM RSA public key to encrypt the backup",
     backupKeyHelper:

@@ -4,6 +4,9 @@ import { securityCache } from "@certd/basic";
 import { DbBackupSettingService } from "../../../modules/db/db-backup-setting-service.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
+const PREVIEW_FAILURE_LIMIT = 5;
+const PREVIEW_FAILURE_TTL_MS = 10 * 60 * 1000;
+
 @Provide()
 @Controller("/api/sys/settings/db-backup")
 export class SysDbBackupController extends BaseController {
@@ -22,6 +25,42 @@ export class SysDbBackupController extends BaseController {
     delete body.privateKey;
     delete body.privateKeyPassphrase;
     delete body.backupPassword;
+  }
+
+  private getPreviewFailureKeys(body: any) {
+    const userId = this.getUserId();
+    const dir = String(body?.dir || "").slice(0, 256);
+    const filename = String(body?.filename || "").slice(0, 256);
+    return {
+      userKey: `db-backup:preview-fail:user:${userId}`,
+      fileKey: `db-backup:preview-fail:file:${userId}:${dir}:${filename}`,
+    };
+  }
+
+  private assertPreviewRateLimit(keys: { userKey: string; fileKey: string }) {
+    const userFailures = Number(securityCache.get(keys.userKey) || 0);
+    const fileFailures = Number(securityCache.get(keys.fileKey) || 0);
+    if (userFailures >= PREVIEW_FAILURE_LIMIT || fileFailures >= PREVIEW_FAILURE_LIMIT) {
+      throw new PermissionException("预览解密尝试过于频繁，请稍后再试");
+    }
+  }
+
+  private isPreviewCredentialError(error: any) {
+    const message = String(error?.message || "");
+    return /密码错误|认证|解密失败|私钥格式无效|口令错误|私钥不匹配/.test(message);
+  }
+
+  private async recordPreviewFailure(body: any, keys: { userKey: string; fileKey: string }) {
+    securityCache.increment(keys.userKey, { ttl: PREVIEW_FAILURE_TTL_MS });
+    const fileFailures = securityCache.increment(keys.fileKey, { ttl: PREVIEW_FAILURE_TTL_MS });
+    await this.auditLog({
+      content: `预览数据库备份解密失败：${String(body?.filename || "")}（同一备份连续失败:${fileFailures}）`,
+    });
+  }
+
+  private clearPreviewFailures(keys: { userKey: string; fileKey: string }) {
+    securityCache.delete(keys.userKey);
+    securityCache.delete(keys.fileKey);
   }
 
   private assertStepUp(verifyToken: string | undefined, action: string) {
@@ -87,6 +126,7 @@ export class SysDbBackupController extends BaseController {
   @Post("/preview", { description: "sys:settings:view", summary: "预览数据库备份内容" })
   async preview(@Body(ALL) body: any) {
     let previewReq: any;
+    let failureKeys: { userKey: string; fileKey: string } | null = null;
     try {
       previewReq = {
         dir: body?.dir,
@@ -101,7 +141,18 @@ export class SysDbBackupController extends BaseController {
       if (body?.privateKeyPassphrase !== undefined) {
         previewReq.privateKeyPassphrase = body.privateKeyPassphrase;
       }
-      return this.ok(await this.service.previewBackup(previewReq));
+      failureKeys = this.getPreviewFailureKeys(body);
+      this.assertPreviewRateLimit(failureKeys);
+      try {
+        const res = await this.service.previewBackup(previewReq);
+        this.clearPreviewFailures(failureKeys);
+        return this.ok(res);
+      } catch (e) {
+        if (this.isPreviewCredentialError(e)) {
+          await this.recordPreviewFailure(body, failureKeys);
+        }
+        throw e;
+      }
     } finally {
       this.clearSensitiveBody(body);
       this.clearSensitiveBody(previewReq);

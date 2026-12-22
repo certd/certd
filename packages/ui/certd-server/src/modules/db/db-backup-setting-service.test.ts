@@ -421,6 +421,9 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(schedule.hasBackupPassword, true);
       assert.equal(JSON.stringify(schedule).includes("cron-pass"), false);
 
+      const keepKey = await service.saveBackupSchedule({ cron: "0 0 3 * * *", filePrefix: "EncSchedule" });
+      assert.equal(keepKey.hasBackupPassword, true);
+      assert.equal(keepKey.backupKey.trim(), keyPair.publicKey.trim());
       const keepPassword = await service.saveBackupSchedule({ cron: "0 0 3 * * *", filePrefix: "EncSchedule", backupKey: "" });
       assert.equal(keepPassword.hasBackupPassword, true);
       assert.equal(keepPassword.backupKey, "");
@@ -666,6 +669,101 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(restored.encryption, "key");
       assert.equal(execFileSync("sqlite3", [dbPath, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "rsa-priority");
     } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+
+  sqliteIt("加密备份解密后数据库恢复失败时清理临时文件并回滚", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-enc-restore-fail-"));
+    try {
+      const { service, signingService, dbConfig } = createServiceFixture(tempDir);
+      const currentDb = path.join(tempDir, "current.sqlite");
+      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'original-before-encrypted-restore');"]);
+      dbConfig.database = currentDb;
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await service.saveBackupDir(backupDir);
+      const signingKey = await signingService.ensureSigningKey();
+      const corruptDump = path.join(tempDir, "corrupt.sqlite");
+      await fs.promises.writeFile(corruptDump, "not a sqlite database");
+      const encryptedFilename = "Certd_db_backup_manual_20261221_120000_abcd1234_v1.48.0_SQLite-encrypt.zip";
+      await createBackupArchive({
+        dumpPath: corruptDump,
+        dumpFilename: "database.sqlite",
+        dbType: "sqlite",
+        outputZipPath: path.join(backupDir, encryptedFilename),
+        withUpload: false,
+        backupSource: "manual",
+        zipPassword: "restore-secret",
+        signingKey,
+        logger,
+      });
+      const beforeTmp = new Set(
+        (await fs.promises.readdir(os.tmpdir())).filter(name => name.startsWith("certd_db_restore_") || name.startsWith("certd_backup_decrypt_"))
+      );
+      await assert.rejects(() => service.restoreBackup({ filename: encryptedFilename, password: "restore-secret" }), /SQLite备份文件格式无效/);
+      assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "original-before-encrypted-restore");
+      const backupFiles = await fs.promises.readdir(backupDir);
+      assert.ok(backupFiles.some(name => /_prerestore_/.test(name)));
+      const afterTmp = (await fs.promises.readdir(os.tmpdir())).filter(
+        name => (name.startsWith("certd_db_restore_") || name.startsWith("certd_backup_decrypt_")) && !beforeTmp.has(name)
+      );
+      assert.deepEqual(afterTmp, []);
+      assert.equal(fs.existsSync(path.join(tempDir, "data", ".db-restore-journal.json")), false);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("上传目录交换失败时回滚数据库与上传目录并清理恢复临时目录", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-upload-swap-fail-"));
+    const originalRename = fs.promises.rename;
+    try {
+      const { service, signingService, dbConfig } = createServiceFixture(tempDir);
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const targetDb = path.join(tempDir, "target.sqlite");
+      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'current-original');"]);
+      execFileSync("sqlite3", [targetDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'target-should-rollback');"]);
+      dbConfig.database = currentDb;
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await service.saveBackupDir(backupDir);
+      const currentUploadDir = path.join(tempDir, "data", "upload");
+      await fs.promises.mkdir(currentUploadDir, { recursive: true });
+      await fs.promises.writeFile(path.join(currentUploadDir, "keep.txt"), "original-upload");
+      const targetUploadDir = path.join(tempDir, "target-upload");
+      await fs.promises.mkdir(targetUploadDir, { recursive: true });
+      await fs.promises.writeFile(path.join(targetUploadDir, "restored.txt"), "target-upload");
+      const signingKey = await signingService.ensureSigningKey();
+      const targetBackup = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: targetDb },
+        backupDir,
+        uploadDir: targetUploadDir,
+        withUpload: true,
+        signingKey,
+        backupSource: "manual",
+        logger,
+      });
+      let failedOnce = false;
+      (fs.promises as any).rename = async (oldPath: any, newPath: any) => {
+        if (!failedOnce && path.resolve(newPath) === path.resolve(currentUploadDir) && String(oldPath).includes(".upload-restore-")) {
+          failedOnce = true;
+          throw new Error("模拟上传目录交换失败");
+        }
+        return await originalRename(oldPath, newPath);
+      };
+      await assert.rejects(() => service.restoreBackup({ filename: targetBackup.filename, overwriteUploads: true }), /模拟上传目录交换失败/);
+      assert.equal(failedOnce, true);
+      assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "current-original");
+      assert.equal(await fs.promises.readFile(path.join(currentUploadDir, "keep.txt"), "utf8"), "original-upload");
+      assert.equal(fs.existsSync(path.join(currentUploadDir, "restored.txt")), false);
+      const dataDir = path.join(tempDir, "data");
+      const entries = await fs.promises.readdir(dataDir);
+      assert.equal(entries.some(name => name.startsWith(".upload-restore-")), false);
+      assert.equal(fs.existsSync(path.join(dataDir, ".db-restore-journal.json")), false);
+    } finally {
+      (fs.promises as any).rename = originalRename;
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });

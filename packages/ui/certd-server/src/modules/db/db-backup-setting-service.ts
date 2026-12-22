@@ -625,7 +625,7 @@ export class DbBackupSettingService {
     const pgDumpPath = String(req.pgDumpPath || "").trim();
     const retainDays = normalizeRetainDays(req.retainDays);
     const maxBackupCount = this.normalizeScheduleMaxBackupCount(req.maxBackupCount);
-    const backupKey = String(req.backupKey || "").trim();
+    const backupKey = req.backupKey === undefined ? setting.scheduleBackupKey || "" : String(req.backupKey || "").trim();
     if (backupKey) {
       loadBackupPublicKey(backupKey);
     }

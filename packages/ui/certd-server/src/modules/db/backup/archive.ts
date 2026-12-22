@@ -112,6 +112,9 @@ function parseKeyArchiveHeader(header: Buffer, fileSize: number): ParsedKeyArchi
   if (header.readUInt8(8) !== KEY_FORMAT_VERSION || header.readUInt8(9) !== KEY_CIPHER_AES_256_GCM || header.readUInt8(10) !== KEY_ALG_RSA_OAEP_SHA256) {
     throw new Error("不支持的加密备份文件版本或算法");
   }
+  if (header.readUInt8(11) !== 0) {
+    throw new Error("加密备份文件保留字段无效");
+  }
   const wrappedKeyLength = header.readUInt32BE(12);
   if (wrappedKeyLength <= 0 || wrappedKeyLength > KEY_MAX_WRAPPED_KEY_LENGTH) {
     throw new Error("加密备份文件密钥头长度无效");
@@ -294,6 +297,11 @@ export async function decryptBackupFile(opts: {
     }
     const fixedHeader = await readExact(handle, KEY_HEADER_FIXED_LENGTH, 0);
     const headerInfo = parseKeyArchiveHeader(fixedHeader, stat.size);
+    const modulusLength = Number(privateKey.asymmetricKeyDetails?.modulusLength || 0);
+    const expectedWrappedKeyLength = Math.ceil(modulusLength / 8);
+    if (headerInfo.wrappedKeyLength !== expectedWrappedKeyLength) {
+      throw new Error("加密备份文件密钥长度与私钥不匹配");
+    }
     headerLen = headerInfo.headerLength;
     iv = headerInfo.iv;
     wrappedKey = await readExact(handle, headerInfo.wrappedKeyLength, KEY_HEADER_FIXED_LENGTH);

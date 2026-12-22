@@ -245,7 +245,7 @@ describe("系统备份：加密与解密", () => {
       await fs.promises.writeFile(tamperedHeaderPath, tamperedHeader);
       await assert.rejects(
         () => decryptBackupFile({ inputPath: tamperedHeaderPath, outputPath: decryptedPath, privateKey: keyPair.privateKey }),
-        /解密失败/
+        /保留字段无效/
       );
       assert.equal(fs.existsSync(decryptedPath), false);
 
@@ -310,4 +310,87 @@ describe("系统备份：RSA加密失败清理", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("RSA加密文件异常口令、篡改、截断、非法头部与大小限制均被拒绝且不留下明文输出", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-rsa-errors-"));
+    try {
+      const inputPath = path.join(tempDir, "input.zip");
+      const encryptedPath = path.join(tempDir, "data.zip.enc");
+      await fs.promises.writeFile(inputPath, Buffer.from("rsa-test-content-".repeat(200)));
+      const keyPair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const otherPair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      await encryptBackupFile({ inputPath, outputPath: encryptedPath, publicKey: keyPair.publicKey });
+      const buffer = await fs.promises.readFile(encryptedPath);
+      const wrappedKeyLength = buffer.readUInt32BE(12);
+      const cipherOffset = 28 + wrappedKeyLength;
+      let outputIndex = 0;
+      const assertDecryptRejected = async (input: string, pattern: RegExp, privateKey = keyPair.privateKey, passphrase?: string) => {
+        const outputPath = path.join(tempDir, `decrypted-${outputIndex++}.zip`);
+        await assert.rejects(() => decryptBackupFile({ inputPath: input, outputPath, privateKey, passphrase }), pattern);
+        assert.equal(fs.existsSync(outputPath), false);
+      };
+
+      await assertDecryptRejected(encryptedPath, /解密失败/, otherPair.privateKey);
+      const longKeyPair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 3072,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      await assertDecryptRejected(encryptedPath, /密钥长度与私钥不匹配/, longKeyPair.privateKey);
+
+      const passKeyPair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem", cipher: "aes-256-cbc", passphrase: "correct-pass" },
+      });
+      const passEncryptedPath = path.join(tempDir, "pass.zip.enc");
+      await encryptBackupFile({ inputPath, outputPath: passEncryptedPath, publicKey: passKeyPair.publicKey });
+      await assertDecryptRejected(passEncryptedPath, /私钥格式无效|口令错误|解密失败/, passKeyPair.privateKey);
+      await assertDecryptRejected(passEncryptedPath, /私钥格式无效|口令错误|解密失败/, passKeyPair.privateKey, "wrong-pass");
+      const passOutput = path.join(tempDir, "pass-decrypted.zip");
+      await decryptBackupFile({ inputPath: passEncryptedPath, outputPath: passOutput, privateKey: passKeyPair.privateKey, passphrase: "correct-pass" });
+      assert.deepEqual(await fs.promises.readFile(passOutput), await fs.promises.readFile(inputPath));
+
+      const writeTampered = async (name: string, offset: number, xor = 0xff) => {
+        const tampered = Buffer.from(buffer);
+        tampered[offset] ^= xor;
+        const target = path.join(tempDir, name);
+        await fs.promises.writeFile(target, tampered);
+        return target;
+      };
+      await assertDecryptRejected(await writeTampered("tamper-wrapped.zip.enc", 28 + wrappedKeyLength - 1), /解密失败/);
+      await assertDecryptRejected(await writeTampered("tamper-iv.zip.enc", 16), /解密失败/);
+      await assertDecryptRejected(await writeTampered("tamper-cipher.zip.enc", cipherOffset), /解密失败/);
+      await assertDecryptRejected(await writeTampered("tamper-tag.zip.enc", buffer.length - 1), /解密失败/);
+      await assertDecryptRejected(await writeTampered("bad-version.zip.enc", 8), /不支持的加密备份文件版本或算法/);
+      await assertDecryptRejected(await writeTampered("bad-cipher.zip.enc", 9), /不支持的加密备份文件版本或算法/);
+      await assertDecryptRejected(await writeTampered("bad-keyalg.zip.enc", 10), /不支持的加密备份文件版本或算法/);
+      await assertDecryptRejected(await writeTampered("bad-reserved.zip.enc", 11), /保留字段无效/);
+      const truncatedPath = path.join(tempDir, "truncated.zip.enc");
+      await fs.promises.writeFile(truncatedPath, buffer.subarray(0, 40));
+      await assertDecryptRejected(truncatedPath, /不完整或已损坏/);
+
+      const largeInput = path.join(tempDir, "large-input.bin");
+      const largeEncrypted = path.join(tempDir, "large.zip.enc");
+      await fs.promises.writeFile(largeInput, crypto.randomBytes(20000));
+      await encryptBackupFile({ inputPath: largeInput, outputPath: largeEncrypted, publicKey: keyPair.publicKey });
+      const limitedOutput = path.join(tempDir, "limited-output.bin");
+      await assert.rejects(
+        () => decryptBackupFile({ inputPath: largeEncrypted, outputPath: limitedOutput, privateKey: keyPair.privateKey, limits: { maxArchiveBytes: 1 } }),
+        /加密备份文件大小超过限制/
+      );
+      assert.equal(fs.existsSync(limitedOutput), false);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
 });

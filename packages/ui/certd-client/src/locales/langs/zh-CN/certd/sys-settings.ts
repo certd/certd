@@ -383,7 +383,7 @@ export default {
     deleteFailed: "删除备份文件失败",
     backupPassword: "ZIP压缩密码",
     backupPasswordPlaceholder: "可选，填写后使用WinZip AES-256加密备份",
-    backupPasswordHelper: "填写后备份ZIP将使用WinZip AES-256密码加密；同时填写RSA公钥时优先使用RSA公钥加密。",
+    backupPasswordHelper: "ZIP密码为兼容性加密方案（WinZip AES-256，PBKDF2-HMAC-SHA1 1000次迭代）；长期备份推荐使用RSA公钥加密，同时填写RSA公钥时优先使用公钥。",
     backupKey: "RSA加密公钥",
     backupKeyPlaceholder: "粘贴 PEM 格式 RSA 公钥，使用RSA公钥加密备份",
     backupKeyHelper: "公钥加密后恢复时需要对应私钥解密；预览/恢复时私钥会通过请求发送到 Certd 服务端内存，可点击生成密钥，私钥仅在生成时展示一次",
