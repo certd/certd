@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ILogger } from "@certd/basic";
 import type { DbBackupConfig, DbBackupType } from "./common.js";
@@ -20,7 +21,15 @@ import {
   resolvePsqlExecutable,
   type MysqlClientFlavor,
 } from "./database.js";
-import { extractBackupZipEntryToFile, verifyBackupZip, type BackupManifest, type BackupZipLimits } from "./archive.js";
+import {
+  decryptBackupFile,
+  detectBackupEncryption,
+  extractBackupZipEntryToFile,
+  verifyBackupZip,
+  type BackupEncryption,
+  type BackupManifest,
+  type BackupZipLimits,
+} from "./archive.js";
 import { checkBackupInstanceIdentity, verifyBackupManifestSignature, type BackupInstanceCheck, type BackupSignatureState } from "./signing.js";
 
 export type RestoreJournalState = "PREPARING" | "DB_RESTORED" | "UPLOAD_COMMITTED" | "COMPLETED" | "CRITICAL";
@@ -265,25 +274,108 @@ const SQLITE_FILE_MAGIC = Buffer.from("SQLite format 3\u0000", "ascii");
 export type BackupArchiveAccess = {
   zipPath: string;
   manifest: BackupManifest;
+  encryption: BackupEncryption;
+  cleanup?: () => Promise<void>;
 };
 
 export type OpenBackupArchiveOptions = {
   filePath: string;
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  tempDir?: string;
   zipLimits?: Partial<BackupZipLimits>;
   timeoutMs?: number;
   logger: ILogger;
   signal?: AbortSignal;
 };
 
-export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise<BackupArchiveAccess> {
-  const manifest = await verifyBackupZip(opts.filePath, {
+type ResolvedBackupArchiveZip = {
+  zipPath: string;
+  password?: string;
+  encryption: BackupEncryption;
+  manifest: BackupManifest;
+};
+
+async function openBackupArchiveZip(opts: {
+  filePath: string;
+  tempDir: string;
+  encryption?: BackupEncryption | "unknown";
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+  zipLimits?: Partial<BackupZipLimits>;
+  timeoutMs?: number;
+}): Promise<ResolvedBackupArchiveZip> {
+  const encryption = opts.encryption ?? (await detectBackupEncryption(opts.filePath));
+  if (encryption === "unknown") {
+    throw new Error("备份文件格式无效或不是支持的备份归档");
+  }
+  if (encryption === "password" && !opts.password) {
+    throw new Error("备份ZIP已使用密码加密，请提供ZIP密码");
+  }
+  if (encryption === "key" && !opts.privateKey) {
+    throw new Error("备份文件已使用RSA公钥加密，请提供对应私钥");
+  }
+  let zipPath = opts.filePath;
+  if (encryption === "key") {
+    zipPath = path.join(opts.tempDir, "decrypted_backup.zip");
+    await decryptBackupFile({
+      inputPath: opts.filePath,
+      outputPath: zipPath,
+      privateKey: opts.privateKey as string,
+      passphrase: opts.privateKeyPassphrase,
+    });
+  }
+  const zipPassword = encryption === "password" ? opts.password : undefined;
+  const manifest = await verifyBackupZip(zipPath, {
+    password: zipPassword,
     limits: opts.zipLimits,
     timeoutMs: opts.timeoutMs,
   });
   return {
-    zipPath: opts.filePath,
+    zipPath,
+    password: zipPassword,
+    encryption,
     manifest,
   };
+}
+
+export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise<BackupArchiveAccess> {
+  const encryption = await detectBackupEncryption(opts.filePath);
+  let tempDir = opts.tempDir;
+  let createdTempDir = false;
+  if (encryption === "key" && !tempDir) {
+    tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "certd_db_open_"));
+    createdTempDir = true;
+  }
+  try {
+    const opened = await openBackupArchiveZip({
+      filePath: opts.filePath,
+      tempDir: tempDir || "",
+      encryption,
+      password: opts.password,
+      privateKey: opts.privateKey,
+      privateKeyPassphrase: opts.privateKeyPassphrase,
+      zipLimits: opts.zipLimits,
+      timeoutMs: opts.timeoutMs,
+    });
+    return {
+      zipPath: opened.zipPath,
+      manifest: opened.manifest,
+      encryption: opened.encryption,
+      cleanup: createdTempDir
+        ? async () => {
+            await fs.promises.rm(tempDir as string, { recursive: true, force: true }).catch(() => undefined);
+          }
+        : undefined,
+    };
+  } catch (e) {
+    if (createdTempDir && tempDir) {
+      await fs.promises.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    throw e;
+  }
 }
 
 function isMysqlGroup(type: string) {
@@ -1231,6 +1323,9 @@ export type UploadRestoreResult = {
 export async function restoreDatabaseFromBackup(opts: {
   filePath: string;
   config: DbBackupConfig;
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   dataDir?: string;
@@ -1244,7 +1339,7 @@ export async function restoreDatabaseFromBackup(opts: {
   beforeRestore?: (manifest: BackupManifest) => Promise<void>;
   logger: ILogger;
   signal?: AbortSignal;
-}): Promise<{ manifest: BackupManifest; databaseFile: string; signature: BackupSignatureState; instanceCheck: BackupInstanceCheck; uploads?: UploadRestoreResult }> {
+}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupEncryption; signature: BackupSignatureState; instanceCheck: BackupInstanceCheck; uploads?: UploadRestoreResult }> {
   const restoreTimeoutMs = opts.timeoutMs ?? 30 * 60 * 1000;
   const restoreDeadline = Date.now() + restoreTimeoutMs;
   const remainingTimeoutMs = () => {
@@ -1263,14 +1358,15 @@ export async function restoreDatabaseFromBackup(opts: {
     if (opts.backupDir) {
       await probeWritableDirectory(path.resolve(opts.backupDir), "备份目录");
     }
-    const manifest = await verifyBackupZip(opts.filePath, {
-      limits: opts.zipLimits,
+    const opened = await openBackupArchiveZip({
+      filePath: opts.filePath,
+      tempDir,
+      password: opts.password,
+      privateKey: opts.privateKey,
+      privateKeyPassphrase: opts.privateKeyPassphrase,
+      zipLimits: opts.zipLimits,
       timeoutMs: remainingTimeoutMs(),
     });
-    const opened = {
-      zipPath: opts.filePath,
-      manifest,
-    };
     const signature = verifyBackupManifestSignature(opened.manifest, opts.trustedSigningPublicKeys || []);
     if (signature.status === "invalid") {
       throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），内容可能已被篡改，禁止恢复`);
@@ -1334,6 +1430,7 @@ export async function restoreDatabaseFromBackup(opts: {
     }
     const dumpPath = path.join(tempDir, `restore_${opened.manifest.database_type === "sqlite" ? "db.sqlite" : "dump.sql"}`);
     const extracted = await extractBackupZipEntryToFile(opened.zipPath, databaseFile, dumpPath, {
+      password: opened.password,
       limits: opts.zipLimits,
       timeoutMs: remainingTimeoutMs(),
     });
@@ -1350,6 +1447,7 @@ export async function restoreDatabaseFromBackup(opts: {
       }
       const uploadTempPath = path.join(tempDir, `upload_entry_${index}`);
       const extractedUpload = await extractBackupZipEntryToFile(opened.zipPath, uploadEntry.name, uploadTempPath, {
+        password: opened.password,
         limits: opts.zipLimits,
         timeoutMs: remainingTimeoutMs(),
       });
@@ -1511,6 +1609,7 @@ export async function restoreDatabaseFromBackup(opts: {
       return {
         manifest: opened.manifest,
         databaseFile,
+        encryption: opened.encryption,
         signature,
         instanceCheck,
         uploads,

@@ -59,6 +59,29 @@
               <a-switch v-model:checked="backupForm.withUpload" />
               <span class="helper ml-2">{{ t("certd.sys.settings.dbBackup.withUploadHelper") }}</span>
             </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.backupPassword')">
+              <a-input-password v-model:value="backupForm.backupPassword" autocomplete="new-password" :placeholder="t('certd.sys.settings.dbBackup.backupPasswordPlaceholder')" />
+              <div class="db-backup-key-actions">
+                <a-button size="small" @click="onGenerateBackupPassword('backup')">{{ t("certd.sys.settings.dbBackup.generateRandomPassword") }}</a-button>
+                <span class="helper">{{ t("certd.sys.settings.dbBackup.generateRandomPasswordHelper") }}</span>
+              </div>
+              <div class="helper">{{ t("certd.sys.settings.dbBackup.backupPasswordHelper") }}</div>
+              <div v-if="backupForm.backupPassword" class="helper">{{ t("certd.sys.settings.dbBackup.passwordStrength", { strength: passwordStrengthLabel(backupPasswordStrength) }) }}</div>
+              <a-alert
+                v-if="backupForm.backupPassword && !backupForm.backupKey && backupPasswordStrength !== 'strong'"
+                class="mt-2"
+                type="warning"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.weakPasswordWarning')"
+              />
+            </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.backupKey')">
+              <a-textarea v-model:value="backupForm.backupKey" class="db-backup-pem-input" :rows="4" spellcheck="false" :placeholder="t('certd.sys.settings.dbBackup.backupKeyPlaceholder')" />
+              <div class="db-backup-key-actions">
+                <a-button size="small" :loading="keyGenerating" @click="onGenerateBackupKey('backup')">{{ t("certd.sys.settings.dbBackup.generateBackupKey") }}</a-button>
+                <span class="helper">{{ t("certd.sys.settings.dbBackup.backupKeyHelper") }}</span>
+              </div>
+            </a-form-item>
             <a-form-item v-if="backupInfo?.pgDumpPathRequired" :label="t('certd.sys.settings.dbBackup.pgDumpPath')">
               <a-input v-model:value="backupForm.pgDumpPath" :placeholder="t('certd.sys.settings.dbBackup.pgDumpPathPlaceholder')" />
               <div class="helper">{{ t("certd.sys.settings.dbBackup.pgDumpNotFound") }}</div>
@@ -91,6 +114,42 @@
             <a-form-item :label="t('certd.sys.settings.dbBackup.withUpload')">
               <a-switch v-model:checked="scheduleForm.withUpload" />
               <span class="helper ml-2">{{ t("certd.sys.settings.dbBackup.withUploadHelper") }}</span>
+            </a-form-item>
+            <a-form-item :label="t('certd.sys.settings.dbBackup.backupKey')">
+              <a-textarea v-model:value="scheduleForm.backupKey" class="db-backup-pem-input" :rows="4" spellcheck="false" :placeholder="t('certd.sys.settings.dbBackup.backupKeyPlaceholder')" />
+              <div class="db-backup-key-actions">
+                <a-button size="small" :loading="keyGenerating" @click="onGenerateBackupKey('schedule')">{{ t("certd.sys.settings.dbBackup.generateBackupKey") }}</a-button>
+                <span class="helper">{{ t("certd.sys.settings.dbBackup.backupKeyHelper") }}</span>
+              </div>
+            </a-form-item>
+            <a-alert
+              v-if="scheduleForm.backupPasswordInvalid"
+              class="mb-2"
+              type="error"
+              show-icon
+              :message="t('certd.sys.settings.dbBackup.schedulePasswordInvalidTitle')"
+              :description="t('certd.sys.settings.dbBackup.schedulePasswordInvalidDesc')"
+            />
+            <a-form-item :label="t('certd.sys.settings.dbBackup.backupPassword')">
+              <a-input-password
+                v-model:value="scheduleForm.backupPassword"
+                autocomplete="new-password"
+                :placeholder="scheduleForm.hasBackupPassword ? t('certd.sys.settings.dbBackup.schedulePasswordKeepPlaceholder') : t('certd.sys.settings.dbBackup.backupPasswordPlaceholder')"
+              />
+              <div class="db-backup-key-actions">
+                <a-button size="small" @click="onGenerateBackupPassword('schedule')">{{ t("certd.sys.settings.dbBackup.generateRandomPassword") }}</a-button>
+                <span class="helper">{{ t("certd.sys.settings.dbBackup.generateRandomPasswordHelper") }}</span>
+              </div>
+              <div class="helper">{{ t("certd.sys.settings.dbBackup.schedulePasswordHelper") }}</div>
+              <div v-if="scheduleForm.backupPassword" class="helper">{{ t("certd.sys.settings.dbBackup.passwordStrength", { strength: passwordStrengthLabel(schedulePasswordStrength) }) }}</div>
+              <a-alert
+                v-if="scheduleForm.backupPassword && !scheduleForm.backupKey && schedulePasswordStrength !== 'strong'"
+                class="mt-2"
+                type="warning"
+                show-icon
+                :message="t('certd.sys.settings.dbBackup.weakPasswordWarning')"
+              />
+              <a-checkbox v-if="scheduleForm.hasBackupPassword" v-model:checked="scheduleForm.clearBackupPassword">{{ t("certd.sys.settings.dbBackup.clearBackupPassword") }}</a-checkbox>
             </a-form-item>
             <a-form-item v-if="backupInfo?.pgDumpPathRequired" :label="t('certd.sys.settings.dbBackup.pgDumpPath')">
               <a-input v-model:value="scheduleForm.pgDumpPath" :placeholder="t('certd.sys.settings.dbBackup.pgDumpPathPlaceholder')" />
@@ -185,10 +244,34 @@
       </div>
     </a-modal>
 
-    <a-modal v-model:open="previewModalOpen" :title="t('certd.sys.settings.dbBackup.previewTitle', { name: previewFile?.name || '' })" width="820px" :footer="null">
+    <a-modal v-model:open="keyPairModalOpen" :title="t('certd.sys.settings.dbBackup.backupKeyGeneratedTitle')" width="820px" :footer="null" @cancel="closeKeyPairModal">
+      <div class="sys-settings-db-backup">
+        <a-alert class="mb-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.backupKeyGeneratedWarning')" />
+        <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.backupPublicKey") }}</div>
+        <a-textarea class="db-backup-pem-input" :value="generatedKeyPair.publicKey" :rows="4" readonly spellcheck="false" />
+        <a-button size="small" class="mt-2" @click="copyPublicKey(generatedKeyPair.publicKey)">{{ t("certd.sys.settings.dbBackup.copyPublicKey") }}</a-button>
+        <div class="db-backup-section-title mt-4">{{ t("certd.sys.settings.dbBackup.backupPrivateKey") }}</div>
+        <a-textarea class="db-backup-pem-input" :value="generatedKeyPair.privateKey" :rows="6" readonly spellcheck="false" />
+        <a-button size="small" class="mt-2" @click="copyGeneratedPrivateKey">{{ t("certd.sys.settings.dbBackup.copyPrivateKey") }}</a-button>
+        <div class="helper mt-2">{{ t("certd.sys.settings.dbBackup.backupPrivateKeySaveHelper") }}</div>
+        <div class="db-backup-restore-actions">
+          <a-button type="primary" @click="closeKeyPairModal">{{ t("certd.sys.settings.dbBackup.close") }}</a-button>
+        </div>
+      </div>
+    </a-modal>
+
+    <a-modal v-model:open="previewModalOpen" :title="t('certd.sys.settings.dbBackup.previewTitle', { name: previewFile?.name || '' })" width="820px" :footer="null" @cancel="closePreviewModal">
       <div class="sys-settings-db-backup">
         <a-spin :spinning="previewLoading">
-          <template v-if="previewResult">
+          <template v-if="previewResult && previewResult.needCredential">
+            <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.encryptedBackupTitle')" :description="t('certd.sys.settings.dbBackup.encryptedBackupDesc')" />
+            <BackupCredentialForm v-model:credential="previewCredential" :encryption="previewResult.encryption" />
+            <div class="db-backup-restore-actions">
+              <a-button @click="closePreviewModal">{{ t("certd.common.cancel") }}</a-button>
+              <a-button type="primary" :loading="previewLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.decryptPreview") }}</a-button>
+            </div>
+          </template>
+          <template v-else-if="previewResult">
             <a-alert v-if="previewSignatureAlert" class="mb-4" type="warning" show-icon :message="previewSignatureAlert" :description="previewResult.signature?.reason" />
             <div class="db-backup-preview-header">
               <a-tag :color="getSignatureSourceColor(previewResult.signatureSource)">{{ getSignatureSourceLabel(t, previewResult.signatureSource) }}</a-tag>
@@ -234,6 +317,13 @@
               </template>
             </a-table>
           </template>
+          <template v-else>
+            <a-empty :description="t('certd.sys.settings.dbBackup.previewEmpty')" />
+            <div class="db-backup-restore-actions">
+              <a-button @click="closePreviewModal">{{ t("certd.common.cancel") }}</a-button>
+              <a-button type="primary" :loading="previewLoading" @click="runPreview">{{ t("certd.sys.settings.dbBackup.retryPreview") }}</a-button>
+            </div>
+          </template>
         </a-spin>
       </div>
     </a-modal>
@@ -241,7 +331,15 @@
     <a-modal v-model:open="restoreModalOpen" :title="t('certd.sys.settings.dbBackup.restoreTitle', { name: restoreFile?.name || '' })" width="860px" :footer="null" :mask-closable="false" @cancel="closeRestoreModal">
       <div class="sys-settings-db-backup">
         <a-spin :spinning="restoreLoading">
-          <template v-if="restorePreview">
+          <template v-if="restorePreview && restorePreview.needCredential">
+            <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.encryptedBackupTitle')" :description="t('certd.sys.settings.dbBackup.encryptedBackupDesc')" />
+            <BackupCredentialForm v-model:credential="restoreCredential" :encryption="restorePreview.encryption" />
+            <div class="db-backup-restore-actions">
+              <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
+              <a-button type="primary" :loading="restoreLoading" @click="runRestorePreview">{{ t("certd.sys.settings.dbBackup.decryptPreview") }}</a-button>
+            </div>
+          </template>
+          <template v-else-if="restorePreview">
             <a-alert v-if="restoreInstanceAlert" class="mb-4" :type="restoreInstanceAlert.type" show-icon :message="restoreInstanceAlert.message" :description="restoreInstanceAlert.description" />
             <a-alert v-if="restoreSignatureAlert" class="mb-4" type="error" show-icon :message="restoreSignatureAlert.message" :description="restoreSignatureAlert.description" />
             <a-alert
@@ -336,6 +434,7 @@ import CronEditor from "/@/components/cron-editor/index.vue";
 import { useStepUp } from "/@/use/use-step-up";
 import { getSecretAccessToken } from "/@/views/certd/access/api";
 import * as api from "./api";
+import BackupCredentialForm from "./credential-form.vue";
 import createCrudOptions from "./crud";
 import { formatSize, formatTime, getBackupSourceColor, getBackupSourceLabel, getSignatureSourceColor, getSignatureSourceLabel } from "./display";
 
@@ -428,6 +527,8 @@ const backupRunning = ref(false);
 const backupForm = reactive({
   filePrefix: "Certd_db_backup",
   withUpload: true,
+  backupPassword: "",
+  backupKey: "",
   pgDumpPath: "",
 });
 
@@ -444,6 +545,8 @@ async function loadBackupInfo() {
 }
 
 async function openBackupDialog() {
+  backupForm.backupPassword = "";
+  backupForm.backupKey = "";
   backupModalOpen.value = true;
   await loadBackupInfo();
 }
@@ -459,6 +562,8 @@ async function submitBackup() {
       dir: activeDir.value,
       filePrefix: backupForm.filePrefix,
       withUpload: backupForm.withUpload,
+      backupPassword: backupForm.backupPassword || undefined,
+      backupKey: backupForm.backupKey.trim() || undefined,
     };
     if (backupInfo.value?.pgDumpPathRequired) {
       options.pgDumpPath = backupForm.pgDumpPath.trim() || undefined;
@@ -468,6 +573,8 @@ async function submitBackup() {
       message: t("certd.sys.settings.dbBackup.backupSuccess", { filename: res.filename }),
       duration: 6,
     });
+    backupForm.backupPassword = "";
+    backupForm.backupKey = "";
     backupModalOpen.value = false;
     await loadFiles();
   } catch (e: any) {
@@ -484,10 +591,102 @@ const scheduleForm = reactive({
   cron: "",
   filePrefix: "Certd_db_backup",
   withUpload: true,
+  backupKey: "",
+  backupPassword: "",
+  hasBackupPassword: false,
+  backupPasswordInvalid: false,
+  clearBackupPassword: false,
   pgDumpPath: "",
   retainDays: 0,
   maxBackupCount: 0,
 });
+
+function secureRandomInt(max: number) {
+  if (!globalThis.crypto?.getRandomValues) {
+    throw new Error(t("certd.sys.settings.dbBackup.webCryptoUnavailable"));
+  }
+  const limit = Math.floor(0x100000000 / max) * max;
+  const buffer = new Uint32Array(1);
+  while (true) {
+    globalThis.crypto.getRandomValues(buffer);
+    if (buffer[0] < limit) {
+      return buffer[0] % max;
+    }
+  }
+}
+
+function generateRandomPassword(length = 24) {
+  const groups = ["ABCDEFGHJKLMNPQRSTUVWXYZ", "abcdefghijkmnopqrstuvwxyz", "23456789", "@#%^*-_=+"];
+  const allChars = groups.join("");
+  const chars: string[] = groups.map(group => group[secureRandomInt(group.length)]);
+  while (chars.length < length) {
+    chars.push(allChars[secureRandomInt(allChars.length)]);
+  }
+  for (let index = chars.length - 1; index > 0; index--) {
+    const swapIndex = secureRandomInt(index + 1);
+    [chars[index], chars[swapIndex]] = [chars[swapIndex], chars[index]];
+  }
+  return chars.join("");
+}
+
+function onGenerateBackupPassword(target: "backup" | "schedule") {
+  try {
+    const password = generateRandomPassword(24);
+    if (target === "backup") {
+      backupForm.backupPassword = password;
+    } else {
+      scheduleForm.backupPassword = password;
+    }
+    notification.success({ message: t("certd.sys.settings.dbBackup.randomPasswordGenerated") });
+  } catch (e: any) {
+    notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.generateRandomPasswordFailed") });
+  }
+}
+
+function evaluatePasswordStrength(password: string): "" | "weak" | "medium" | "strong" {
+  if (!password) {
+    return "";
+  }
+  let score = 0;
+  if (password.length >= 12) {
+    score++;
+  }
+  if (password.length >= 16) {
+    score++;
+  }
+  if (/[a-z]/.test(password) && /[A-Z]/.test(password)) {
+    score++;
+  }
+  if (/\d/.test(password)) {
+    score++;
+  }
+  if (/[^A-Za-z0-9]/.test(password)) {
+    score++;
+  }
+  if (score <= 2) {
+    return "weak";
+  }
+  if (score <= 3) {
+    return "medium";
+  }
+  return "strong";
+}
+
+function passwordStrengthLabel(level: string) {
+  if (level === "weak") {
+    return t("certd.sys.settings.dbBackup.passwordStrengthWeak");
+  }
+  if (level === "medium") {
+    return t("certd.sys.settings.dbBackup.passwordStrengthMedium");
+  }
+  if (level === "strong") {
+    return t("certd.sys.settings.dbBackup.passwordStrengthStrong");
+  }
+  return "-";
+}
+
+const backupPasswordStrength = computed(() => evaluatePasswordStrength(backupForm.backupPassword));
+const schedulePasswordStrength = computed(() => evaluatePasswordStrength(scheduleForm.backupPassword));
 
 async function openScheduleDialog() {
   scheduleModalOpen.value = true;
@@ -498,6 +697,11 @@ async function openScheduleDialog() {
     scheduleForm.cron = res.cron || "";
     scheduleForm.filePrefix = res.filePrefix || "Certd_db_backup";
     scheduleForm.withUpload = res.withUpload !== false;
+    scheduleForm.backupKey = res.backupKey || "";
+    scheduleForm.backupPassword = "";
+    scheduleForm.hasBackupPassword = res.hasBackupPassword === true;
+    scheduleForm.backupPasswordInvalid = res.backupPasswordInvalid === true;
+    scheduleForm.clearBackupPassword = false;
     scheduleForm.pgDumpPath = res.pgDumpPath || "";
     scheduleForm.retainDays = Number(res.retainDays || 0);
     scheduleForm.maxBackupCount = Number(res.maxBackupCount || 0);
@@ -522,11 +726,16 @@ async function submitSchedule() {
           cron: scheduleForm.cron || "",
           filePrefix: scheduleForm.filePrefix,
           withUpload: scheduleForm.withUpload,
+          backupKey: scheduleForm.backupKey.trim(),
+          backupPassword: scheduleForm.backupPassword || undefined,
+          clearBackupPassword: scheduleForm.clearBackupPassword === true && !scheduleForm.backupPassword,
           pgDumpPath: scheduleForm.pgDumpPath.trim(),
           retainDays: Number(scheduleForm.retainDays || 0),
           maxBackupCount: Number(scheduleForm.maxBackupCount || 0),
           verifyToken,
         });
+        scheduleForm.backupPassword = "";
+        scheduleForm.clearBackupPassword = false;
         scheduleModalOpen.value = false;
         notification.success({ message: t("certd.sys.settings.dbBackup.scheduleSaveSuccess") });
       } catch (e: any) {
@@ -657,6 +866,11 @@ const previewModalOpen = ref(false);
 const previewLoading = ref(false);
 const previewFile = ref<api.DbBackupFileItem | null>(null);
 const previewResult = ref<api.DbBackupPreviewResult | null>(null);
+const previewCredential = ref<api.DbBackupCredentialOptions>({
+  password: "",
+  privateKey: "",
+  privateKeyPassphrase: "",
+});
 const manifest = computed(() => previewResult.value?.manifest || null);
 const summary = computed(() => manifest.value?.database_summary || null);
 const previewFiles = computed(() => manifest.value?.files || []);
@@ -678,18 +892,49 @@ const previewSignatureAlert = computed(() => {
   return null;
 });
 
-async function openPreviewDialog(file: api.DbBackupFileItem) {
-  previewModalOpen.value = true;
+async function runPreview() {
+  if (!previewFile.value) {
+    return;
+  }
   previewLoading.value = true;
-  previewFile.value = file;
-  previewResult.value = null;
   try {
-    previewResult.value = await api.PreviewDbBackup({ dir: activeDir.value, filename: file.name });
+    const res = await api.PreviewDbBackup({
+      dir: activeDir.value,
+      filename: previewFile.value.name,
+      password: previewCredential.value.password || undefined,
+      privateKey: previewCredential.value.privateKey.trim() || undefined,
+      privateKeyPassphrase: previewCredential.value.privateKeyPassphrase || undefined,
+    });
+    previewResult.value = res;
+    if (res?.signatureSource) {
+      previewFile.value.source = res.signatureSource;
+    }
   } catch (e: any) {
     notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.previewFailed") });
   } finally {
     previewLoading.value = false;
   }
+}
+
+function closePreviewModal() {
+  previewModalOpen.value = false;
+  previewCredential.value = {
+    password: "",
+    privateKey: "",
+    privateKeyPassphrase: "",
+  };
+}
+
+async function openPreviewDialog(file: api.DbBackupFileItem) {
+  previewModalOpen.value = true;
+  previewFile.value = file;
+  previewResult.value = null;
+  previewCredential.value = {
+    password: "",
+    privateKey: "",
+    privateKeyPassphrase: "",
+  };
+  await runPreview();
 }
 
 function onDeleteBackupFile(file: api.DbBackupFileItem) {
@@ -733,6 +978,11 @@ const restoreLoading = ref(false);
 const restoreRunning = ref(false);
 const restoreFile = ref<api.DbBackupFileItem | null>(null);
 const restorePreview = ref<api.DbBackupPreviewResult | null>(null);
+const restoreCredential = ref<api.DbBackupCredentialOptions>({
+  password: "",
+  privateKey: "",
+  privateKeyPassphrase: "",
+});
 const overwriteUploads = ref(false);
 const acceptInstanceMismatchRisk = ref(false);
 const restoreManifest = computed(() => restorePreview.value?.manifest || null);
@@ -800,6 +1050,11 @@ function resetRestoreState() {
   restorePreview.value = null;
   overwriteUploads.value = false;
   acceptInstanceMismatchRisk.value = false;
+  restoreCredential.value = {
+    password: "",
+    privateKey: "",
+    privateKeyPassphrase: "",
+  };
 }
 
 function closeRestoreModal() {
@@ -816,7 +1071,13 @@ async function runRestorePreview() {
   }
   restoreLoading.value = true;
   try {
-    const res = await api.PreviewDbBackup({ dir: activeDir.value, filename: restoreFile.value.name });
+    const res = await api.PreviewDbBackup({
+      dir: activeDir.value,
+      filename: restoreFile.value.name,
+      password: restoreCredential.value.password || undefined,
+      privateKey: restoreCredential.value.privateKey.trim() || undefined,
+      privateKeyPassphrase: restoreCredential.value.privateKeyPassphrase || undefined,
+    });
     restorePreview.value = res;
     if (res?.signatureSource && restoreFile.value) {
       restoreFile.value.source = res.signatureSource;
@@ -847,6 +1108,9 @@ async function confirmRestore() {
       const res = await api.RestoreDbBackup({
         dir: activeDir.value,
         filename,
+        password: restoreCredential.value.password || undefined,
+        privateKey: restoreCredential.value.privateKey.trim() || undefined,
+        privateKeyPassphrase: restoreCredential.value.privateKeyPassphrase || undefined,
         overwriteUploads: overwriteUploads.value,
         acceptInstanceMismatchRisk: acceptInstanceMismatchRisk.value,
         verifyToken,
@@ -871,6 +1135,83 @@ async function confirmRestore() {
   };
   const stepUpDesc = restoreInstanceCheck.value?.requiresConfirmation ? t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc") : t("certd.sys.settings.dbBackup.restoreStepUpDesc");
   await openStepUp(t("certd.sys.settings.dbBackup.restoreStepUpTitle"), stepUpDesc, doRestore);
+}
+
+const keyPairModalOpen = ref(false);
+const keyGenerating = ref(false);
+const generatedKeyPair = reactive({
+  publicKey: "",
+  privateKey: "",
+});
+
+function arrayBufferToBase64(buffer: ArrayBuffer) {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function formatPem(base64: string, label: string) {
+  const lines = base64.match(/.{1,64}/g) || [];
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----`;
+}
+
+async function generateBackupRsaKeyPair() {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error(t("certd.sys.settings.dbBackup.webCryptoUnavailable"));
+  }
+  const keyPair = await globalThis.crypto.subtle.generateKey(
+    {
+      name: "RSA-OAEP",
+      modulusLength: 3072,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["encrypt", "decrypt"]
+  );
+  const [spki, pkcs8] = await Promise.all([globalThis.crypto.subtle.exportKey("spki", keyPair.publicKey), globalThis.crypto.subtle.exportKey("pkcs8", keyPair.privateKey)]);
+  return {
+    publicKey: formatPem(arrayBufferToBase64(spki), "PUBLIC KEY"),
+    privateKey: formatPem(arrayBufferToBase64(pkcs8), "PRIVATE KEY"),
+  };
+}
+
+async function onGenerateBackupKey(target: "backup" | "schedule") {
+  keyGenerating.value = true;
+  try {
+    const pair = await generateBackupRsaKeyPair();
+    generatedKeyPair.publicKey = pair.publicKey;
+    generatedKeyPair.privateKey = pair.privateKey;
+    if (target === "backup") {
+      backupForm.backupKey = pair.publicKey;
+    } else {
+      scheduleForm.backupKey = pair.publicKey;
+    }
+    keyPairModalOpen.value = true;
+  } catch (e: any) {
+    notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.generateBackupKeyFailed") });
+  } finally {
+    keyGenerating.value = false;
+  }
+}
+
+function closeKeyPairModal() {
+  keyPairModalOpen.value = false;
+  generatedKeyPair.publicKey = "";
+  generatedKeyPair.privateKey = "";
+}
+
+async function copyGeneratedPrivateKey() {
+  try {
+    await navigator.clipboard.writeText(generatedKeyPair.privateKey);
+    notification.success({ message: t("certd.sys.settings.dbBackup.backupPrivateKeyCopied") });
+  } catch (e) {
+    notification.error({ message: t("certd.sys.settings.dbBackup.backupPrivateKeyCopyFailed") });
+  }
 }
 
 onMounted(async () => {
@@ -1044,6 +1385,13 @@ onMounted(async () => {
     justify-content: flex-end;
     gap: 8px;
     margin-top: 16px;
+  }
+
+  .db-backup-key-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
   }
 }
 
