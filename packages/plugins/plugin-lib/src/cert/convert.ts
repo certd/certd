@@ -189,13 +189,10 @@ export class CertConverter {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    //openssl crl2pkcs7 -nocrl \
-    //     -certfile your_domain.crt \
-    //     -certfile intermediate.crt \
-    //     -out chain.p7b
-    await this.exec("openssl", ["crl2pkcs7", "-nocrl", "-certfile", tmpCrtPath, "-out", p7bPath]);
+    // Windows 和 VPN 客户端通常要求二进制 PKCS#7，内部按 pfx/der/jks 的约定保存为 Base64
+    await this.exec("openssl", ["crl2pkcs7", "-nocrl", "-certfile", tmpCrtPath, "-outform", "DER", "-out", p7bPath]);
     const fileBuffer = fs.readFileSync(p7bPath);
-    const p7bCert = fileBuffer.toString();
+    const p7bCert = fileBuffer.toString("base64");
     fs.unlinkSync(p7bPath);
     return p7bCert;
   }

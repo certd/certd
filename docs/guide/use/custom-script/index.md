@@ -79,6 +79,7 @@ type CertInfo = {
   ic: string; //中间证书
   pfx: string;//PFX证书，base64编码
   der: string;//DER证书，base64编码
+  p7b: string;//PKCS#7证书集合，二进制DER的base64编码
 }
 
 type CustomScriptPlugin = {

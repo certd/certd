@@ -74,6 +74,8 @@ console.log(result.data.detail)
 | `pipelineId` | 按域名查询时，将候选证书限制到指定流水线。 |
 | `format` | 可选 `pem`、`der`、`p12`、`pfx`、`jks`、`one`、`p7b`。省略时返回已有格式。 |
 
+返回字段中 `pfx`、`der`、`jks`、`p7b` 是二进制内容的 Base64 字符串，其中 `p7b` 对应二进制 PKCS#7 证书集合。升级前已保存的 PEM 格式 P7B 会在读取或导出时自动转换。
+
 查询 `www.example.com` 时，如果 `www.example.com` 和 `*.example.com` 两张有效证书都匹配，优先返回覆盖 `www.example.com` 的具体域名证书。证书响应的 `data.detail` 包含 `id`、`domains` 和 `notAfter`。
 
 ### 没有有效证书时自动申请
