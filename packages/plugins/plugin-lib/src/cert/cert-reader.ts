@@ -7,6 +7,7 @@ import { ILogger } from "@certd/basic";
 import dayjs from "dayjs";
 import { uniq } from "lodash-es";
 import JSZip from "jszip";
+import { decodeP7b } from "./p7b.js";
 
 export interface ICertInfoGetter {
   getByPipelineId: (pipelineId: number) => Promise<CertInfo>;
@@ -21,7 +22,7 @@ export type CertInfo = {
   der?: string;
   jks?: string;
   one?: string;
-  p7b?: string;
+  p7b?: string; // PKCS#7证书集合，二进制DER的Base64；兼容历史PEM文本
 };
 
 export type CertReaderHandleContext = {
@@ -110,14 +111,18 @@ export class CertReader {
   }
 
   toCertInfo(format?: string): CertInfo {
+    const cert = this.cert;
+    const p7b = cert.p7b ? decodeP7b(cert.p7b).toString("base64") : undefined;
+    const normalizedCert = p7b && p7b !== cert.p7b ? { ...cert, p7b } : cert;
+
     if (!format) {
-      return this.cert;
+      return normalizedCert;
     }
 
     const formatArr = formats[format];
     const res: any = {};
     formatArr.forEach((key: string) => {
-      res[key] = this.cert[key];
+      res[key] = normalizedCert[key];
     });
     return res;
   }
@@ -217,7 +222,13 @@ export class CertReader {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    if (type === "crt" || type === "key" || type === "ic" || type === "oc" || type === "one" || type === "p7b") {
+    if (type === "p7b") {
+      const p7b = this.cert.p7b;
+      if (!p7b) {
+        return;
+      }
+      fs.writeFileSync(filepath, decodeP7b(p7b));
+    } else if (type === "crt" || type === "key" || type === "ic" || type === "oc" || type === "one") {
       fs.writeFileSync(filepath, this.cert[type]);
     } else {
       fs.writeFileSync(filepath, Buffer.from(this.cert[type], "base64"));
@@ -333,7 +344,7 @@ export class CertReader {
       zip.file("one.pem", cert.one);
     }
     if (cert.p7b) {
-      zip.file("cert.p7b", cert.p7b);
+      zip.file("cert.p7b", decodeP7b(cert.p7b));
     }
     if (cert.pfx) {
       zip.file("cert.pfx", Buffer.from(cert.pfx, "base64"));
