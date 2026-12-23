@@ -514,7 +514,7 @@ class AcmeClient {
             throw new Error('Unable to verify ACME challenge, URL not found');
         }
 
-        const {challenges} = createChallengeFn({logger:this.logger,walkFromAuthoritative: this.opts.walkFromAuthoritative,dnsServers:this.opts.dnsServers,allowPrivateNetworks:this.opts.allowPrivateNetworks,maxRedirects:this.opts.maxRedirects});
+        const {challenges} = createChallengeFn({logger:this.logger,walkFromAuthoritative: this.opts.walkFromAuthoritative,dnsServers:this.opts.dnsServers,allowPrivateNetworks:this.opts.allowPrivateNetworks});
  
         const verify = challenges
         if (typeof verify[challenge.type] === 'undefined') {
