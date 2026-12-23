@@ -363,13 +363,13 @@ export function resolveBackupZipLimits(overrides?: Partial<BackupZipLimits>): Ba
 class FileHandleReader extends Reader<fs.promises.FileHandle> {
   private handle: fs.promises.FileHandle;
   private queue: Promise<unknown> = Promise.resolve();
+  private size: number;
 
   constructor(handle: fs.promises.FileHandle, size: number) {
     super(handle);
     this.handle = handle;
     this.size = size;
   }
-
   readUint8Array(index: number, length: number): Promise<Uint8Array> {
     const result = this.queue.then(async () => {
       if (index < 0 || index >= this.size || length <= 0) {
