@@ -21,6 +21,7 @@ export class NextTerminalAccess extends BaseAccess {
    */
   @AccessInput({
     title: "系统地址",
+    helper: "Next Terminal 访问地址，例如 https://nt.example.com:8088（无需包含 /api）",
     component: {
       name: "a-input",
       allowClear: true,
@@ -35,11 +36,11 @@ export class NextTerminalAccess extends BaseAccess {
    */
   @AccessInput({
     title: "API 令牌",
-    helper: "个人中心->授权令牌->创建令牌",
+    helper: "需先在系统设置->安全->API Key接入开启“允许 API Key 接入”，再到个人中心->访问令牌创建类型为“API 令牌”的令牌",
     component: {
       name: "a-input",
       allowClear: true,
-      placeholder: "NT_xxxxx",
+      placeholder: "请输入 API 令牌",
     },
     required: true,
     encrypt: true,
@@ -112,16 +113,28 @@ export class NextTerminalAccess extends BaseAccess {
     });
   }
 
+  private normalizeBaseUrl(baseUrl: string) {
+    const normalized = this.normalizeEndpoint((baseUrl || "").trim());
+    return normalized.replace(/\/+$/, "").replace(/\/api$/i, "");
+  }
+
   /**
    * 通用 API 调用方法
    */
   async doRequest(req: { url: string; method: "GET" | "POST" | "PUT" | "DELETE"; params?: any; data?: any }) {
+    const baseUrl = this.normalizeBaseUrl(this.baseUrl);
+    if (!baseUrl) {
+      throw new Error("Next Terminal系统地址不能为空");
+    }
+    const apiToken = (this.apiToken || "").trim();
+    if (!apiToken) {
+      throw new Error("Next Terminal API令牌不能为空");
+    }
     const headers = {
-      "X-Auth-Token": `${this.apiToken}`,
+      "X-Auth-Token": apiToken,
       "Content-Type": "application/json",
     };
 
-    const baseUrl = this.normalizeEndpoint(this.baseUrl);
     this.ctx.logger.debug(`Next Terminal API 请求: ${req.method} ${baseUrl}${req.url}`);
 
     const resp = await this.ctx.http.request({
@@ -134,8 +147,8 @@ export class NextTerminalAccess extends BaseAccess {
       validateStatus: () => true, // 不自动抛出异常，让我们自己处理
     });
 
-    if (resp.code > 0) {
-      throw new Error(resp.message);
+    if (resp?.code > 0) {
+      throw new Error(resp.message || "Next Terminal API请求失败");
     }
     return resp;
   }

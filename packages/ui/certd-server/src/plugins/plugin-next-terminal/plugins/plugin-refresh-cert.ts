@@ -75,13 +75,15 @@ export class NextTerminalRefreshCert extends AbstractTaskPlugin {
     const access = (await this.getAccess(this.accessId)) as any;
     const certList = await access.GetCertificateList(req);
 
-    const options = certList.list.map((item: any) => {
-      return {
-        value: item.id,
-        label: `${item.commonName} <${item.id}>`,
-        domain: item.commonName,
-      };
-    });
+    const options = certList.list
+      .filter((item: any) => item.type !== "self-signed")
+      .map((item: any) => {
+        return {
+          value: item.id,
+          label: `${item.commonName} <${item.id}>`,
+          domain: item.commonName,
+        };
+      });
 
     return options;
   }
