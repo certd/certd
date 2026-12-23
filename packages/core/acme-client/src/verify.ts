@@ -5,13 +5,13 @@
 
 import dnsSdk from "dns"
 import net from 'net'
-import https from 'https'
 import { log as defaultLog } from './logger.js'
 import axios from './axios.js'
 import * as util from './util.js'
 import { isPublicUnicastIp } from './util.js'
 import { isAlpnCertificateAuthorizationValid } from './crypto/index.js'
-import { utils } from '@certd/basic'
+import { fetchHttpChallenge } from './http-challenge.js'
+import { getGlobalAgents } from '@certd/basic'
 
 const dns = dnsSdk.promises
 
@@ -42,48 +42,29 @@ export function createChallengeFn(opts = {}) {
  */
 
     async function verifyHttpChallenge(authz, challenge, keyAuthorization, suffix = `/.well-known/acme-challenge/${challenge.token}`) {
+        const { httpChallengePort, httpsChallengePort } = axios.defaults.acmeSettings;
+        const { httpAgent, httpsAgent } = getGlobalAgents();
 
-        async function doQuery(challengeUrl, pinned) {
-            log(`正在测试请求 ${challengeUrl} `)
-            /* May redirect to HTTPS with invalid/self-signed cert - https://letsencrypt.org/docs/challenge-types/#http-01-challenge */
-            const httpsAgent = new https.Agent({ rejectUnauthorized: false });
-
-            log(`Sending HTTP query to ${authz.identifier.value}, suffix: ${suffix}, port: ${httpPort}`);
-            let data = ""
-            try {
-                // 固定到已校验的公网IP，防止DNS重绑定；拒绝私网/保留地址目标
-                const resp = await axios.get(challengeUrl, { httpsAgent, lookup: pinned, maxRedirects: opts.maxRedirects });
-                data = (resp.data || '').replace(/\s+$/, '');
-            } catch (e) {
-                log(`[error] HTTP request error from ${authz.identifier.value}`, e.message);
-                return false
-            }
-
-            if (!data || (data !== keyAuthorization)) {
-                log(`[error] Authorization not found in HTTP response from ${authz.identifier.value}`);
-                return false
-            }
-            return true
-
+        let isAllowedAddress = isPublicUnicastIp;
+        if (opts.allowPrivateNetworks === true) {
+            isAllowedAddress = () => true;
         }
 
-        const httpPort = axios.defaults.acmeSettings.httpChallengePort || 80;
-        let host = authz.identifier.value;
-        if (utils.domain.isIpv6(host)) {
-            host = `[${host}]`;
+        try {
+            await fetchHttpChallenge({
+                hostname: authz.identifier.value,
+                path: suffix,
+                expected: keyAuthorization,
+                isAllowedAddress,
+                httpPort: httpChallengePort,
+                httpsPort: httpsChallengePort,
+                httpAgent,
+                httpsAgent,
+                log,
+            });
+        } catch (e) {
+            throw new Error(`[error] HTTP-01 验证失败，请检查验证文件是否可以通过 HTTP 80 端口访问：${e.message}`);
         }
-        const pinned = await resolvePublicPinnedLookup(authz.identifier.value, log, opts.allowPrivateNetworks === true);
-        const challengeUrl = `http://${host}:${httpPort}${suffix}`;
-
-        if (!await doQuery(challengeUrl, pinned)) {
-            const httpsPort = axios.defaults.acmeSettings.httpsChallengePort || 443;
-            const httpsChallengeUrl = `https://${host}:${httpsPort}${suffix}`;
-            const res = await doQuery(httpsChallengeUrl, pinned)
-            if (!res) {
-                throw new Error(`[error] 验证失败，请检查以上测试url是否可以正常访问`);
-            }
-        }
-
 
         log(`Key authorization match for ${challenge.type}/${authz.identifier.value}, ACME challenge verified`);
         return true;
@@ -269,22 +250,3 @@ export function createChallengeFn(opts = {}) {
 
 
 // createChallengeFn({logger:{info:console.log}}).walkDnsChallengeRecord("handfree.work")
-
-
-/** 解析目标全部地址并校验公网性，返回固定到首个合格地址的lookup（防DNS重绑定）。 */
-export async function resolvePublicPinnedLookup(hostname, logger = defaultLog, allowPrivateNetworks = false) {
-    const addresses = await dns.lookup(hostname, { all: true, verbatim: true });
-    if (!addresses.length) {
-        throw new Error(`[error] 域名解析失败：${hostname}`);
-    }
-    for (const item of addresses) {
-        if (!allowPrivateNetworks && !isPublicUnicastIp(item.address)) {
-            throw new Error(`[error] 挑战目标指向非公网地址，已拒绝预检：${hostname} -> ${item.address}`);
-        }
-    }
-    const first = addresses[0];
-    return (hostname2, options, callback) => {
-        const family = first.family;
-        callback(null, first.address, family);
-    };
-}
