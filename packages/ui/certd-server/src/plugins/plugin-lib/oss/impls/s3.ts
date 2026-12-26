@@ -1,5 +1,4 @@
 import { BaseOssClient, OssFileItem } from "../api.js";
-import path from "node:path";
 import { S3Access } from "../../s3/access.js";
 import fs from "fs";
 import dayjs from "dayjs";
@@ -8,12 +7,53 @@ import { pipeline } from "node:stream/promises";
 export default class S3OssClientImpl extends BaseOssClient<S3Access> {
   client!: any;
   join(...strs: string[]) {
-    const str = super.join(...strs);
-    if (str.startsWith("/")) {
-      return str.substring(1);
+    // S3对象Key不是文件系统路径：只清理组件拼接边界的前导 / 与 ./，保留组件内部的 .、// 语义，拒绝 .. 防止越界或误操作其他Key
+    const normalizedParts = strs
+      .filter(item => item !== undefined && item !== null && String(item) !== "")
+      .map(item => this.normalizeJoinPart(String(item)))
+      .filter(item => item !== "");
+    if (!normalizedParts.length) {
+      return "";
     }
-    return str;
+    let key = normalizedParts[0];
+    for (let index = 1; index < normalizedParts.length; index++) {
+      const part = normalizedParts[index];
+      if (key.endsWith("/")) {
+        key += part;
+      } else {
+        key += "/" + part;
+      }
+    }
+    this.assertValidKey(key);
+    return key;
   }
+
+  private assertValidKey(key: string) {
+    const segments = key.replaceAll("\\", "/").split("/");
+    if (segments.includes("..")) {
+      throw new Error("S3对象Key不允许包含..路径");
+    }
+  }
+
+  private normalizeJoinPart(part: string) {
+    let normalized = part.replaceAll("\\", "/");
+    while (normalized.startsWith("./") || normalized.startsWith("/")) {
+      if (normalized.startsWith("./")) {
+        normalized = normalized.slice(2);
+      } else {
+        normalized = normalized.slice(1);
+      }
+    }
+    if (normalized === ".") {
+      return "";
+    }
+    // 组件尾部的连续/属于拼接边界，统一保留一个；组件内部的//原样保留
+    if (normalized.endsWith("//")) {
+      normalized = normalized.replace(/\/+$/, "/");
+    }
+    return normalized;
+  }
+
   async init() {
     // import { S3Client } from "@aws-sdk/client-s3";
     //@ts-ignore
@@ -69,7 +109,7 @@ export default class S3OssClientImpl extends BaseOssClient<S3Access> {
   async upload(filePath: string, fileContent: Buffer | string) {
     // @ts-ignore
     const { PutObjectCommand } = await this.access.importRuntime("@aws-sdk/client-s3");
-    const key = path.join(this.rootDir, filePath);
+    const key = this.join(this.rootDir, filePath);
     this.logger.info(`开始上传文件: ${key}`);
     const params = {
       Bucket: this.access.bucket, // The name of the bucket. For example, 'sample_bucket_101'.
@@ -86,6 +126,8 @@ export default class S3OssClientImpl extends BaseOssClient<S3Access> {
   async remove(filePath: string, opts?: { joinRootDir?: boolean }) {
     if (opts?.joinRootDir !== false) {
       filePath = this.join(this.rootDir, filePath);
+    } else {
+      this.assertValidKey(filePath);
     }
     const key = filePath;
     // @ts-ignore
