@@ -58,6 +58,7 @@
       </a-tabs>
     </div>
     <template #footer>
+      <a-button :loading="caCertLoading" @click="downloadCaCert">{{ t("certd.localCa.download") }}</a-button>
       <a-button :loading="publicKeyLoading" @click="downloadPublicKey">{{ t("certd.localCa.downloadPublicKey") }}</a-button>
       <a-button :disabled="row?.exportDisabled" @click="props.onExport?.(row)">{{ t("certd.localCa.export") }}</a-button>
       <a-button @click="openCrl">{{ t("certd.localCa.viewCrl") }}</a-button>
@@ -168,6 +169,7 @@ const row = ref<any>(null);
 const cert = ref<any>(null);
 const crlInfo = ref<any>(null);
 const publicKeyLoading = ref(false);
+const caCertLoading = ref(false);
 const acmeEnabling = ref(false);
 
 const subject = computed(() => parseJson(row.value?.subject, {}));
@@ -263,6 +265,28 @@ async function enableAcme() {
   }
 }
 
+async function downloadCaCert() {
+  caCertLoading.value = true;
+  try {
+    const res = await localCaApi.DownloadCert(row.value.id);
+    const headers = res?.headers;
+    const disposition = (typeof headers?.get === "function" ? headers.get("content-disposition") : undefined) || headers?.["content-disposition"] || headers?.["Content-Disposition"];
+    downloadBlob(res.data, getDownloadFilename(disposition, `local-ca-${row.value.id}.pem`));
+  } catch (e: any) {
+    notification.error({ message: String(e?.message || e) });
+  } finally {
+    caCertLoading.value = false;
+  }
+}
+
+function getDownloadFilename(disposition: string | undefined, fallback: string) {
+  if (!disposition) {
+    return fallback;
+  }
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return match?.[1] || fallback;
+}
+
 async function downloadPublicKey() {
   publicKeyLoading.value = true;
   try {
@@ -288,8 +312,8 @@ function downloadCrl() {
   window.open(`${baseUrl.value}/api/sys/local-ca/crl?id=${row.value.id}&format=pem`);
 }
 
-function downloadBlob(content: string, filename: string) {
-  const blob = new Blob([content], { type: "application/x-pem-file" });
+function downloadBlob(content: string | Blob, filename: string) {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: "application/x-pem-file" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

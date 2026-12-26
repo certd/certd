@@ -172,6 +172,15 @@ export const localCaApi = {
     });
   },
 
+  async DownloadCert(id: number) {
+    return await req({
+      url: apiPrefix + "/download",
+      method: "get",
+      params: { id },
+      responseType: "blob",
+    });
+  },
+
   async GetPublicKey(id: number) {
     return await req({
       url: apiPrefix + "/publicKey",
