@@ -984,7 +984,7 @@ export class PluginService extends BaseService<PluginEntity> {
               id: existingRecord.id,
               score: itemFromStore.score,
               downloadCount: itemFromStore.downloadCount,
-              latestVersion: itemFromStore.version,
+              latest: itemFromStore.latest,
               developerId: itemFromStore.developerId,
               vip: itemFromStore.vip,
               dependPlugins: itemFromStore.dependPlugins,
@@ -1000,6 +1000,7 @@ export class PluginService extends BaseService<PluginEntity> {
               id: existingRecord.id,
               ...itemFromStore,
               installed: false,
+              latest: itemFromStore.latest,
             };
             await this.updateById(updateBean);
           }
