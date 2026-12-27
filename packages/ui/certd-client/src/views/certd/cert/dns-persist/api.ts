@@ -58,11 +58,11 @@ export async function CheckRecord(body: { hostRecord: string; recordValue: strin
   });
 }
 
-export async function Verify(id: number) {
+export async function Verify(id: number, wildcard?: boolean) {
   return await request({
     url: apiPrefix + "/verify",
     method: "post",
-    data: { id },
+    data: { id, wildcard },
   });
 }
 

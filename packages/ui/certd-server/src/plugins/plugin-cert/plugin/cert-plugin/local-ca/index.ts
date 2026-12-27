@@ -645,7 +645,7 @@ if (localCaInput.domainsVerifyPlan) localCaInput.domainsVerifyPlan.mergeScript =
     if (form.challengeType === 'cname') return '请按照上面的提示，给要申请证书的域名添加CNAME记录，添加后，点击验证，验证成功后不要删除记录，申请和续期证书会一直用它';
     if (form.challengeType === 'http') return '请按照上面的提示，给每个域名设置文件上传配置，证书申请过程中会上传校验文件到网站根目录文件夹下，请确保该校验文件可以公网http访问到';
     if (form.challengeType === 'dnses') return '给每个域名单独配置dns提供商';
-    if (form.challengeType === 'dns-persist') return '请先创建并校验_validation-persist TXT持久记录，校验成功后才能提交流水线';
+    if (form.challengeType === 'dns-persist') return '请先创建并校验 _validation-persist TXT 持久记录，校验成功后才能提交流水线';
     return '';
   })
 }`;

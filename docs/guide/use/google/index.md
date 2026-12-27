@@ -34,4 +34,8 @@ DNS 持久验证使用与 Google ACME 账号绑定的长期 TXT 记录。只要�
 3. 手动添加后点击 **校验**。自动创建可以等待后台校验，也可手动检查。确认状态变为 **有效**，再保存流水线并运行。
 4. 保留 TXT 供后续续期。更换 ACME 账号后，使用新账号生成对应记录并重新校验。
 
+Certd 生成的记录带有 `policy=wildcard`，对该域名及其所有下级域名、泛域名都有效。例如 `_validation-persist.example.com` 校验有效后，使用同一账号申请 `www.example.com` 或 `*.app.example.com` 会直接复用它，不需要再为子域名添加 TXT。
+
+也可以使用自己创建的 TXT，不必与 Certd 给出的值逐字相同，只要签发方和 `accounturi` 正确且未过期即可。没有 `policy=wildcard` 的记录只能用于该域名自身，申请泛域名证书或供子域名复用时必须带上。
+
 如果校验迟迟不成功，核对 TXT 是否写入正确的权威 DNS 区域，以及控制台是否重复附加了域名。任务提示 CA 不支持 `dns-persist-01` 时，可为该证书改用 [DNS 直接验证](../cert/validation.md#dns-直接验证)。

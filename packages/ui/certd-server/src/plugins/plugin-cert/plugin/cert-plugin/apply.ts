@@ -218,7 +218,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
     },
     required: true,
     helper: `1. <b>DNS直接验证</b>：当域名dns解析已被本系统支持时（即下方DNS解析服务商选项中可选），推荐选择此方式
-2.  <b>DNS持久验证</b>：需要先配置ACME账号和_validation-persist持久TXT记录，续期时不再增删DNS记录；当前仅 Google证书 可以申请
+2.  <b>DNS持久验证</b>：需要先配置 ACME 账号和 _validation-persist 持久 TXT 记录，续期时不再增删 DNS 记录；当前仅 Google 证书可以申请
 3.  <b>CNAME代理验证</b>：支持任何注册商的域名，第一次需要手动添加[CNAME记录](#/certd/cname/record)（如果经常申请失败，建议将DNS服务器修改为阿里云/腾讯云的，然后使用DNS直接验证）
 4.  <b>HTTP文件验证</b>：不支持泛域名，需要配置网站文件上传（IP证书必须选它）
 5.  <b>多DNS提供商</b>：每个域名可以选择独立的DNS提供商或校验方式
@@ -320,7 +320,7 @@ export class CertApplyPlugin extends CertApplyBasePlugin {
           }else if (form.challengeType === 'dnses'){
               return '给每个域名单独配置dns提供商'
           }else if (form.challengeType === 'dns-persist'){
-              return '请先创建并校验_validation-persist TXT持久记录，校验成功后才能提交流水线；当前仅 Let\\'s Encrypt 测试环境 可以申请'
+              return '请先创建并校验 _validation-persist TXT 持久记录，校验成功后才能提交流水线；当前仅 Google 证书可以申请'
           }
       })
     }

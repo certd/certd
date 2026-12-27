@@ -99,6 +99,8 @@ export interface DnsChallenge extends ChallengeAbstract {
 
 export interface DnsPersistChallenge extends ChallengeAbstract {
     type: "dns-persist-01";
+    "issuer-domain-names"?: string[];
+    accounturi?: string;
 }
 
 export type Challenge = HttpChallenge | DnsChallenge | DnsPersistChallenge;
