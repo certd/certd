@@ -585,8 +585,7 @@ async function createArchiveInSnapshotDir(opts: {
   });
   const zipPassword = String(opts.zipPassword || "");
   const outputStream = fs.createWriteStream(outputZipPath, { flags: "wx", mode: 0o600 });
-  // @ts-ignore Node Web Stream 与 zip.js 的 DOM WritableStream 类型声明不一致。
-  const zipWriter = new ZipWriter(Writable.toWeb(outputStream), {
+  const zipWriterOptions: any = {
     useWebWorkers: false,
     bufferedWrite: false,
   };
