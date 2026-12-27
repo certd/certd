@@ -5,7 +5,18 @@ import dayjs from "dayjs";
 import type { ILogger } from "@certd/basic";
 import { getCertdVersion, getDbBackupFileKind, hashFile, withTempDir, type DbBackupConfig } from "./common.js";
 import { collectDatabaseSummary, createDatabaseDump, formatDatabaseBackupSummary, type DatabaseBackupSummary } from "./database.js";
-import { buildBackupBaseName, createBackupArchive, isStandardBackupFileName, normalizeBackupSource, type BackupSource } from "./archive.js";
+import {
+  buildBackupBaseName,
+  createBackupArchive,
+  detectBackupEncryption,
+  encryptBackupFile,
+  isStandardBackupFileName,
+  loadBackupPublicKey,
+  normalizeBackupSource,
+  type BackupEncryption,
+  type BackupEncryptionInfo,
+  type BackupSource,
+} from "./archive.js";
 import type { BackupSigningKey, BackupManifestSigner } from "./signing.js";
 
 export const DEFAULT_BACKUP_DIR = "certd_backup";
@@ -21,6 +32,8 @@ export type PrepareDatabaseBackupOptions = {
   uniqueTag?: string;
   certdVersion?: string;
   backupSource?: BackupSource;
+  backupPassword?: string;
+  backupKey?: string;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
   uploadDir?: string;
@@ -33,6 +46,7 @@ export type PreparedDatabaseBackup = {
   path: string;
   size: number;
   sha256: string;
+  encryption: BackupEncryption;
   summary: DatabaseBackupSummary;
   certdVersion?: string;
   createdAt: string;
@@ -57,6 +71,7 @@ export type DatabaseBackupFileItem = {
   name: string;
   size: number;
   mtime: string;
+  encryption: BackupEncryptionInfo;
   filenameModified: boolean;
 };
 
@@ -91,7 +106,7 @@ export function resolveLocalBackupDir(backupDir?: string) {
 }
 
 function isBackupFileName(name: string) {
-  return name.endsWith(".dump") || name.endsWith(".zip");
+  return name.endsWith(".dump") || name.endsWith(".zip") || name.endsWith(".zip.enc");
 }
 
 export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
@@ -128,6 +143,7 @@ export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
       name: entry.name,
       size: fileStat.size,
       mtime: fileStat.mtime.toISOString(),
+      encryption: await detectBackupEncryption(filePath),
       filenameModified: !isStandardBackupFileName(entry.name),
     });
   }
@@ -156,10 +172,22 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     versionLabel,
     dbKind,
   });
+  const backupPassword = String(opts.backupPassword || "");
+  const backupKey = String(opts.backupKey || "").trim();
+  let encryption: BackupEncryption = "none";
+  if (backupKey) {
+    loadBackupPublicKey(backupKey);
+    encryption = "key";
+  } else if (backupPassword) {
+    encryption = "password";
+  }
   const dbTmpFilename = config.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
-  const archiveFilename = `${backupBaseName}.zip`;
+  const archiveBaseName = encryption === "none" ? backupBaseName : `${backupBaseName}-encrypt`;
+  const archiveFilename = encryption === "key" ? `${archiveBaseName}.zip.enc` : `${archiveBaseName}.zip`;
   const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
-  const archivePath = path.resolve(tempDir, archiveFilename);
+  const rawArchiveFilename = encryption === "key" ? `${backupBaseName}.zip` : archiveFilename;
+  const rawArchivePath = path.resolve(tempDir, rawArchiveFilename);
+  const finalArchivePath = path.resolve(tempDir, archiveFilename);
 
   await createDatabaseDump({
     config,
@@ -187,27 +215,45 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     dumpPath: dbTmpPath,
     dumpFilename: dbTmpFilename,
     dbType: config.type,
-    outputZipPath: archivePath,
+    outputZipPath: rawArchivePath,
     uploadDir,
     withUpload,
     databaseSummary,
     certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
     backupSource,
+    zipPassword: encryption === "password" ? backupPassword : undefined,
     signingKey: opts.signingKey,
     signManifest: opts.signManifest,
     logger,
   });
-  logger.info(`数据库备份归档完成:${archivePath}，sha256:${archive.zipSha256}`);
+  logger.info(`数据库备份归档完成:${rawArchivePath}，sha256:${archive.zipSha256}`);
 
-  const stat = await fs.promises.stat(archivePath);
+  let finalSha256 = archive.zipSha256;
+  if (encryption === "key") {
+    try {
+      const encrypted = await encryptBackupFile({
+        inputPath: rawArchivePath,
+        outputPath: finalArchivePath,
+        publicKey: backupKey,
+      });
+      finalSha256 = encrypted.sha256;
+      logger.info(`数据库备份文件已使用RSA公钥加密:${finalArchivePath}，sha256:${finalSha256}`);
+    } finally {
+      // 无论RSA加密成功或失败，都立即删除临时明文ZIP，避免残留或误用
+      await fs.promises.rm(rawArchivePath, { force: true }).catch(() => undefined);
+    }
+  }
+
+  const stat = await fs.promises.stat(finalArchivePath);
   if (!stat.isFile() || stat.size === 0) {
     throw new Error("数据库备份压缩文件为空");
   }
   return {
     filename: archiveFilename,
-    path: archivePath,
+    path: finalArchivePath,
     size: stat.size,
-    sha256: archive.zipSha256,
+    sha256: finalSha256,
+    encryption,
     summary: databaseSummary,
     certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
     createdAt: new Date().toISOString(),

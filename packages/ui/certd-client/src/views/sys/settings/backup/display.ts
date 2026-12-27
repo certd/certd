@@ -62,6 +62,9 @@ export function getSignatureSourceColor(source?: string | null) {
   if (source === "trusted") {
     return "blue";
   }
+  if (source === "encrypted") {
+    return "orange";
+  }
   return "default";
 }
 
@@ -71,6 +74,9 @@ export function getSignatureSourceLabel(t: TranslateFn, source?: string | null) 
   }
   if (source === "trusted") {
     return t("certd.sys.settings.dbBackup.sourceTrusted");
+  }
+  if (source === "encrypted") {
+    return t("certd.sys.settings.dbBackup.sourceEncrypted");
   }
   return t("certd.sys.settings.dbBackup.sourceUnknown");
 }

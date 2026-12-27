@@ -152,6 +152,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
             data: [
               { label: t("certd.sys.settings.dbBackup.sourceLocal"), value: "local", color: "green" },
               { label: t("certd.sys.settings.dbBackup.sourceTrusted"), value: "trusted", color: "blue" },
+              { label: t("certd.sys.settings.dbBackup.sourceEncrypted"), value: "encrypted", color: "orange" },
               { label: t("certd.sys.settings.dbBackup.sourceUnknown"), value: "unknown", color: "default" },
             ],
           }),

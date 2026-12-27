@@ -2,12 +2,15 @@ import { request } from "/@/api/service";
 
 const apiPrefix = "/sys/settings/db-backup";
 
+export type DbBackupEncryption = "none" | "password" | "key" | "unknown";
+
 export type DbBackupFileItem = {
   name: string;
   size: number;
   mtime: string;
+  encryption?: DbBackupEncryption;
   filenameModified?: boolean;
-  source?: "local" | "trusted" | "unknown";
+  source?: "local" | "trusted" | "unknown" | "encrypted";
   backupSource?: "pipeline" | "manual" | null;
 };
 
@@ -22,6 +25,8 @@ export type DbBackupRunOptions = {
   dir?: string;
   filePrefix?: string;
   withUpload?: boolean;
+  backupPassword?: string;
+  backupKey?: string;
   pgDumpPath?: string;
 };
 
@@ -36,7 +41,18 @@ export type DbBackupInfo = {
   pgDumpPathRequired: boolean;
 };
 
-export type DbBackupRestoreOptions = {
+export type DbBackupCredentialOptions = {
+  password?: string;
+  privateKey?: string;
+  privateKeyPassphrase?: string;
+};
+
+export type DbBackupPreviewOptions = DbBackupCredentialOptions & {
+  dir?: string;
+  filename: string;
+};
+
+export type DbBackupRestoreOptions = DbBackupCredentialOptions & {
   dir?: string;
   filename: string;
   pgDumpPath?: string;
@@ -61,6 +77,7 @@ export type DbBackupPreRestoreBackupResult = {
 export type DbBackupRestoreResult = {
   filename: string;
   databaseType: string;
+  encryption?: "none" | "password" | "key";
   instanceCheck?: DbBackupInstanceCheck;
   preRestoreBackupFilename?: string;
   preRestoreBackup?: DbBackupPreRestoreBackupResult | null;
@@ -76,6 +93,7 @@ export type DbBackupRunResult = {
   path: string;
   size: number;
   sha256: string;
+  encryption?: "none" | "password" | "key";
   createdAt: string;
   summary?: any;
 };
@@ -100,6 +118,8 @@ export type DbBackupInstanceCheck = {
 };
 
 export type DbBackupPreviewResult = {
+  needCredential?: boolean;
+  encryption?: "plain" | "password" | "key";
   manifest?: any;
   databaseFile?: string | null;
   filenameModified?: boolean;
@@ -126,12 +146,24 @@ export type DbBackupSchedule = {
   cron: string;
   filePrefix: string;
   withUpload: boolean;
+  backupKey: string;
+  hasBackupPassword: boolean;
+  backupPasswordInvalid?: boolean;
   pgDumpPath: string;
   retainDays: number;
   maxBackupCount: number;
 };
 
-export type DbBackupScheduleSaveRequest = DbBackupSchedule & {
+export type DbBackupScheduleSaveRequest = {
+  cron: string;
+  filePrefix: string;
+  withUpload: boolean;
+  backupPassword?: string;
+  clearBackupPassword?: boolean;
+  backupKey?: string;
+  pgDumpPath?: string;
+  retainDays: number;
+  maxBackupCount: number;
   verifyToken: string;
 };
 
@@ -161,7 +193,7 @@ export async function RunDbBackup(data: DbBackupRunOptions): Promise<DbBackupRun
   });
 }
 
-export async function PreviewDbBackup(data: { dir?: string; filename: string }): Promise<DbBackupPreviewResult> {
+export async function PreviewDbBackup(data: DbBackupPreviewOptions): Promise<DbBackupPreviewResult> {
   return await request({
     url: `${apiPrefix}/preview`,
     method: "post",
