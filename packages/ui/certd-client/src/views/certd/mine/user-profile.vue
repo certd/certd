@@ -105,7 +105,10 @@
                   <fs-icon icon="ion:finger-print" class="icon" />
                 </div>
                 <div class="passkey-info">
-                  <div class="passkey-name">{{ passkey.deviceName }}</div>
+                  <div class="passkey-name">
+                    {{ passkey.deviceName }}
+                    <a-tag v-if="passkey.disabled" color="red" class="ml-2">已停用</a-tag>
+                  </div>
                   <div class="passkey-meta flex items-center">
                     <span class="meta-item flex items-center">
                       <fs-icon icon="ion:globe-outline" class="meta-icon" />
@@ -117,11 +120,19 @@
                     </span>
                     <span class="meta-item flex items-center">
                       <fs-icon icon="ion:time-outline" class="meta-icon" />
-                      最近使用：<fs-time-humanize :model-value="passkey.updateTime" />
+                      最近使用：
+                      <template v-if="passkey.lastUsedAt">
+                        <fs-time-humanize :model-value="passkey.lastUsedAt" />
+                      </template>
+                      <template v-else>从未使用</template>
                     </span>
                   </div>
                 </div>
-                <a-button type="primary" danger class="remove-btn" @click="unbindPasskey(passkey.id)">
+                <a-button v-if="passkey.disabled" type="primary" class="reactivate-btn mr-2" @click="reactivatePasskey(passkey)">
+                  <template #icon><fs-icon icon="ion:refresh-outline" /></template>
+                  激活
+                </a-button>
+                <a-button type="primary" danger class="remove-btn" @click="unbindPasskey(passkey)">
                   <template #icon><fs-icon icon="ion:trash-outline" /></template>
                   移除
                 </a-button>
@@ -135,10 +146,14 @@
               <fs-icon icon="ion:warning-outline" class="warning-icon" />
               <span>{{ t("certd.auth.passkeyNotSupported") }}</span>
             </div>
-            <a-button v-if="passkeySupported" type="primary" class="add-btn" @click="registerPasskey">
+            <a-button v-if="passkeySupported" type="primary" class="add-btn" :disabled="!totpEnabled" @click="registerPasskey">
               <template #icon><fs-icon icon="ion:add-circle-outline" /></template>
               注册新的Passkey
             </a-button>
+            <div v-if="!totpEnabled" class="warning-box mt-3">
+              <fs-icon icon="ion:warning-outline" class="warning-icon" />
+              <span>请先开启并验证 TOTP 2FA 后才能注册 Passkey，<a @click="goSecuritySetting">去设置</a></span>
+            </div>
             <pre class="helper pre">{{ t("certd.auth.passkeyRegisterHelper") }}</pre>
           </div>
         </div>
@@ -161,6 +176,9 @@ import { dict } from "@fast-crud/fast-crud";
 import dayjs from "dayjs";
 import { useRouter } from "vue-router";
 import { useUserStore } from "/@/store/user";
+import { useFormDialog } from "/@/use/use-dialog";
+import { TwoFactorSettingsGet } from "./security/api";
+import { buildPasskeyRegistrationPublicKey, bufferToBase64Url, isPasskeyCancelledError } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 
@@ -173,6 +191,8 @@ const settingStore = useSettingStore();
 const userInfo: Ref = ref({});
 const passkeys = ref([]);
 const passkeySupported = ref(false);
+const totpEnabled = ref(false);
+const { openFormDialog } = useFormDialog();
 const contactCapability = ref({
   smsEnabled: false,
 });
@@ -249,6 +269,50 @@ async function bind(item: any) {
   window.location.href = loginUrl;
 }
 
+async function loadTwoFactorSetting() {
+  try {
+    const setting = await TwoFactorSettingsGet();
+    totpEnabled.value = setting.authenticator?.enabled === true && setting.authenticator?.verified === true;
+  } catch (e) {
+    totpEnabled.value = false;
+  }
+}
+
+async function promptTotp(title: string): Promise<string | undefined> {
+  return await new Promise(resolve => {
+    let settled = false;
+    openFormDialog({
+      title,
+      zIndex: 1200,
+      wrapper: {
+        width: 420,
+        onClosed() {
+          if (!settled) {
+            settled = true;
+            resolve(undefined);
+          }
+        },
+      },
+      initialForm: { verifyCode: "" },
+      columns: {
+        verifyCode: {
+          title: "动态验证码",
+          type: "text",
+          form: {
+            col: { span: 24 },
+            component: { placeholder: "请输入身份验证器中的 6 位验证码" },
+            rules: [{ required: true, message: "请输入动态验证码" }],
+          },
+        },
+      },
+      async onSubmit(form: any) {
+        settled = true;
+        resolve(String(form.verifyCode || ""));
+      },
+    });
+  });
+}
+
 async function loadPasskeys() {
   try {
     const res = await api.GetPasskeys();
@@ -275,30 +339,36 @@ async function openBindContact(type: "mobile" | "email") {
   });
 }
 
-async function unbindPasskey(id: number) {
-  Modal.confirm({
-    title: "确认解绑吗？",
-    okText: "确认",
-    okType: "danger",
-    onOk: async () => {
-      await api.UnbindPasskey(id);
-      await loadPasskeys();
-    },
-  });
+async function unbindPasskey(passkey: any) {
+  const verifyCode = await promptTotp(`验证后移除 Passkey「${passkey.deviceName}」`);
+  if (!verifyCode) {
+    return;
+  }
+  await api.UnbindPasskey(passkey.id, verifyCode);
+  await loadPasskeys();
 }
 
-const toBase64Url = (buffer: ArrayBuffer) => {
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+async function reactivatePasskey(passkey: any) {
+  const verifyCode = await promptTotp(`验证后重新激活 Passkey「${passkey.deviceName}」`);
+  if (!verifyCode) {
+    return;
   }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
+  await api.ReactivatePasskey(passkey.id, verifyCode);
+  notification.success({ message: "Passkey 已重新激活" });
+  await loadPasskeys();
+}
 
 async function registerPasskey() {
   if (!passkeySupported.value) {
     Modal.error({ title: "错误", content: "浏览器不支持Passkey" });
+    return;
+  }
+  if (!totpEnabled.value) {
+    notification.warning({ message: "请先开启并验证 TOTP 2FA 后再注册 Passkey" });
+    return;
+  }
+  const verifyCode = await promptTotp("验证后注册新的 Passkey");
+  if (!verifyCode) {
     return;
   }
   await openRegisterDialog({
@@ -307,75 +377,52 @@ async function registerPasskey() {
       if (!deviceName) {
         return;
       }
-      await doRegisterPasskey(deviceName);
-      notification.success({ message: "Passkey注册成功" });
+      const ok = await doRegisterPasskey(deviceName, verifyCode);
+      if (ok) {
+        notification.success({ message: "Passkey注册成功" });
+      }
     },
   });
 }
 
-async function doRegisterPasskey(deviceName: string) {
+async function doRegisterPasskey(deviceName: string, verifyCode: string): Promise<boolean> {
   try {
-    const res: any = await api.generatePasskeyRegistrationOptions();
+    const res: any = await api.generatePasskeyRegistrationOptions(verifyCode);
     const options = res;
+    const verifyToken = res.verifyToken;
 
-    // navigator.credentials.query({
-    //   publicKey: options,
-    // });
-
-    // const excludeCredentials = passkeys.value.map(item => ({
-    //   id: new TextEncoder().encode(item.passkeyId),
-    //   type: "public-key",
-    // }));
-
-    console.log("passkey register options:", options, JSON.stringify(options));
-    const publicKey = {
-      challenge: Uint8Array.from(atob(options.challenge.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0)),
-      rp: options.rp,
-      pubKeyCredParams: options.pubKeyCredParams,
-      timeout: options.timeout || 60000,
-      // attestation: options.attestation,
-      // excludeCredentials: excludeCredentials,
-      // extensions: options.extensions,
-      // authenticatorSelection: options.authenticatorSelection,
-      // hints: options.hints,
-      user: {
-        id: new TextEncoder().encode(options.userId + ""),
-        name: userInfo.value.username + "@" + deviceName,
-        displayName: deviceName,
-      },
-      // 关键配置在这里 👇
-      authenticatorSelection: {
-        residentKey: "required", // 或 "preferred"，请求创建可发现凭证
-        requireResidentKey: true, // 为兼容旧浏览器，设置与 residentKey 相同的值
-        userVerification: "preferred", // 用户验证策略
-      },
-    };
-    console.log("passkey register publicKey:", publicKey, JSON.stringify(publicKey));
+    const publicKey = buildPasskeyRegistrationPublicKey(options);
     const credential = await (navigator.credentials as any).create({
       publicKey,
     });
 
     if (!credential) {
-      throw new Error("Passkey注册失败");
+      throw new Error("Passkey注册已取消");
     }
 
+    const transports = typeof credential.response.getTransports === "function" ? credential.response.getTransports() : undefined;
     const response = {
       id: credential.id,
       type: credential.type,
-      rawId: toBase64Url(credential.rawId),
+      rawId: bufferToBase64Url(credential.rawId),
       response: {
-        attestationObject: toBase64Url(credential.response.attestationObject),
-        clientDataJSON: toBase64Url(credential.response.clientDataJSON),
+        attestationObject: bufferToBase64Url(credential.response.attestationObject),
+        clientDataJSON: bufferToBase64Url(credential.response.clientDataJSON),
+        transports,
       },
     };
-    console.log("credential", credential, response);
 
-    const verifyRes: any = await api.verifyPasskeyRegistration(response, options.challenge, deviceName);
-    console.log("verifyRes:", verifyRes, JSON.stringify(verifyRes));
+    await api.verifyPasskeyRegistration(response, options.challenge, deviceName, verifyToken);
     await loadPasskeys();
+    return true;
   } catch (e: any) {
+    if (isPasskeyCancelledError(e)) {
+      notification.info({ message: "已取消 Passkey 注册" });
+      return false;
+    }
     console.error("Passkey注册失败:", e);
     notification.error({ message: "错误", description: e.message || "Passkey注册失败" });
+    return false;
   }
 }
 
@@ -424,6 +471,7 @@ onMounted(async () => {
   await loadOauthBounds();
   await loadOauthProviders();
   await loadPasskeys();
+  await loadTwoFactorSetting();
   checkPasskeySupport();
 });
 </script>

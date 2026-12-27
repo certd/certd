@@ -1,13 +1,17 @@
 <template>
-  <a-button class="cd-secret-plain-getter ml-5" @click="showPlain">
-    <fs-icon class="pointer" :icon="computedIcon" />
-  </a-button>
+  <span ref="rootRef" class="cd-secret-plain-getter">
+    <a-button class="ml-5" @click="showPlain">
+      <fs-icon class="pointer" :icon="computedIcon" />
+    </a-button>
+  </span>
 </template>
 <script lang="tsx" setup>
-import { computed, inject, ref } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { notification } from "ant-design-vue";
 import { useFormDialog } from "/@/use/use-dialog";
+import { useI18n } from "/src/locales";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 defineOptions({
   name: "SecretPlainGetter",
 });
@@ -19,7 +23,9 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits(["update:modelValue"]);
+const { t } = useI18n();
 const showRef = ref(false);
+const rootRef = ref<HTMLElement | null>(null);
 const computedIcon = computed(() => {
   return showRef.value ? "ion:eye-outline" : "ion:eye-off-outline";
 });
@@ -27,7 +33,78 @@ const accessApi: any = inject("accessApi");
 const { openFormDialog } = useFormDialog();
 const passkeyLoading = ref(false);
 let closeVerifyDialog: (() => void) | null = null;
+let boundInput: HTMLInputElement | HTMLTextAreaElement | null = null;
 const passkeySupported = typeof window !== "undefined" && "PublicKeyCredential" in window && "credentials" in navigator;
+
+function hasSecretAccess() {
+  return accessApi?.HasSecretAccess?.() === true;
+}
+
+function findSecretInput() {
+  const formItem = rootRef.value?.closest(".ant-form-item, .fs-form-item");
+  return formItem?.querySelector("input, textarea") as HTMLInputElement | HTMLTextAreaElement | null;
+}
+
+function onSecretCopy(event: Event) {
+  if (hasSecretAccess()) {
+    return;
+  }
+  event.preventDefault();
+  notification.warning({
+    key: "access-secret-copy-locked",
+    message: t("certd.access.secretCopyLocked"),
+  });
+}
+
+function syncLockState() {
+  const input = boundInput ?? findSecretInput();
+  if (!input) {
+    return;
+  }
+  const locked = !hasSecretAccess();
+  input.readOnly = locked;
+  input.classList.toggle("cd-secret-locked", locked);
+  if (locked) {
+    input.setAttribute("title", t("certd.access.secretLockedTip"));
+  } else {
+    input.removeAttribute("title");
+  }
+}
+
+function bindInput() {
+  const input = findSecretInput();
+  if (boundInput === input) {
+    syncLockState();
+    return;
+  }
+  unbindInput();
+  boundInput = input;
+  if (!input) {
+    return;
+  }
+  input.addEventListener("copy", onSecretCopy);
+  input.addEventListener("cut", onSecretCopy);
+  input.addEventListener("dragstart", onSecretCopy);
+  syncLockState();
+}
+
+function unbindInput() {
+  if (!boundInput) {
+    return;
+  }
+  boundInput.removeEventListener("copy", onSecretCopy);
+  boundInput.removeEventListener("cut", onSecretCopy);
+  boundInput.removeEventListener("dragstart", onSecretCopy);
+  boundInput = null;
+}
+
+onMounted(() => {
+  nextTick(bindInput);
+});
+
+onBeforeUnmount(() => {
+  unbindInput();
+});
 
 function base64UrlToUint8Array(value: string) {
   const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
@@ -41,6 +118,7 @@ async function loadPlainSecret() {
   const plain = await accessApi.GetSecretPlain(props.accessId, props.inputKey);
   emit("update:modelValue", plain);
   showRef.value = true;
+  nextTick(syncLockState);
 }
 
 async function handlePasskeyVerify() {
@@ -52,27 +130,22 @@ async function handlePasskeyVerify() {
   try {
     const options = await accessApi.GeneratePasskeyAuthentication();
     const credential = await (navigator.credentials as any).get({
-      publicKey: {
-        challenge: base64UrlToUint8Array(options.challenge),
-        rpId: options.rpId,
-        allowCredentials: (options.allowCredentials || []).map((credential: any) => ({
-          ...credential,
-          id: base64UrlToUint8Array(credential.id),
-        })),
-        timeout: options.timeout || 60000,
-        userVerification: "required",
-      },
+      publicKey: buildPasskeyAuthenticationPublicKey(options),
     });
     if (!credential) {
       throw new Error("Passkey 验证已取消");
     }
-    await accessApi.VerifyPasskeySecretAccess(credential, options.challenge);
+    await accessApi.VerifyPasskeySecretAccess(serializePasskeyAuthenticationCredential(credential), options.challenge);
     await loadPlainSecret();
     notification.success({ message: "Passkey 验证成功" });
     // 直接关闭弹窗，避免被动态验证码的必填校验卡住
     closeVerifyDialog?.();
   } catch (e: any) {
-    notification.error({ message: e.message || "Passkey 验证失败" });
+    if (isPasskeyCancelledError(e)) {
+      notification.info({ message: "已取消 Passkey 验证" });
+    } else {
+      notification.error({ message: e.message || "Passkey 验证失败" });
+    }
   } finally {
     passkeyLoading.value = false;
   }
@@ -127,4 +200,20 @@ async function showPlain() {
   closeVerifyDialog = () => dialog?.close?.();
 }
 </script>
-<style lang="less"></style>
+<style lang="less">
+.cd-secret-plain-getter {
+  display: inline-flex;
+  align-items: center;
+}
+
+.cd-secret-locked {
+  background-color: var(--fn-color-fill-alter, #f5f5f5) !important;
+  color: var(--fn-color-text-tertiary, rgba(0, 0, 0, 0.45)) !important;
+  cursor: not-allowed !important;
+}
+
+body.dark .cd-secret-locked {
+  background-color: #1b1815 !important;
+  color: rgba(255, 255, 255, 0.45) !important;
+}
+</style>

@@ -1,5 +1,5 @@
 export default {
-  description: "Review detected sources and manage IP bans held in the current process memory.",
+  description: "View the security summary, manage detection settings, and receive high-risk alerts.",
   refresh: "Refresh",
   urlScanEnabled: "URL scan risk detection",
   suspiciousPipelineEnabled: "Suspicious pipeline detection",

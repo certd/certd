@@ -1,8 +1,8 @@
 import { ALL, Body, Controller, Inject, Post, Provide, Query } from "@midwayjs/core";
-import { Constants, CrudController } from "@certd/lib-server";
+import { BaseController, Constants } from "@certd/lib-server";
 import { UserSettingsService } from "../../../modules/mine/service/user-settings-service.js";
 import { UserSettingsEntity } from "../../../modules/mine/entity/user-settings.js";
-import { UserGrantSetting, UserPreferencesSetting } from "../../../modules/mine/service/models.js";
+import { isPrivateUserSetting, UserGrantSetting, UserPreferencesSetting } from "../../../modules/mine/service/models.js";
 import { isPlus } from "@certd/plus-core";
 import { merge } from "lodash-es";
 import { ApiTags } from "@midwayjs/swagger";
@@ -14,60 +14,23 @@ import { AuditType } from "../../../modules/sys/enterprise/service/audit-constan
 @Provide()
 @Controller("/api/user/settings")
 @ApiTags(["mine"])
-export class UserSettingsController extends CrudController<UserSettingsService> {
+export class UserSettingsController extends BaseController {
   @Inject()
   service: UserSettingsService;
-
-  getService() {
-    return this.service;
-  }
 
   getAuditType(): string {
     return AuditType.mine.value;
   }
 
-  @Post("/page", { description: Constants.per.authOnly, summary: "查询用户设置分页列表" })
-  async page(@Body(ALL) body) {
-    body.query = body.query ?? {};
-    body.query.userId = this.getUserId();
-    return super.page(body);
-  }
-
-  @Post("/list", { description: Constants.per.authOnly, summary: "查询用户设置列表" })
-  async list(@Body(ALL) body) {
-    body.query = body.query ?? {};
-    body.query.userId = this.getUserId();
-    return super.list(body);
-  }
-
-  @Post("/add", { description: Constants.per.authOnly, summary: "添加用户设置" })
-  async add(@Body(ALL) bean) {
-    bean.userId = this.getUserId();
-    delete bean.projectId;
-    return super.add(bean);
-  }
-
-  @Post("/update", { description: Constants.per.authOnly, summary: "更新用户设置" })
-  async update(@Body(ALL) bean) {
-    await this.service.checkUserId(bean.id, this.getUserId());
-    delete bean.userId;
-    delete bean.projectId;
-    return super.update(bean);
-  }
-  @Post("/info", { description: Constants.per.authOnly, summary: "查询用户设置详情" })
-  async info(@Query("id") id: number) {
-    await this.service.checkUserId(id, this.getUserId());
-    return super.info(id);
-  }
-
-  @Post("/delete", { description: Constants.per.authOnly, summary: "删除用户设置" })
-  async delete(@Query("id") id: number) {
-    await this.service.checkUserId(id, this.getUserId());
-    return super.delete(id);
+  private assertSettingIsPublic(key: string) {
+    if (isPrivateUserSetting(key)) {
+      throw new Error("私有设置只能通过专用接口管理");
+    }
   }
 
   @Post("/save", { description: Constants.per.authOnly, summary: "保存用户设置" })
   async save(@Body(ALL) bean: UserSettingsEntity) {
+    this.assertSettingIsPublic(bean.key);
     bean.userId = this.getUserId();
     delete bean.projectId;
     await this.service.save(bean);
@@ -77,25 +40,9 @@ export class UserSettingsController extends CrudController<UserSettingsService> 
 
   @Post("/get", { description: Constants.per.authOnly, summary: "获取用户设置" })
   async get(@Query("key") key: string) {
+    this.assertSettingIsPublic(key);
     const userId = this.getUserId();
     const entity = await this.service.getByKey(key, userId, null);
-    return this.ok(entity);
-  }
-
-  @Post("/project/save", { description: Constants.per.authOnly, summary: "保存项目设置" })
-  async projectSave(@Body(ALL) bean: UserSettingsEntity) {
-    const { projectId, userId } = await this.getProjectUserIdWrite();
-    bean.userId = userId;
-    bean.projectId = projectId;
-    await this.service.save(bean);
-    this.auditLog({ content: "保存了项目设置" });
-    return this.ok({});
-  }
-
-  @Post("/project/get", { description: Constants.per.authOnly, summary: "获取项目设置" })
-  async projectGet(@Query("key") key: string) {
-    const { projectId, userId } = await this.getProjectUserIdRead();
-    const entity = await this.service.getByKey(key, userId, projectId);
     return this.ok(entity);
   }
 

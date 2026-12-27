@@ -1,10 +1,38 @@
 import { Config, Inject, Provide, Scope, ScopeEnum, sleep } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
-import { In, MoreThan, Repository } from "typeorm";
-import { AccessService, BaseService, isEnterprise, NeedSuiteException, NeedVIPException, PageReq, SysPublicSettings, SysSettingsService, SysSiteInfo, ValidateException } from "@certd/lib-server";
+import { And, In, MoreThan, Not, Repository } from "typeorm";
+import {
+  AccessEntity,
+  AccessService,
+  BaseService,
+  isEnterprise,
+  NeedSuiteException,
+  NeedVIPException,
+  PageReq,
+  PermissionException,
+  SysPublicSettings,
+  SysSettingsService,
+  SysSiteInfo,
+  ValidateException,
+} from "@certd/lib-server";
 import { PipelineEntity } from "../entity/pipeline.js";
 import { PipelineDetail } from "../entity/vo/pipeline-detail.js";
-import { Executor, IAccessService, ICnameProxyService, INotificationService, Notification, Pipeline, pluginRegistry, ResultType, RunHistory, RunnableCollection, SysInfo, UserInfo } from "@certd/pipeline";
+import {
+  AfterTask,
+  Executor,
+  IAccessService,
+  ICnameProxyService,
+  INotificationService,
+  Notification,
+  Pipeline,
+  pluginRegistry,
+  ResultType,
+  RunHistory,
+  RunnableCollection,
+  Step,
+  SysInfo,
+  UserInfo,
+} from "@certd/pipeline";
 import { DbStorage } from "./db-storage.js";
 import { StorageService } from "./storage-service.js";
 import { Cron } from "../../cron/cron.js";
@@ -24,6 +52,7 @@ import { UrlService } from "./url-service.js";
 import { NotificationService } from "./notification-service.js";
 import { SecurityBanService, UserSuiteEntity, UserSuiteService } from "@certd/commercial-core";
 import { ApplyTaskInfo, CertInfoService } from "../../monitor/service/cert-info-service.js";
+import { SiteInfoService } from "../../monitor/service/site-info-service.js";
 import { TaskServiceBuilder } from "./getter/task-service-getter.js";
 import { nanoid } from "nanoid";
 import { applyRandomTimeToTriggers } from "./cron-random-time.js";
@@ -35,6 +64,10 @@ import { CertApplyStepInputPatch, updateCertApplyStepInputs } from "./pipeline-b
 import { calcNextSuiteCountUsed } from "./pipeline-suite-limit.js";
 import { CertApplyTemplateParams } from "../../cert/service/cert-apply-template-fields.js";
 import { UserSettingsService } from "../../mine/service/user-settings-service.js";
+import { SiteInfoEntity } from "../../monitor/entity/site-info.js";
+import { SiteIpEntity } from "../../monitor/entity/site-ip.js";
+import { JobHistoryEntity } from "../../monitor/entity/job-history.js";
+import { CertInfoEntity } from "../../monitor/entity/cert-info.js";
 const runningTasks: Map<string | number, Executor> = new Map();
 
 /**
@@ -94,6 +127,9 @@ export class PipelineService extends BaseService<PipelineEntity> {
   certInfoService: CertInfoService;
 
   @Inject()
+  siteInfoService: SiteInfoService;
+
+  @Inject()
   projectService: ProjectService;
   @Inject()
   userSettingsService: UserSettingsService;
@@ -115,6 +151,19 @@ export class PipelineService extends BaseService<PipelineEntity> {
   async page(pageReq: PageReq<PipelineEntity>) {
     //模版流水线不要被查询出来
     set(pageReq, "query.isTemplate", false);
+    const query = pageReq.query as any;
+    if (query?.remainDays != null) {
+      const remainDays = Number(query.remainDays);
+      if (![15, 30, 60].includes(remainDays)) {
+        throw new ValidateException("剩余日期筛选参数错误");
+      }
+      delete query.remainDays;
+      let pipelineIds = await this.findPipelineIdsByRemainDays(query, remainDays);
+      if (query.id != null) {
+        pipelineIds = pipelineIds.filter(id => String(id) === String(query.id));
+      }
+      query.id = In(pipelineIds);
+    }
     const result = await super.page(pageReq);
     await this.fillLastVars(result.records);
 
@@ -157,6 +206,43 @@ export class PipelineService extends BaseService<PipelineEntity> {
     }
 
     return result;
+  }
+
+  private async findPipelineIdsByRemainDays(query: any, remainDays: number): Promise<number[]> {
+    const pipelines = await this.repository.find({
+      select: {
+        id: true,
+      },
+      where: query,
+    });
+    if (pipelines.length === 0) {
+      return [];
+    }
+    const pipelineIdSet = new Set(pipelines.map(item => Number(item.id)));
+    const vars = await this.storageService.findPipelineVars(pipelines.map(item => item.id));
+    const matchedIds = new Set<number>();
+    const oneDay = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    for (const varEntity of vars) {
+      const pipelineId = Number(varEntity.namespace);
+      if (!pipelineIdSet.has(pipelineId)) {
+        continue;
+      }
+      try {
+        const value = JSON.parse(varEntity.value);
+        const certExpiresTime = Number(value?.value?.certExpiresTime);
+        if (!Number.isFinite(certExpiresTime)) {
+          continue;
+        }
+        const remainingDays = (certExpiresTime - now) / oneDay;
+        if (remainingDays <= remainDays) {
+          matchedIds.add(pipelineId);
+        }
+      } catch {
+        // 历史变量可能不是合法JSON，忽略无效记录
+      }
+    }
+    return Array.from(matchedIds);
   }
 
   getCronNextTimes(cron: string, count = 1) {
@@ -291,7 +377,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
     if (!bean.status) {
       bean.status = ResultType.none;
     }
-   
+
     if (!isUpdate) {
       //如果是添加，先保存一下，获取到id，更新pipeline.id
       await this.addOrUpdate(bean);
@@ -394,7 +480,6 @@ export class PipelineService extends BaseService<PipelineEntity> {
     //   return;
     // }
     if (isComm()) {
-      
       //校验pipelineCount
       const suiteSetting = await this.userSuiteService.getSuiteSetting();
       if (suiteSetting.enabled) {
@@ -551,6 +636,85 @@ export class PipelineService extends BaseService<PipelineEntity> {
     await this.historyService.deleteByPipelineId(id);
     await this.historyLogService.deleteByPipelineId(id);
     await this.certInfoService.deleteByPipelineId(id);
+  }
+
+  async deleteUserData(req: { keepUserIds: number[]; currentUserId: number }) {
+    if (!Array.isArray(req.keepUserIds) || req.keepUserIds.some(id => !Number.isInteger(id) || id <= 0)) {
+      throw new ValidateException("保留用户ID必须为正整数");
+    }
+    if (!Number.isInteger(req.currentUserId) || req.currentUserId <= 0) {
+      throw new ValidateException("当前用户ID无效");
+    }
+
+    const protectedUserIds = Array.from(new Set([...req.keepUserIds, req.currentUserId, -1, 0]));
+    const targetUserId = And(MoreThan(0), Not(In(protectedUserIds)));
+    const activeHistories = await this.historyService.find({
+      where: {
+        userId: targetUserId,
+        status: In([ResultType.start, "running"]),
+      },
+      select: { id: true },
+    });
+    for (const history of activeHistories) {
+      await this.cancel(history.id);
+    }
+
+    const cleanup = (await this.transaction(async manager => {
+      const pipelineRepository = manager.getRepository(PipelineEntity);
+      const siteRepository = manager.getRepository(SiteInfoEntity);
+      const pipelines = await pipelineRepository.find({
+        where: { userId: targetUserId },
+        select: { id: true },
+      });
+      const pipelineIds = pipelines.map(pipeline => pipeline.id);
+      let retainedHistories: HistoryEntity[] = [];
+      if (pipelineIds.length > 0) {
+        retainedHistories = await manager.getRepository(HistoryEntity).find({
+          where: {
+            pipelineId: In(pipelineIds),
+            userId: In(protectedUserIds),
+          },
+          select: { pipelineId: true },
+        });
+      }
+      const sites = await siteRepository.find({
+        where: { userId: targetUserId },
+        select: { userId: true, projectId: true },
+      });
+
+      await manager.getRepository(HistoryLogEntity).delete({ userId: targetUserId });
+      await manager.getRepository(HistoryEntity).delete({ userId: targetUserId });
+      await manager.getRepository(JobHistoryEntity).delete({ userId: targetUserId });
+      await manager.getRepository(SiteIpEntity).delete({ userId: targetUserId });
+      await manager.getRepository(SiteInfoEntity).delete({ userId: targetUserId });
+      await manager.getRepository(CertInfoEntity).delete({ userId: targetUserId });
+      await manager.getRepository(AccessEntity).delete({ userId: targetUserId });
+      await pipelineRepository.delete({ userId: targetUserId });
+
+      return { pipelineIds, sites, retainedHistoryPipelineIds: retainedHistories.map(history => history.pipelineId) };
+    })) as { pipelineIds: number[]; sites: SiteInfoEntity[]; retainedHistoryPipelineIds: number[] };
+
+    const retainedHistoryPipelineIds = new Set(cleanup.retainedHistoryPipelineIds);
+    for (const pipelineId of cleanup.pipelineIds) {
+      const cronPrefix = `pipeline.${pipelineId}.trigger.`;
+      const taskNames = this.cron.queue.filter(task => task.name.startsWith(cronPrefix)).map(task => task.name);
+      for (const taskName of taskNames) {
+        this.cron.remove(taskName);
+      }
+      if (!retainedHistoryPipelineIds.has(pipelineId)) {
+        this.historyService.deleteFilesByPipelineId(pipelineId);
+      }
+    }
+
+    const siteScopes = new Set<string>();
+    for (const site of cleanup.sites) {
+      const key = `${site.userId}_${site.projectId || ""}`;
+      if (siteScopes.has(key)) {
+        continue;
+      }
+      siteScopes.add(key);
+      this.siteInfoService.clearSiteMonitorJob(site.userId, site.projectId);
+    }
   }
 
   async unregisterTriggers(id: number | PipelineEntity) {
@@ -1088,7 +1252,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
   /**
    * 批量转移到其他项目
    */
-  async batchTransfer(ids: number[], projectId: number): Promise<number> {
+  async batchTransfer(ids: number[], fromProjectId: number, projectId: number): Promise<number> {
     if (!isPlus()) {
       throw new NeedVIPException("此功能需要升级Certd专业版");
     }
@@ -1098,9 +1262,12 @@ export class PipelineService extends BaseService<PipelineEntity> {
     if (!projectId || projectId <= 0) {
       throw new Error("projectId不能为空");
     }
+    if (!fromProjectId || fromProjectId <= 0) {
+      throw new Error("来源项目不能为空");
+    }
     const userId = -1; // 强制为-1
 
-    async function eachSteps(pipeline, callback) {
+    async function eachPluginInputs(pipeline: Pipeline, callback: (pluginInput: Step | AfterTask) => Promise<void>) {
       for (const stage of pipeline.stages) {
         for (const task of stage.tasks) {
           for (const step of task.steps) {
@@ -1108,16 +1275,49 @@ export class PipelineService extends BaseService<PipelineEntity> {
           }
         }
       }
+      for (const afterTask of pipeline.afterTasks || []) {
+        await callback(afterTask);
+      }
     }
 
+    const pipelines: { entity: PipelineEntity; pipeline: any }[] = [];
     for (const id of ids) {
       const pipelineEntity = await this.info(id);
-      if (!pipelineEntity) {
-        logger.error(`转移流水线失败，pipeline:${id}不存在`);
-        continue;
+      if (!pipelineEntity || pipelineEntity.projectId !== fromProjectId) {
+        throw new PermissionException("流水线不属于来源项目");
       }
+      pipelines.push({
+        entity: pipelineEntity,
+        pipeline: JSON.parse(pipelineEntity.content),
+      });
+    }
+
+    for (const { pipeline } of pipelines) {
+      await eachPluginInputs(pipeline, async step => {
+        const pluginDefine: any = pluginRegistry.getDefine(step.type);
+        if (!pluginDefine) {
+          return;
+        }
+        for (const key in step.input) {
+          const value = step.input[key];
+          if (!value || value <= 0 || !pluginDefine.input[key]) {
+            continue;
+          }
+          const componentName = pluginDefine.input[key].component?.name;
+          if (componentName !== "access-selector" && componentName !== "AccessSelector") {
+            continue;
+          }
+          const access = await this.accessService.info(value);
+          if (!access || access.projectId !== fromProjectId) {
+            throw new PermissionException("流水线引用的授权不属于来源项目");
+          }
+        }
+      });
+    }
+
+    for (const { entity: pipelineEntity, pipeline } of pipelines) {
       if (pipelineEntity.projectId === projectId) {
-        logger.info(`流水线:${id}已在项目${projectId}中，跳过`);
+        logger.info(`流水线:${pipelineEntity.id}已在项目${projectId}中，跳过`);
         continue;
       }
 
@@ -1129,12 +1329,11 @@ export class PipelineService extends BaseService<PipelineEntity> {
         groupId: null,
       };
 
-      const pipeline = JSON.parse(pipelineEntity.content);
       pipeline.userId = userId;
       pipeline.projectId = projectId;
 
       //转移和修改access 和 Notification
-      await eachSteps(pipeline, async step => {
+      await eachPluginInputs(pipeline, async step => {
         const type = step.type;
         //plugin
         const pluginDefine: any = pluginRegistry.getDefine(type);
@@ -1248,7 +1447,9 @@ export class PipelineService extends BaseService<PipelineEntity> {
       }
     }
     if (failed.length > 0) {
-      throw new ValidateException(`批量修改未完全成功（该操作不是数据库事务）：成功 ${succeeded.length} 条${succeeded.length ? `（${succeeded.join("、")}）` : ""}；失败 ${failed.length} 条（${failed.join("；")}）。请刷新后核对`);
+      throw new ValidateException(
+        `批量修改未完全成功（该操作不是数据库事务）：成功 ${succeeded.length} 条${succeeded.length ? `（${succeeded.join("、")}）` : ""}；失败 ${failed.length} 条（${failed.join("；")}）。请刷新后核对`
+      );
     }
     return list.length;
   }
@@ -1326,7 +1527,7 @@ export class PipelineService extends BaseService<PipelineEntity> {
     return list.length;
   }
 
-  async batchRerun(ids: number[], force: boolean, userId: any, projectId?: number): Promise<number> {
+  async batchRerun(ids: number[], force: boolean, userId: any, projectId?: number, failedOnly = false): Promise<number> {
     if (!isPlus()) {
       throw new NeedVIPException("此功能需要升级Certd专业版");
     }
@@ -1344,15 +1545,23 @@ export class PipelineService extends BaseService<PipelineEntity> {
     const list = await this.repository.find({
       select: {
         id: true,
+        status: true,
       },
       where: where,
     });
 
-    ids = list.map(item => item.id);
+    let targetIds = list.map(item => item.id);
+    if (failedOnly) {
+      // 仅失败流水线：跳过已成功和正在运行的流水线，避免重复排队
+      const needRerun = list.filter(item => {
+        return item.status !== ResultType.success && item.status !== ResultType.start;
+      });
+      targetIds = needRerun.map(item => item.id);
+    }
 
     //异步执行
-    this.startBatchRerun(userId, ids, force);
-    return ids.length;
+    this.startBatchRerun(userId, targetIds, force);
+    return targetIds.length;
   }
 
   startBatchRerun(userId: number, ids: number[], force: boolean) {

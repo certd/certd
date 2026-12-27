@@ -265,8 +265,7 @@ export class UserService extends BaseService<UserEntity> {
     if (data.type === "mobile") {
       where.phoneCode = data.phoneCode ?? "86";
     }
-    const user = await this.findOne({ [data.type]: data.input });
-    console.log("user", user);
+    const user = await this.findOne(where);
     if (!user) {
       throw new CommonException("用户不存在");
       // return;
@@ -452,8 +451,8 @@ export class UserService extends BaseService<UserEntity> {
   }
 
   checkContactIdentityValidation(userId: number, validationCode: string, codeService: any) {
-    const validationValue = codeService.getValidationValue(validationCode);
-    if (!validationValue || validationValue.type !== "contactIdentity" || validationValue.userId !== userId) {
+    const validationValue = codeService.consumeValidationValue(validationCode, value => value.type === "contactIdentity" && value.userId === userId);
+    if (!validationValue) {
       throw new CommonException("请先验证本人操作");
     }
   }

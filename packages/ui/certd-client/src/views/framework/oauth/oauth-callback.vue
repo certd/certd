@@ -11,7 +11,7 @@
         <div class="mt-10">
           <a-button v-if="!userStore.isLogined" class="w-full mt-10" type="primary" @click="goBindUser">绑定已有账号</a-button>
           <a-button v-else class="w-full mt-10" type="primary" @click="doBindCurrent">绑定当前登录账号({{ userStore.getUserInfo.username }} - {{ userStore.getUserInfo.nickName }})</a-button>
-          <a-button v-if="settingStore.sysPublic.registerEnabled" class="w-full mt-10" type="primary" @click="autoRegister">创建新账号绑定</a-button>
+          <a-button v-if="canCreateAccount" class="w-full mt-10" type="primary" @click="autoRegister">创建新账号绑定</a-button>
         </div>
 
         <div class="w-full mt-10">
@@ -39,6 +39,7 @@ const validationCode = route.query.validationCode as string;
 const forType = route.query.forType as string;
 const error = ref(route.query.error as string);
 const userStore = useUserStore();
+const canCreateAccount = settingStore.sysPublic.registerEnabled || !!inviteUtils.getRegisterToken();
 
 const bindRequired = ref(false);
 const bindCode = ref("");
@@ -47,10 +48,7 @@ async function handleOauthToken() {
   //处理第三方登录回调
   const res = await api.OauthToken(oauthType, validationCode);
   if (res.token) {
-    //登录成功
-    userStore.onLoginSuccess(res);
-    //跳转到首页
-    router.replace("/index");
+    await userStore.onLoginSuccess(res);
     return;
   }
   if (res.bindRequired) {
@@ -58,7 +56,7 @@ async function handleOauthToken() {
     bindCode.value = res.validationCode;
     //如果开启了自动注册，默认自动注册账号
     if (settingStore.sysPublic.oauthAutoRegister) {
-      autoRegister();
+      await autoRegister();
     } else {
       bindRequired.value = true;
     }
@@ -101,14 +99,15 @@ async function goBindUser() {
 async function autoRegister() {
   //自动注册账号
   const inviteCode = inviteUtils.get();
-  const res = await api.AutoRegister(oauthType, bindCode.value, inviteCode);
+  const inviteToken = inviteUtils.getRegisterToken();
+  const res = await api.AutoRegister(oauthType, bindCode.value, inviteCode, inviteToken);
   if (inviteCode) {
     inviteUtils.clear();
   }
-  //登录成功
-  userStore.onLoginSuccess(res);
-  //跳转到首页
-  router.replace("/index");
+  if (inviteToken) {
+    inviteUtils.clearRegisterToken();
+  }
+  await userStore.onLoginSuccess(res);
 }
 </script>
 <style lang="less">

@@ -1,7 +1,7 @@
 import { defineStore } from "pinia";
 import { notification } from "ant-design-vue";
 import * as basicApi from "./api.basic";
-import { AppInfo, HeaderMenus, InviteSetting, PlusInfo, SiteEnv, SiteInfo, SuiteSetting, SysInstallInfo, SysPublicSetting } from "./api.basic";
+import { AppInfo, HeaderMenus, InviteSetting, PlusInfo, PublicSettings, SiteEnv, SiteInfo, SuiteSetting, SysInstallInfo, SysPublicSetting } from "./api.basic";
 import { useUserStore } from "../user";
 import { mitter } from "/@/utils/util.mitt";
 import { env } from "/@/utils/util.env";
@@ -13,7 +13,6 @@ import { useI18n } from "/src/locales";
 import dayjs from "dayjs";
 import { $t } from "/src/locales";
 export interface SettingState {
-  skipReset?: boolean; // 注销登录时，不清空此store的状态
   sysPublic?: SysPublicSetting;
   installInfo?: {
     siteId: string;
@@ -26,9 +25,11 @@ export interface SettingState {
   };
   siteInfo: SiteInfo;
   plusInfo?: PlusInfo;
+  publicEdition: PublicSettings["edition"];
   siteEnv?: SiteEnv;
   headerMenus?: HeaderMenus;
   inited?: boolean;
+  allSettingsLoaded: boolean;
   suiteSetting?: SuiteSetting;
   inviteSetting?: InviteSetting;
   app: {
@@ -73,12 +74,12 @@ const defaultSiteInfo: SiteInfo = {
 export const useSettingStore = defineStore({
   id: "app.setting",
   state: (): SettingState => ({
-    skipReset: true,
     plusInfo: {
       isPlus: false,
       vipType: "free",
       isComm: false,
     },
+    publicEdition: { isPlus: false, isComm: false },
     sysPublic: {
       registerEnabled: false,
       managerOtherUserPipeline: false,
@@ -107,6 +108,7 @@ export const useSettingStore = defineStore({
     suiteSetting: { enabled: false },
     inviteSetting: { enabled: false, levelEnabled: false, fixedCommissionRate: 10 },
     inited: false,
+    allSettingsLoaded: false,
     app: {
       version: "",
       time: 0,
@@ -142,9 +144,15 @@ export const useSettingStore = defineStore({
       return this.plusInfo?.isPlus && this.plusInfo?.expireTime === -1;
     },
     isPlus(): boolean {
+      if (!this.allSettingsLoaded) {
+        return this.publicEdition.isPlus;
+      }
       return this.plusInfo?.isPlus && (this.plusInfo?.expireTime === -1 || this.plusInfo?.expireTime > new Date().getTime());
     },
     isComm(): boolean {
+      if (!this.allSettingsLoaded) {
+        return this.publicEdition.isComm;
+      }
       return this.plusInfo?.isComm && (this.plusInfo?.expireTime === -1 || this.plusInfo?.expireTime > new Date().getTime());
     },
     isEnterprise(): boolean {
@@ -215,8 +223,25 @@ export const useSettingStore = defineStore({
         throw new Error($t("certd.vip.needVipTip"));
       }
     },
+    async loadPublicSettings() {
+      const settings = await basicApi.loadPublicSettings();
+      if (this.allSettingsLoaded) {
+        return;
+      }
+      merge(this.sysPublic, settings.sysPublic || {});
+      this.publicEdition = settings.edition;
+      this.initSiteInfo(settings.siteInfo || {});
+    },
     async loadSysSettings() {
+      const userStore = useUserStore();
+      const token = userStore.getToken;
+      if (!token) {
+        return;
+      }
       const allSettings = await basicApi.loadAllSettings();
+      if (userStore.getToken !== token) {
+        return;
+      }
       merge(this.sysPublic, allSettings.sysPublic || {});
       merge(this.installInfo, allSettings.installInfo || {});
       merge(this.siteEnv, allSettings.siteEnv || {});
@@ -224,6 +249,7 @@ export const useSettingStore = defineStore({
       merge(this.headerMenus, allSettings.headerMenus || {});
       merge(this.suiteSetting, allSettings.suiteSetting || {});
       merge(this.inviteSetting, allSettings.inviteSetting || {});
+      this.allSettingsLoaded = true;
       //@ts-ignore
       this.initSiteInfo(allSettings.siteInfo || {});
       this.initAppInfo(allSettings.app || {});
@@ -380,16 +406,20 @@ export const useSettingStore = defineStore({
         console.error(e);
       }
     },
-    async init() {
-      await this.loadSysSettings();
-    },
     async initOnce() {
-      if (this.inited) {
-        return;
+      const userStore = useUserStore();
+      const token = userStore.getToken;
+      if (token) {
+        if (!this.allSettingsLoaded) {
+          await this.loadSysSettings();
+        }
+      } else if (!this.inited) {
+        await this.loadPublicSettings();
       }
-      await this.init();
-      this.loadProductInfo();
-      this.inited = true;
+      if (userStore.getToken === token && !this.inited) {
+        this.inited = true;
+        this.loadProductInfo();
+      }
     },
     getSiteId() {
       return this.installInfo?.siteId || "";
@@ -398,7 +428,6 @@ export const useSettingStore = defineStore({
 });
 
 mitter.on("app.login", async () => {
-  await useSettingStore().init();
   try {
     const { loadPreferencesFromAccount } = await import("/@/vben/layouts/widgets/preferences/account-sync");
     await loadPreferencesFromAccount();

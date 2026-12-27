@@ -22,7 +22,14 @@ export class CertController extends BaseController {
 
   @Post("/get", { description: Constants.per.authOnly, summary: "获取证书" })
   async getCert(@Query("id") id: number) {
-    const { userId } = await this.getProjectUserIdRead();
+    const { userId, projectId } = await this.getProjectUserIdRead();
+
+    if (projectId) {
+      const pipeline = await this.pipelineService.info(id);
+      if (pipeline?.projectId !== projectId) {
+        throw new PermissionException();
+      }
+    }
 
     const pipleinUserId = await this.pipelineService.getPipelineUserId(id);
 
@@ -61,7 +68,14 @@ export class CertController extends BaseController {
 
   @Get("/downloadZip", { description: Constants.per.authOnly, summary: "下载流水线证书压缩包" })
   async downloadZip(@Query("id") id: number) {
-    const { userId } = await this.getProjectUserIdRead();
+    const { userId, projectId } = await this.getProjectUserIdRead();
+
+    if (projectId) {
+      const pipeline = await this.pipelineService.info(id);
+      if (pipeline?.projectId !== projectId) {
+        throw new PermissionException();
+      }
+    }
 
     const pipelineUserId = await this.pipelineService.getPipelineUserId(id);
 

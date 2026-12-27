@@ -5,6 +5,7 @@ import { ValidateException } from "@certd/lib-server";
 import { LocalCaEntity } from "../entity/local-ca.js";
 import { LocalCaAdminEntity } from "../entity/local-ca-admin.js";
 import { LocalCaGrantEntity } from "../entity/local-ca-grant.js";
+import { ProjectService } from "../../sys/enterprise/service/project-service.js";
 
 export type LocalCaScope = {
   id: number;
@@ -30,6 +31,9 @@ export class LocalCaAccessService {
 
   @InjectEntityModel(LocalCaGrantEntity)
   grantRepository: Repository<LocalCaGrantEntity>;
+
+  @Inject()
+  projectService: ProjectService;
 
   // 移除授权时同步禁用绑定该授权的EAB，避免残留凭证继续可用
 
@@ -173,6 +177,13 @@ export class LocalCaAccessService {
     if (projectMode) {
       if (!Number.isInteger(req.grantProjectId) || req.grantProjectId <= 0) {
         throw new ValidateException("项目ID不合法");
+      }
+      const project = await this.projectService.info(req.grantProjectId);
+      if (!project) {
+        throw new ValidateException("项目不存在");
+      }
+      if (project.disabled) {
+        throw new ValidateException("项目已禁用");
       }
       grantUserId = 0;
       projectId = req.grantProjectId;

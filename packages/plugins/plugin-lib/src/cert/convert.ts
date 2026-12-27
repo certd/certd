@@ -1,6 +1,7 @@
 import { ILogger, sp, http } from "@certd/basic";
 import type { CertInfo } from "./cert-reader.js";
 import { CertReader, CertReaderHandleContext } from "./cert-reader.js";
+import { buildP7bCertificateBundle } from "./p7b.js";
 import path from "path";
 import os from "os";
 import fs from "fs";
@@ -184,20 +185,27 @@ export class CertConverter {
 
   async convertP7b(opts: CertReaderHandleContext) {
     const { tmpCrtPath } = opts;
-    const p7bPath = path.join(os.tmpdir(), "/certd/tmp/", Math.floor(Math.random() * 1000000) + `_cert.p7b`);
+    const randomStr = Math.floor(Math.random() * 1000000);
+    const p7bPath = path.join(os.tmpdir(), "/certd/tmp/", randomStr + `_cert.p7b`);
+    const p7bCertPath = path.join(os.tmpdir(), "/certd/tmp/", randomStr + `_cert.p7b.pem`);
     const dir = path.dirname(p7bPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    //openssl crl2pkcs7 -nocrl \
-    //     -certfile your_domain.crt \
-    //     -certfile intermediate.crt \
-    //     -out chain.p7b
-    await this.exec("openssl", ["crl2pkcs7", "-nocrl", "-certfile", tmpCrtPath, "-out", p7bPath]);
-    const fileBuffer = fs.readFileSync(p7bPath);
-    const p7bCert = fileBuffer.toString();
-    fs.unlinkSync(p7bPath);
-    return p7bCert;
+    const bundlePem = buildP7bCertificateBundle(fs.readFileSync(tmpCrtPath, "utf8"));
+    fs.writeFileSync(p7bCertPath, bundlePem);
+    try {
+      await this.exec("openssl", ["crl2pkcs7", "-nocrl", "-certfile", p7bCertPath, "-outform", "DER", "-out", p7bPath]);
+      const fileBuffer = fs.readFileSync(p7bPath);
+      return fileBuffer.toString("base64");
+    } finally {
+      if (fs.existsSync(p7bCertPath)) {
+        fs.unlinkSync(p7bCertPath);
+      }
+      if (fs.existsSync(p7bPath)) {
+        fs.unlinkSync(p7bPath);
+      }
+    }
   }
   async convertJks(opts: CertReaderHandleContext, pfxPassword = "") {
     const jksPassword = pfxPassword || "123456";

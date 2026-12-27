@@ -44,10 +44,25 @@ const loading = ref(false);
 
 function toOption(item: any) {
   const type = item.caType === "intermediate" ? "中间CA" : "根CA";
+  const reasons: string[] = [];
+  if (item.unavailableReason) {
+    reasons.push(item.unavailableReason);
+  } else {
+    if (item.disabled) {
+      reasons.push("已禁用");
+    }
+    if (item.revoked) {
+      reasons.push("已吊销");
+    }
+    if (item.rotatedToId) {
+      reasons.push("已轮换");
+    }
+  }
+  const unavailable = item.usable === false || reasons.length > 0;
   return {
-    label: `${item.name} (${item.subjectCn}) [${type}]${item.disabled ? " [已禁用]" : ""}`,
+    label: `${item.name} (${item.subjectCn}) [${type}]${unavailable ? ` [${reasons.join("、")}]` : ""}`,
     value: item.id,
-    disabled: item.disabled === true,
+    disabled: unavailable,
     raw: item,
   };
 }

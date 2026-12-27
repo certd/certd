@@ -12,7 +12,7 @@
           <div class="left">
             <div class="inline-flex items-center">
               <span>{{ t("certd.dashboard.greeting", { name: userInfo.nickName || userInfo.username, site: siteInfo.title }) }}</span>
-              <security-summary v-if="userStore.isAdmin && settingStore.isPlus" />
+              <security-summary v-if="userStore.isAdmin" />
             </div>
             <div class="flex-o flex-wrap profile-badges">
               <a-tooltip :title="deltaTimeTip">

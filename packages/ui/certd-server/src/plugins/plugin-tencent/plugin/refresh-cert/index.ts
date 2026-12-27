@@ -267,7 +267,7 @@ export class TencentRefreshCert extends AbstractTaskPlugin {
       { value: "ddos", label: "DDoS" },
       { value: "live", label: "直播" },
       { value: "vod", label: "点播" },
-      { value: "teo", label: "TEO" },
+      { value: "teo", label: "边缘安全加速平台 EO" },
       { value: "lighthouse", label: "轻应用服务器" },
       {
         label: "负载均衡(clb)",

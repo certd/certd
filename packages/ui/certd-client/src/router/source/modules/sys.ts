@@ -247,8 +247,8 @@ export const sysResources = [
       {
         title: "certd.navigation.sysResources.userDataManager",
         name: "UserDataManager",
-        path: "/sys/user-data",
-        redirect: "/sys/pipeline",
+        path: "/sys/user",
+        redirect: "/sys/user/pipeline",
         meta: {
           icon: "ion:folder-open-outline",
           permission: "sys:settings:view",
@@ -259,7 +259,7 @@ export const sysResources = [
           {
             title: "certd.navigation.sysResources.pipelineManager",
             name: "SysPipelineManager",
-            path: "/sys/pipeline",
+            path: "/sys/user/pipeline",
             component: "/sys/pipeline/index.vue",
             meta: {
               icon: "ion:analytics-sharp",
@@ -269,9 +269,21 @@ export const sysResources = [
             },
           },
           {
+            title: "certd.navigation.sysResources.userAccessManager",
+            name: "SysUserAccessManager",
+            path: "/sys/user/access",
+            component: "/sys/user-access/index.vue",
+            meta: {
+              icon: "ion:key-outline",
+              permission: "sys:settings:view",
+              keepAlive: true,
+              auth: true,
+            },
+          },
+          {
             title: "certd.navigation.sysResources.siteMonitorManager",
             name: "SysSiteMonitorManager",
-            path: "/sys/monitor/site",
+            path: "/sys/user/monitor/site",
             component: "/sys/monitor/site/index.vue",
             meta: {
               icon: "ion:videocam-outline",

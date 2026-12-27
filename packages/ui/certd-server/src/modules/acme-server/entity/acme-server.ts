@@ -65,6 +65,9 @@ export class AcmeOrderEntity {
   @Column({ name: "serial_number", length: 100, nullable: true })
   serialNumber: string;
 
+  @Column({ name: "issued_ca_id", nullable: true })
+  issuedCaId: number;
+
   @Column({ type: "text", nullable: true })
   error: string;
 

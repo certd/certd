@@ -1,6 +1,6 @@
 import { request } from "/src/api/service";
 
-const apiPrefix = "/sys/pipeline";
+const apiPrefix = "/sys/user/pipeline";
 
 export const sysPipelineApi = {
   async GetList(query: any) {
@@ -24,6 +24,14 @@ export const sysPipelineApi = {
       url: apiPrefix + "/batchDelete",
       method: "post",
       data: { ids },
+    });
+  },
+
+  async DeleteUserData(keepUserIds: number[]) {
+    return await request({
+      url: apiPrefix + "/deleteUserData",
+      method: "post",
+      data: { keepUserIds },
     });
   },
 

@@ -16,7 +16,7 @@
               size="small"
               class="ml-5"
               type="primary"
-              @click="authenticatorForm.open = true"
+              @click="openAuthenticatorSetup"
             >
               {{ t("certd.mine.rebind") }}
             </a-button>
@@ -127,14 +127,8 @@ watch(
   () => {
     return authenticatorOpenRef.value;
   },
-  async open => {
-    if (open) {
-      //base64 转图片
-      const { qrcode, link, secret } = await api.TwoFactorAuthenticatorGet();
-      authenticatorForm.qrcodeSrc = qrcode;
-      authenticatorForm.link = link;
-      authenticatorForm.secret = secret;
-    } else {
+  open => {
+    if (!open) {
       authenticatorForm.qrcodeSrc = "";
       authenticatorForm.link = "";
       authenticatorForm.secret = "";
@@ -160,8 +154,9 @@ const doAuthenticatorSave = async (form: any) => {
   formState.authenticator.verified = true;
 };
 
-function confirmWithPassword(title: string, submit: (password: string) => Promise<void>) {
+function confirmWithPassword(title: string, submit: (password: string, verifyCode: string) => Promise<void>) {
   const prompt = t("certd.mine.inputLoginPassword");
+  const codePrompt = t("certd.mine.inputVerifyCode");
   return openFormDialog({
     title,
     columns: {
@@ -174,23 +169,53 @@ function confirmWithPassword(title: string, submit: (password: string) => Promis
           rules: [{ required: true, message: prompt }],
         },
       },
+      verifyCode: {
+        title: t("certd.mine.inputVerifyCode"),
+        type: "text",
+        form: {
+          col: { span: 24 },
+          component: { placeholder: codePrompt },
+          rules: [{ required: true, message: codePrompt }],
+        },
+      },
     },
     wrapper: {
       width: 600,
     },
-    async onSubmit(form: { password: string }) {
-      await submit(form.password);
+    async onSubmit(form: { password: string; verifyCode: string }) {
+      await submit(form.password, form.verifyCode);
     },
   });
 }
 
+async function openAuthenticatorSetup() {
+  if (formState.authenticator.enabled && formState.authenticator.verified) {
+    return confirmWithPassword(t("certd.mine.rebind"), async (password, verifyCode) => {
+      const result = await api.TwoFactorAuthenticatorGet({ password, verifyCode });
+      authenticatorForm.qrcodeSrc = result.qrcode;
+      authenticatorForm.link = result.link;
+      authenticatorForm.secret = result.secret;
+      authenticatorForm.open = true;
+    });
+  }
+
+  const result = await api.TwoFactorAuthenticatorGet();
+  authenticatorForm.qrcodeSrc = result.qrcode;
+  authenticatorForm.link = result.link;
+  authenticatorForm.secret = result.secret;
+  authenticatorForm.open = true;
+}
+
 function onAuthenticatorEnabledChanged(value: boolean) {
-  if (value || !formState.authenticator.verified) {
+  if (value) {
+    return openAuthenticatorSetup();
+  }
+  if (!formState.authenticator.verified) {
     return;
   }
   formState.authenticator.enabled = true;
-  return confirmWithPassword(t("certd.mine.confirmDisable2FA"), async password => {
-    await api.TwoFactorAuthenticatorOff(password);
+  return confirmWithPassword(t("certd.mine.confirmDisable2FA"), async (password, verifyCode) => {
+    await api.TwoFactorAuthenticatorOff(password, verifyCode);
     formState.authenticator.enabled = false;
     formState.authenticator.verified = false;
     authenticatorForm.open = false;
@@ -201,8 +226,8 @@ function onAuthenticatorEnabledChanged(value: boolean) {
 async function onLoginEnabledChanged(value: boolean) {
   if (!value) {
     formState.loginEnabled = true;
-    return confirmWithPassword(t("certd.mine.confirmDisable2FALogin"), async password => {
-      await api.TwoFactorSettingsSave({ loginEnabled: false, password });
+    return confirmWithPassword(t("certd.mine.confirmDisable2FALogin"), async (password, verifyCode) => {
+      await api.TwoFactorSettingsSave({ loginEnabled: false, password, verifyCode });
       formState.loginEnabled = false;
       notification.success({ message: t("certd.common.disabledSuccess") });
     });

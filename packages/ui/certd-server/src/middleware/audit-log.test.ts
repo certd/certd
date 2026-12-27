@@ -22,8 +22,8 @@ class TestController {
   }
 }
 
-function createMiddleware() {
-  const middleware = new AuditLogMiddleware();
+function createMiddleware(instance = new AuditLogMiddleware()) {
+  const middleware = instance;
   const records: any[] = [];
   middleware.auditService = {
     async log(record: any) {
@@ -124,8 +124,8 @@ describe("AuditLogMiddleware", () => {
 });
 
 describe("AuditLogMiddleware user login IP notification", () => {
-  function createLoginMiddleware(userId: number) {
-    const { middleware, records } = createMiddleware();
+  function createLoginMiddleware(userId: number, instance?: InstanceType<typeof AuditLogMiddleware>) {
+    const { middleware, records } = createMiddleware(instance);
     const notifications: any[] = [];
     const historyChecks: any[] = [];
     middleware.auditService.isUnusualLoginIp = async (req: any) => {
@@ -244,12 +244,25 @@ describe("AuditLogMiddleware user login IP notification", () => {
     assert.equal(historyChecks.length, 0);
   });
 
-  it("非 Plus 不查询 IP、不发送通知、不写审计", async () => {
+  it("免费版向用户发送非常用 IP 提醒并仅记录登录审计", async () => {
     const { AuditLogMiddleware: FreeMiddleware } = await esmock("./audit-log.js", { "@certd/plus-core": { isPlus: () => false } });
-    const { ctx } = createLoginMiddleware(80);
-    const middleware = new FreeMiddleware();
-    // 不提供任何业务依赖，确保非 Plus 在访问依赖前直接返回。
+    const { middleware, records, notifications, historyChecks, ctx } = createLoginMiddleware(80, new FreeMiddleware());
     await middleware.resolve()(ctx, async () => {});
+
+    assert.deepEqual(historyChecks, [{ userId: 80, ipKey: getAuditIpKey(ctx.ip) }]);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].receiverId, 80);
+    assert.equal(records.length, 2);
+    assert.equal(records[0].action, "非常用 IP 登录警告");
+    assert.equal(records[1].type, "login");
+  });
+
+  it("免费版不会记录非登录操作审计", async () => {
+    const { AuditLogMiddleware: FreeMiddleware } = await esmock("./audit-log.js", { "@certd/plus-core": { isPlus: () => false } });
+    const { middleware, records } = createMiddleware(new FreeMiddleware());
+    await middleware.resolve()(createCtx(), async () => {});
+
+    assert.equal(records.length, 0);
   });
 
   it("通知发送失败时保留登录警告和正常登录审计", async () => {

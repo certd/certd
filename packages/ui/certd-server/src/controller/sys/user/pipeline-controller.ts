@@ -6,7 +6,7 @@ import { checkPlus } from "@certd/plus-core";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
 @Provide()
-@Controller("/api/sys/pipeline")
+@Controller("/api/sys/user/pipeline")
 @ApiTags(["sys-pipeline"])
 export class SysPipelineController extends CrudController<PipelineService> {
   @Inject()
@@ -56,6 +56,17 @@ export class SysPipelineController extends CrudController<PipelineService> {
     const count = ids.length;
     await this.service.batchDelete(ids);
     await this.auditLog({ content: `管理员批量删除了${count}条用户流水线` });
+    return this.ok();
+  }
+
+  @Post("/deleteUserData", { description: "sys:settings:edit", summary: "批量清理用户数据" })
+  async deleteUserData(@Body(ALL) body: { keepUserIds?: number[] }) {
+    checkPlus();
+    await this.service.deleteUserData({
+      keepUserIds: body?.keepUserIds ?? [],
+      currentUserId: this.getUserId(),
+    });
+    await this.auditLog({ content: "管理员批量清理了用户数据" });
     return this.ok();
   }
 }

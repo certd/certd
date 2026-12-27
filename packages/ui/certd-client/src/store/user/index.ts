@@ -16,6 +16,7 @@ import { resetAllStores, useAccessStore } from "/@/vben/stores";
 import { useUserStore as vbenUserStore } from "/@/vben/stores/modules/user";
 import { request } from "/@/api/service";
 import { inviteUtils } from "/@/utils/util.invite";
+import { useSettingStore } from "../settings";
 
 interface UserState {
   userInfo: Nullable<UserInfoRes>;
@@ -131,9 +132,7 @@ export const useUserStore = defineStore({
       const { token, expire } = loginData;
       // save token
       this.setToken(token, expire);
-      // get user info
-      // await this.getUserInfoAction();
-      // const userInfo = await this.getUserInfoAction();
+      await useSettingStore().initOnce();
       mitter.emit("app.login", { ...loginData });
       await router.replace("/index");
     },

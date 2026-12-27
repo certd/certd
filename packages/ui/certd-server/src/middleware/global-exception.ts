@@ -1,4 +1,4 @@
-import { logger } from "@certd/basic";
+import { logger, SecurityCacheCapacityError } from "@certd/basic";
 import { Result, TextException } from "@certd/lib-server";
 import { Provide } from "@midwayjs/core";
 import { NotFoundError } from "@midwayjs/core/dist/error/http.js";
@@ -17,6 +17,10 @@ export class GlobalExceptionMiddleware implements IWebMiddleware {
       } catch (err) {
         if (err instanceof TextException) {
           delete err.stack;
+        }
+        if (err instanceof SecurityCacheCapacityError) {
+          err.code = 503;
+          err.message = "认证安全状态容量已满，请稍后重试";
         }
         if (err instanceof NotFoundError) {
           err.message = "Path Not Found";

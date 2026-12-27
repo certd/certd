@@ -992,7 +992,7 @@ export function useLocalCaDialogs(crudExpose: any, caViewRef?: any) {
 
   async function openAssignAccount(row: any, onDone?: () => void) {
     const projectStore = useProjectStore();
-    const isEnterprise = projectStore.isEnterprise.value;
+    const isEnterprise = projectStore.isEnterprise;
     let targetOptions: { label: string; value: number }[] = [];
     const userEmailMap = new Map<number, string>();
     if (isEnterprise) {

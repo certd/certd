@@ -5,7 +5,7 @@ import { ApiTags } from "@midwayjs/swagger";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
 @Provide()
-@Controller("/api/sys/monitor/site")
+@Controller("/api/sys/user/monitor/site")
 @ApiTags(["sys-monitor"])
 export class SysSiteInfoController extends CrudController<SiteInfoService> {
   @Inject()

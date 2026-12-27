@@ -1,10 +1,11 @@
-import { Config, Controller, Get, Inject, Provide } from "@midwayjs/core";
+import { Config, Controller, Get, Inject, Provide, Query, RequestIP } from "@midwayjs/core";
 import { BaseController, Constants, SysHeaderMenus, SysInstallInfo, SysPublicSettings, SysSettingsService, SysSiteEnv, SysSiteInfo, SysSuiteSetting } from "@certd/lib-server";
-import { AppKey, getPlusInfo, isComm } from "@certd/plus-core";
+import { AppKey, getPlusInfo, isComm, isPlus } from "@certd/plus-core";
 import { SysInviteCommissionSetting } from "@certd/commercial-core";
 import { cloneDeep } from "lodash-es";
 import { getVersion } from "../../utils/version.js";
 import { http, logger } from "@certd/basic";
+import { RegisterInviteService, resolveRegisterMode } from "../../modules/login/service/register-invite-service.js";
 
 /**
  */
@@ -22,8 +23,11 @@ export class BasicSettingsController extends BaseController {
   @Config("agent")
   agentConfig: SysSiteEnv["agent"];
 
+  @Inject()
+  registerInviteService: RegisterInviteService;
+
   public async getSysPublic() {
-    return await this.sysSettingsService.getSetting(SysPublicSettings);
+    return await this.sysSettingsService.getSetting<SysPublicSettings & { defaultLoginType?: string }>(SysPublicSettings);
   }
 
   public async getInstallInfo() {
@@ -34,7 +38,7 @@ export class BasicSettingsController extends BaseController {
   }
 
   public async getSiteInfo() {
-    return await this.sysSettingsService.getSetting(SysSiteInfo);
+    return await this.sysSettingsService.getSetting<SysSiteInfo & { licenseTo?: string; licenseToUrl?: string }>(SysSiteInfo);
   }
 
   public async getHeaderMenus() {
@@ -85,9 +89,69 @@ export class BasicSettingsController extends BaseController {
     return this.ok(info);
   }
 
-  @Get("/all", { description: Constants.per.guest })
-  async getAllSettings() {
+  private async getRegisterStatus(sysPublic: SysPublicSettings, inviteToken?: string, remoteIp?: string) {
+    const mode = resolveRegisterMode(sysPublic);
+    const methods = {
+      username: sysPublic.usernameRegisterEnabled !== false,
+      email: sysPublic.emailRegisterEnabled === true,
+      mobile: sysPublic.mobileRegisterEnabled === true,
+    };
+    if (mode === "open") {
+      return { mode, canRegister: true, methods };
+    }
+    if (mode === "invite" && inviteToken) {
+      this.registerInviteService.assertRateLimit(remoteIp || "unknown", "status");
+      await this.registerInviteService.cleanupInvalid().catch(() => undefined);
+      const usable = await this.registerInviteService.findUsableByToken(inviteToken);
+      if (usable) {
+        return { mode, canRegister: true, methods };
+      }
+    }
+    return { mode, canRegister: false, methods: { username: false, email: false, mobile: false } };
+  }
+
+  @Get("/public", { description: Constants.per.guest })
+  async getPublicSettings(@Query("inviteToken") inviteToken?: string, @RequestIP() remoteIp?: string) {
+    const settings = await this.getSysPublic();
+    const registerStatus = await this.getRegisterStatus(settings, inviteToken, remoteIp);
+    const commercial = Boolean(isComm());
+    let siteInfo: Awaited<ReturnType<BasicSettingsController["getSiteInfo"]>> = {};
+    if (commercial) {
+      const { title, slogan, logo, loginLogo, licenseTo, licenseToUrl } = await this.getSiteInfo();
+      siteInfo = { title, slogan, logo, loginLogo, licenseTo, licenseToUrl };
+    }
+
+    return this.ok({
+      sysPublic: {
+        registerEnabled: settings.registerEnabled,
+        usernameRegisterEnabled: settings.usernameRegisterEnabled,
+        emailRegisterEnabled: settings.emailRegisterEnabled,
+        mobileRegisterEnabled: settings.mobileRegisterEnabled,
+        smsLoginEnabled: settings.smsLoginEnabled,
+        defaultLoginType: settings.defaultLoginType,
+        selfServicePasswordRetrievalEnabled: settings.selfServicePasswordRetrievalEnabled,
+        captchaEnabled: settings.captchaEnabled,
+        captchaType: settings.captchaType,
+        captchaAddonId: settings.captchaAddonId,
+        passkeyEnabled: settings.passkeyEnabled,
+        oauthEnabled: settings.oauthEnabled,
+        oauthOnly: settings.oauthOnly,
+        oauthAutoRedirect: settings.oauthAutoRedirect,
+        oauthAutoRegister: settings.oauthAutoRegister,
+        homePageEnabled: settings.homePageEnabled,
+        icpNo: settings.icpNo,
+        mpsNo: settings.mpsNo,
+      },
+      siteInfo,
+      edition: { isPlus: Boolean(isPlus()), isComm: commercial },
+      registerStatus,
+    });
+  }
+
+  @Get("/all", { description: Constants.per.authOnly })
+  async getAllSettings(@Query("inviteToken") inviteToken?: string, @RequestIP() remoteIp?: string) {
     const sysPublic = await this.getSysPublic();
+    const registerStatus = await this.getRegisterStatus(sysPublic, inviteToken, remoteIp);
     const installInfo = await this.getInstallInfo();
     let siteInfo = {};
     if (isComm()) {
@@ -109,6 +173,7 @@ export class BasicSettingsController extends BaseController {
       headerMenus,
       suiteSetting,
       inviteSetting,
+      registerStatus,
       app: {
         time: new Date().getTime(),
         version,

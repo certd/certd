@@ -12,6 +12,10 @@
           <a-button class="ml-2" size="small" type="primary" @click="settingsStore.openBindUrlModal({ closable: true })">{{ t("certd.sys.settings.bindUrl") }}</a-button>
         </div>
       </a-form-item>
+      <a-form-item :label="t('certd.sys.settings.passkeyUnusedDisable')" :name="['public', 'passkeyUnusedDisableEnabled']">
+        <a-switch v-model:checked="formState.public.passkeyUnusedDisableEnabled" :disabled="!formState.public.passkeyEnabled" />
+        <pre class="helper pre">{{ t("certd.sys.settings.passkeyUnusedDisableHelper") }}</pre>
+      </a-form-item>
       <a-form-item :label="t('certd.sys.settings.enableOauth')" :name="['public', 'oauthEnabled']">
         <div class="flex-o">
           <a-switch v-model:checked="formState.public.oauthEnabled" :disabled="!settingsStore.isPlus" :title="t('certd.plusFeature')" />

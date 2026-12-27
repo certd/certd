@@ -7,6 +7,8 @@ export default {
   select: "Select",
   selectProvider: "Select Authorization Provider",
   deleteConfirm: "If this authorization is already in use, pipelines may fail. Proceed with caution.",
+  secretCopyLocked: "Please complete 2FA verification before copying or viewing secrets. The displayed value is masked and cannot be used as a real credential.",
+  secretLockedTip: "Please complete 2FA verification before viewing or modifying the secret.",
   name: "Name",
   user: "User",
   type: "Type",

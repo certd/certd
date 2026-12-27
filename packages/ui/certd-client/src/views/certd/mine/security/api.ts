@@ -24,7 +24,7 @@ export async function TwoFactorSettingsGet() {
   return res as UserTwoFactorSetting;
 }
 
-export async function TwoFactorSettingsSave(req: { loginEnabled: boolean; password?: string }) {
+export async function TwoFactorSettingsSave(req: { loginEnabled: boolean; password?: string; verifyCode?: string }) {
   return await request({
     url: apiPrefix + "/twoFactor/save",
     method: "post",
@@ -32,10 +32,11 @@ export async function TwoFactorSettingsSave(req: { loginEnabled: boolean; passwo
   });
 }
 
-export async function TwoFactorAuthenticatorGet() {
+export async function TwoFactorAuthenticatorGet(req?: { password?: string; verifyCode?: string }) {
   const res = await request({
     url: apiPrefix + "/twoFactor/authenticator/qrcode",
     method: "post",
+    data: req,
   });
   return res as { qrcode: string; link: string; secret: string }; //base64
 }
@@ -48,10 +49,10 @@ export async function TwoFactorAuthenticatorSave(req: AuthenticatorSaveReq) {
   });
 }
 
-export async function TwoFactorAuthenticatorOff(password: string) {
+export async function TwoFactorAuthenticatorOff(password: string, verifyCode: string) {
   return await request({
     url: apiPrefix + "/twoFactor/authenticator/off",
     method: "post",
-    data: { password },
+    data: { password, verifyCode },
   });
 }

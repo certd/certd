@@ -16,6 +16,9 @@ export class SysPublicSettings extends BaseSettings {
   static __access__ = "public";
 
   registerEnabled = false;
+  // 注册模式：closed=关闭 / invite=受邀（一次性邀请链接）/ open=开放。
+  // 未设置时按 registerEnabled 派生（true=open, false=closed），保持对旧数据的兼容。
+  registerMode?: "closed" | "invite" | "open";
   userValidTimeEnabled?: boolean = false;
   passwordLoginEnabled = true;
   usernameRegisterEnabled = true;
@@ -59,6 +62,8 @@ export class SysPublicSettings extends BaseSettings {
   oauthEnabled?: boolean = false;
   oauthOnly?: boolean = false;
   passkeyEnabled?: boolean = false;
+  // 独立生命周期安全选项：开启后30天未使用的Passkey自动停用，默认关闭避免误锁定
+  passkeyUnusedDisableEnabled?: boolean = false;
   oauthAutoRedirect?: boolean = false;
   oauthAutoRegister?: boolean = false;
   oauthProviders: Record<

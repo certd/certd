@@ -58,16 +58,21 @@ function isUniqueConstraintError(e: any) {
  * ACME Order的expiresTime是订单TTL（数天），不是证书有效期；吊销记录/CRL与归档检查必须用证书NotAfter，
  * 否则订单过期后吊销条目会被CRL过滤、归档会误判证书已过期。无法解析时返回null（调用方须保守处理）。
  */
-export function leafCertNotAfterFromChain(certPem?: string | null): number | null {
+export function extractLeafCertPem(certPem?: string | null): string | null {
   if (!certPem) {
     return null;
   }
   const match = certPem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
-  if (!match) {
+  return match ? match[0] : null;
+}
+
+export function leafCertNotAfterFromChain(certPem?: string | null): number | null {
+  const leafCertPem = extractLeafCertPem(certPem);
+  if (!leafCertPem) {
     return null;
   }
   try {
-    const cert = new crypto.X509Certificate(match[0]);
+    const cert = new crypto.X509Certificate(leafCertPem);
     const t = new Date(cert.validTo).getTime();
     return Number.isFinite(t) ? t : null;
   } catch {
@@ -426,21 +431,46 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     return safe;
   }
 
+  private getCaUnavailableReason(item: LocalCaEntity): string {
+    const reasons: string[] = [];
+    if (item.deleted) {
+      reasons.push("已归档");
+    }
+    if (item.disabled) {
+      reasons.push("已禁用");
+    }
+    if (item.revoked) {
+      reasons.push("已吊销");
+    }
+    if (item.rotatedToId) {
+      reasons.push("已轮换");
+    }
+    if (item.notAfter && item.notAfter <= Date.now()) {
+      reasons.push("已过期");
+    }
+    return reasons.join("、");
+  }
+
   private toOptionList(list: LocalCaEntity[]) {
-    return list.map(item => ({
-      id: item.id,
-      name: item.name,
-      subjectCn: item.subjectCn,
-      caType: item.caType,
-      parentId: item.parentId,
-      acmeEnabled: item.acmeEnabled,
-      disabled: item.disabled,
-      revoked: item.revoked,
-      rotatedToId: item.rotatedToId,
-      allowDirectSign: item.allowDirectSign === true,
-      notAfter: item.notAfter,
-      baseUrl: (item as any).effectiveBaseUrl,
-    }));
+    return list.map(item => {
+      const unavailableReason = this.getCaUnavailableReason(item);
+      return {
+        id: item.id,
+        name: item.name,
+        subjectCn: item.subjectCn,
+        caType: item.caType,
+        parentId: item.parentId,
+        acmeEnabled: item.acmeEnabled,
+        disabled: item.disabled,
+        revoked: item.revoked,
+        rotatedToId: item.rotatedToId,
+        allowDirectSign: item.allowDirectSign === true,
+        notAfter: item.notAfter,
+        baseUrl: (item as any).effectiveBaseUrl,
+        usable: unavailableReason === "",
+        unavailableReason: unavailableReason || null,
+      };
+    });
   }
 
   async listOptions(req: { userId: number; projectId?: number; searchKey?: string }) {
@@ -451,8 +481,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
       return [];
     }
     const list = await this.find({ where: { id: In(allowedIds), caType: "intermediate", deleted: false }, order: { id: "DESC" } });
-    // 选择器仅展示可用中间CA：排除已轮换退役/禁用/归档的CA
-    const usable = list.filter(item => !item.disabled && !item.rotatedToId && !item.revoked);
+    // 选择器仅展示可用中间CA：排除已轮换退役/禁用/吊销/过期/归档的CA
+    const usable = list.filter(item => !this.getCaUnavailableReason(item));
     const filtered = usable.filter(item => !req.searchKey || item.name.toLowerCase().includes(req.searchKey.toLowerCase()) || item.subjectCn.toLowerCase().includes(req.searchKey.toLowerCase()));
     const safeList = filtered.map(item => this.toSafe(item));
     for (const item of safeList) {
@@ -715,7 +745,6 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     bean.allowDirectSign = old.allowDirectSign === true;
     bean.deleted = false;
     bean.revoked = false;
-    await this.crlService.refreshRootCrlCache(root, rootPrivateKey);
     // 原子轮换：事务内锁定旧CA行并复查rotatedToId，条件更新保证并发轮换只有一个成功，避免产生两个后继
     const manager = this.getRepository().manager;
     if (!manager?.transaction) {
@@ -751,6 +780,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         }
       });
     });
+    // 事务成功后再刷新Root CRL，避免轮换失败时提前推进Root CRL序号
+    await this.crlService.refreshRootCrlCache(root, rootPrivateKey);
     await this.crlService.markBaseUrlLocked(root.id);
     await this.providerSync.onRotated(old.id, newId).catch(e => logger.error(`[local-ca] provider rotate sync failed ${old.id}->${newId}: ${e?.message || e}`));
     logger.info(`[local-ca] intermediate rotated old=${old.id} new=${newId} root=${root.id} admin=${req.userId}`);
@@ -1139,21 +1170,70 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         continue;
       }
       // 系统级证书无cd_cert_info记录：复用系统证书吊销路径写入CRL（与正常ACME吊销一致）
-      const effectiveCa = await this.getAcmeCa(order.caId).catch(() => null);
-      // 吊销记录有效期用叶子证书NotAfter（非订单TTL），确保证书剩余有效期内吊销条目不被CRL过滤
+      // 必须写入证书实际签发CA，不能使用ACME当前有效CA（轮换后会把历史证书吊销写到新CA的CRL）
+      const issuedCaId = await this.resolveLeakOrderIssuedCaId(order);
+      // 吊销记录有效期用叶子证书NotAfter（非订单TTL），确保证书剩余有效期内吊销条目不被CRL过滤；
+      // 证书PEM缺失/无法解析时留空有效期，让CRL永久保留该吊销条目，禁止回退到订单TTL
       const certNotAfter = leafCertNotAfterFromChain(order.certPem);
+      if (certNotAfter == null) {
+        logger.warn(`[local-ca] cannot parse certificate NotAfter during EAB leak revoke ca=${order.caId} serial=${serialNumber}; keep revocation entry indefinitely`);
+      }
       await this.recordSystemCertRevocation({
-        caId: effectiveCa?.id ?? order.caId,
+        caId: issuedCaId,
         serialNumber,
-        expiresTime: certNotAfter ?? order.expiresTime,
+        expiresTime: certNotAfter ?? undefined,
         userId: order.userId ?? 0,
         projectId: order.projectId,
         certPem: order.certPem,
         reason: "EAB泄漏应急处置",
+        allowExpiresTimeCorrection: certNotAfter != null,
       });
       revokedCerts++;
     }
     return { disabledAccounts: result.disabledAccounts, revokedCerts };
+  }
+
+  /**
+   * 解析订单证书的实际签发CA：
+   * 1. 优先使用签发时持久化的 issuedCaId；
+   * 2. 历史订单无 issuedCaId 时，用叶子证书公钥验签匹配轮换链上的CA证书；
+   * 3. 无法确定时返回null，由调用方按场景决定保守策略。
+   */
+  private async resolveOrderIssuedCaId(order: any): Promise<number | null> {
+    const explicitId = Number(order.issuedCaId);
+    if (Number.isInteger(explicitId) && explicitId > 0) {
+      const ca = await this.findOne({ where: { id: explicitId } });
+      if (ca) {
+        return ca.id;
+      }
+    }
+    const leafCertPem = extractLeafCertPem(order.certPem);
+    if (!leafCertPem) {
+      return null;
+    }
+    let chain: number[] = [];
+    try {
+      chain = await this.accessService.collectRotationChain(order.caId);
+    } catch (e: any) {
+      logger.warn(`[local-ca] collect rotation chain failed for order ca=${order.caId}: ${e?.message || e}`);
+    }
+    const candidateIds = [...new Set([...chain, order.caId])];
+    for (const caId of candidateIds) {
+      const ca = await this.findOne({ where: { id: caId } });
+      if (ca?.certPem && verifyCertIssuedBy(leafCertPem, ca.certPem)) {
+        return ca.id;
+      }
+    }
+    return null;
+  }
+
+  private async resolveLeakOrderIssuedCaId(order: any): Promise<number> {
+    const issuedCaId = await this.resolveOrderIssuedCaId(order);
+    if (issuedCaId != null) {
+      return issuedCaId;
+    }
+    logger.warn(`[local-ca] cannot resolve issued CA for historical order ca=${order.caId} serial=${order.serialNumber}; fallback to order CA`);
+    return order.caId;
   }
 
   async createAcmeEab(
@@ -1615,22 +1695,20 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
   /**
    * ACME系统级证书（未绑定用户仓库）也需要写入CRL；此入口只允许ACME服务在完成协议授权后调用。
    */
-  async recordSystemCertRevocation(req: { caId: number; serialNumber: string; expiresTime?: number; userId?: number; projectId?: number; reason?: string; certPem?: string }) {
+  async recordSystemCertRevocation(req: { caId: number; serialNumber: string; expiresTime?: number; userId?: number; projectId?: number; reason?: string; certPem?: string; allowExpiresTimeCorrection?: boolean }) {
     const ca = await this.findOne({ where: { id: req.caId } });
     if (!ca) {
       throw new ValidateException("本地CA不存在");
-    }
-    const existing = await this.certRevocationService.findBySerial(ca.id, req.serialNumber);
-    if (existing) {
-      return existing.revokedTime;
     }
     const manager = this.repository.manager;
     if (!manager?.transaction) {
       throw new ValidateException("数据库事务不可用，无法安全吊销证书");
     }
     const revokedTime = Date.now();
-    await runTransaction(manager, async tx => {
-      await this.certRevocationService.record(
+    return await runTransaction(manager, async tx => {
+      const existing = await this.certRevocationService.findBySerial(ca.id, req.serialNumber, tx);
+      const previousExpiresTime = existing?.expiresTime;
+      const saved = await this.certRevocationService.record(
         {
           caId: ca.id,
           userId: req.userId ?? 0,
@@ -1640,9 +1718,15 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
           expiresTime: req.expiresTime,
           reason: req.reason,
           certPem: req.certPem,
+          allowExpiresTimeCorrection: req.allowExpiresTimeCorrection === true,
         },
         tx
       );
+      const isNewRecord = !existing;
+      const expiresTimeCorrected = !!existing && saved.expiresTime !== previousExpiresTime;
+      if (!isNewRecord && !expiresTimeCorrected) {
+        return existing.revokedTime;
+      }
       await tx
         .getRepository(LocalCaEntity)
         .createQueryBuilder()
@@ -1650,8 +1734,8 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
         .set({ lastCrlTime: -1, crlNumber: () => "crl_number + 1" } as any)
         .where("id = :id", { id: ca.id })
         .execute();
+      return saved.revokedTime;
     });
-    return revokedTime;
   }
 
   /**
@@ -1933,7 +2017,7 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     }
     const issued = await this.certInfoService.find({
       where: { localCaId: ca.id },
-      select: { id: true, status: true, expiresTime: true },
+      select: { id: true, status: true, expiresTime: true, serialNumber: true },
     });
     const now = Date.now();
     const blocking = issued.filter(item => item.status !== CertStatus.revoked && (!item.expiresTime || item.expiresTime > now));
@@ -1941,16 +2025,29 @@ export class LocalCaService extends BaseService<LocalCaEntity> {
     if (blocking.length > 0) {
       throw new ValidateException("该本地CA仍有未吊销且未过期的证书，不能归档，请先吊销这些证书");
     }
-    // 未绑定用户仓库的ACME系统级证书不在cd_cert_info中，也需要按订单记录阻止归档
+    // 未绑定用户仓库的ACME系统级证书不在cd_cert_info中，也需要按订单记录阻止归档；
+    // 轮换后订单命名空间仍是旧CA，必须按证书实际签发CA归属判断，避免把新CA签发的证书误算到旧CA
     {
       const issuedSerials = new Set(issued.map(item => String(item.serialNumber || "").toUpperCase()));
       const validOrders = await this.acmeOrderRepository.find({
-        where: { caId: ca.id, status: "valid" },
-        select: { serialNumber: true, expiresTime: true, certPem: true },
+        where: [
+          { caId: ca.id, status: "valid" },
+          { issuedCaId: ca.id, status: "valid" },
+        ],
+        select: { caId: true, issuedCaId: true, serialNumber: true, expiresTime: true, certPem: true },
       });
       for (const order of validOrders || []) {
         const serial = String(order.serialNumber || "").toUpperCase();
         if (!serial || issuedSerials.has(serial)) {
+          continue;
+        }
+        const issuedCaId = await this.resolveOrderIssuedCaId(order);
+        if (issuedCaId == null) {
+          // 保守策略：无法确定历史订单证书签发者时不能排除风险，阻止归档并报告异常
+          throw new ValidateException(`该本地CA存在无法确定签发者的ACME证书(${serial})，为安全起见不能归档，请人工核查`);
+        }
+        if (issuedCaId !== ca.id) {
+          // 实际由其他CA（如轮换后的新CA）签发，不属于本CA归档检查范围
           continue;
         }
         // 用叶子证书NotAfter判断证书是否仍有效（订单expiresTime是订单TTL，不能代表证书有效期）

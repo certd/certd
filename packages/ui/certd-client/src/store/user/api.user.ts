@@ -1,10 +1,12 @@
 import { request } from "/src/api/service";
 
 export interface RegisterReq {
+  type?: string;
   username: string;
   password: string;
-  confirmPassword: string;
+  confirmPassword?: string;
   inviteCode?: string;
+  inviteToken?: string;
 }
 /**
  * @description: Login interface parameters
@@ -57,6 +59,7 @@ export async function register(user: RegisterReq): Promise<UserInfoRes> {
     data: user,
   });
 }
+
 export async function forgotPassword(data: ForgotPasswordReq): Promise<any> {
   return await request({
     url: "/forgotPassword",

@@ -3,11 +3,11 @@
 </template>
 
 <script setup lang="ts">
-import { compute, dict, useFormWrapper } from "@fast-crud/fast-crud";
+import { dict, useFormWrapper } from "@fast-crud/fast-crud";
+import { notification } from "ant-design-vue";
 import * as api from "../api";
 import { useSettingStore } from "/@/store/settings";
 import { useI18n } from "/src/locales";
-import { computed } from "vue";
 const { t } = useI18n();
 
 const props = defineProps<{
@@ -17,8 +17,24 @@ const props = defineProps<{
 const emit = defineEmits<{
   change: any;
 }>();
+
 async function batchUpdateRequest(form: any) {
-  await api.BatchRerun(props.selectedRowKeys, form.force ?? false);
+  const failedOnly = form.runMode === "failedOnly";
+  const force = form.runMode === "force";
+  const res = await api.BatchRerun(props.selectedRowKeys, force, failedOnly);
+  if (failedOnly) {
+    const count = res?.count ?? 0;
+    if (count === 0) {
+      notification.info({ message: t("certd.pipeline.batchAllSkipped") });
+    } else {
+      notification.success({
+        message: t("certd.pipeline.batchFailedOnlyStarted", {
+          count,
+          skipped: props.selectedRowKeys.length - count,
+        }),
+      });
+    }
+  }
   emit("change");
 }
 
@@ -30,12 +46,12 @@ async function openFormDialog() {
   settingStore.checkPlus();
   const crudOptions: any = {
     columns: {
-      force: {
-        title: "运行模式",
+      runMode: {
+        title: t("certd.pipeline.batchRunMode"),
         form: {
-          value: false,
+          value: "normal",
           required: true,
-          helper: "强制重新运行：清除流水线所有状态，全部重新执行\n普通运行：成功过的任务会跳过",
+          helper: t("certd.pipeline.batchRunModeHelp"),
           component: {
             name: "fs-dict-radio",
             vModel: "value",
@@ -45,12 +61,16 @@ async function openFormDialog() {
             dict: dict({
               data: [
                 {
-                  label: "普通运行",
-                  value: false,
+                  label: t("certd.pipeline.batchRunModeNormal"),
+                  value: "normal",
                 },
                 {
-                  label: "强制重新运行",
-                  value: true,
+                  label: t("certd.pipeline.batchForceRerun"),
+                  value: "force",
+                },
+                {
+                  label: t("certd.pipeline.batchFailedOnly"),
+                  value: "failedOnly",
                 },
               ],
             }),
@@ -61,7 +81,7 @@ async function openFormDialog() {
     form: {
       mode: "edit",
       initialForm: {
-        clear: false,
+        runMode: "normal",
       },
       //@ts-ignore
       async doSubmit({ form }) {

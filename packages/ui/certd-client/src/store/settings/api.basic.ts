@@ -32,6 +32,7 @@ export type PlusInfo = {
 };
 export type SysPublicSetting = {
   registerEnabled?: boolean;
+  registerMode?: "closed" | "invite" | "open";
   userValidTimeEnabled?: boolean;
   usernameRegisterEnabled?: boolean;
   mobileRegisterEnabled?: boolean;
@@ -40,6 +41,7 @@ export type SysPublicSetting = {
   smsLoginEnabled?: boolean;
   defaultLoginType?: string;
   passkeyEnabled?: boolean;
+  passkeyUnusedDisableEnabled?: boolean;
   selfServicePasswordRetrievalEnabled?: boolean;
 
   limitUserPipelineCount?: number;
@@ -141,8 +143,22 @@ export type HeaderMenus = {
   menus: MenuItem[];
 };
 
+export type RegisterStatus = {
+  mode: "closed" | "invite" | "open";
+  canRegister: boolean;
+  methods: { username: boolean; email: boolean; mobile: boolean };
+};
+
+export type PublicSettings = {
+  sysPublic: SysPublicSetting;
+  registerStatus: RegisterStatus;
+  siteInfo: SiteInfo;
+  edition: { isPlus: boolean; isComm: boolean };
+};
+
 export type AllSettings = {
   sysPublic: SysPublicSetting;
+  registerStatus: RegisterStatus;
   installInfo: SysInstallInfo;
   plusInfo: PlusInfo;
   siteInfo: SiteInfo;
@@ -152,6 +168,14 @@ export type AllSettings = {
   inviteSetting: InviteSetting;
   app: AppInfo;
 };
+
+export async function loadPublicSettings(inviteToken?: string): Promise<PublicSettings> {
+  return await request({
+    url: "/basic/settings/public",
+    method: "get",
+    params: inviteToken ? { inviteToken } : undefined,
+  });
+}
 
 export async function loadAllSettings(): Promise<AllSettings> {
   return await request({

@@ -4,7 +4,7 @@ import jwt from "jsonwebtoken";
 import { AuthException, CommonException, Need2FAException, SysPrivateSettings, SysSettingsService } from "@certd/lib-server";
 import { RoleService } from "../../sys/authority/service/role-service.js";
 import { UserEntity } from "../../sys/authority/entity/user.js";
-import { cache, logger, utils } from "@certd/basic";
+import { cache, logger, securityCache, utils } from "@certd/basic";
 import { LoginErrorException } from "@certd/lib-server";
 import { CodeService } from "../../basic/service/code-service.js";
 import { TwoFactorService } from "../../mine/service/two-factor-service.js";
@@ -13,10 +13,20 @@ import { isPlus } from "@certd/plus-core";
 import { AddonService } from "@certd/lib-server";
 import { OauthBoundService } from "./oauth-bound-service.js";
 import { PasskeyService } from "./passkey-service.js";
-import { InviteService } from "@certd/commercial-core";
+import { InviteService, RiskRecordService } from "@certd/commercial-core";
 import { EntityManager } from "typeorm";
+import { normalizeMappedIp, resolveClientIp } from "../../acme-server/protocol/acme-access.js";
+import { isIP } from "node:net";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
+const PASSWORD_BRUTE_FORCE_WINDOW_MS = 15 * 60 * 1000;
+const PASSWORD_BRUTE_FORCE_THRESHOLD = 10;
+const PASSWORD_BRUTE_FORCE_ALERT_COOLDOWN_MS = 60 * 60 * 1000;
+const PASSKEY_LOGIN_MAX_FAILURES = 50;
+const PASSKEY_IP_MAX_FAILURES = 100;
+const PASSKEY_LOGIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const PASSKEY_CHALLENGE_LIMIT = 60;
+const PASSKEY_CHALLENGE_WINDOW_MS = 5 * 60 * 1000;
 
 /**
  */
@@ -32,6 +42,8 @@ export class LoginService {
   codeService: CodeService;
   @Config("auth.jwt")
   private jwt: any;
+  @Config("koa.trustProxyCidrs")
+  private trustProxyCidrs: string[] = ["127.0.0.0/8", "::1/128"];
 
   @Inject()
   sysSettingsService: SysSettingsService;
@@ -48,7 +60,20 @@ export class LoginService {
   passkeyService: PasskeyService;
 
   @Inject()
+  riskRecordService: RiskRecordService;
+
+  @Inject("notificationService")
+  notificationService: any;
+
+  @Inject()
   inviteService: InviteService;
+
+  private resolveRequestIp(ctx: any): string | null {
+    const socketIp = ctx?.req?.socket?.remoteAddress || ctx?.request?.socket?.remoteAddress || ctx?.socket?.remoteAddress || ctx?.ip;
+    const xff = ctx?.get?.("x-forwarded-for") || ctx?.headers?.["x-forwarded-for"];
+    const trusted = Array.isArray(this.trustProxyCidrs) && this.trustProxyCidrs.length ? this.trustProxyCidrs : ["127.0.0.0/8", "::1/128"];
+    return resolveClientIp(String(socketIp || ""), xff, trusted) || null;
+  }
 
   checkIsBlocked(username: string) {
     const blockDurationKey = `login_block_duration:${username}`;
@@ -152,13 +177,18 @@ export class LoginService {
     return this.onLoginSuccess(info);
   }
 
-  async loginByPassword(req: { username: string; password: string; phoneCode: string }) {
+  async loginByPassword(req: { username: string; password: string; phoneCode: string }, ctx?: any) {
     const publicSettings = await this.sysSettingsService.getPublicSettings();
     if (publicSettings.oauthOnly && process.uptime() >= PASSWORD_LOGIN_GRACE_PERIOD_SECONDS) {
       throw new CommonException(`当前站点仅允许第三方登录，如果需要使用密码登录，请在服务重启后的前10分钟内登录`);
     }
 
-    this.checkIsBlocked(req.username);
+    try {
+      this.checkIsBlocked(req.username);
+    } catch (error) {
+      await this.recordPasswordLoginFailure(this.resolveRequestIp(ctx));
+      throw error;
+    }
     const { username, password, phoneCode } = req;
     const info = await this.userService.findOne([
       { username: username },
@@ -169,14 +199,81 @@ export class LoginService {
       },
     ]);
     if (info == null) {
+      await this.recordPasswordLoginFailure(this.resolveRequestIp(ctx));
       throw new CommonException("用户名或密码错误");
     }
     const right = await this.userService.checkPassword(password, info.password, info.passwordVersion);
     if (!right) {
+      await this.recordPasswordLoginFailure(this.resolveRequestIp(ctx));
       this.addErrorTimes(username, "用户名或密码错误", info.id);
     }
     this.clearCacheOnSuccess(username);
     return this.onLoginSuccess(info);
+  }
+
+  private async recordPasswordLoginFailure(ip?: string | null) {
+    const sourceIp = ip?.trim().toLowerCase();
+    if (!sourceIp || isIP(sourceIp) === 0) {
+      return;
+    }
+
+    const normalizedIp = normalizeMappedIp(sourceIp);
+    const attemptKey = `login:password-bruteforce:attempts:${normalizedIp}`;
+    const alertKey = `login:password-bruteforce:alert:${normalizedIp}`;
+    let attemptCount: number;
+    try {
+      attemptCount = securityCache.increment(attemptKey, { ttl: PASSWORD_BRUTE_FORCE_WINDOW_MS });
+      if (attemptCount < PASSWORD_BRUTE_FORCE_THRESHOLD || !securityCache.setIfAbsent(alertKey, true, { ttl: PASSWORD_BRUTE_FORCE_ALERT_COOLDOWN_MS })) {
+        return;
+      }
+    } catch (error) {
+      logger.error("累计登录密码错误次数失败", error);
+      return;
+    }
+
+    try {
+      await this.riskRecordService.add({
+        type: "password-brute-force",
+        level: "high",
+        ip: normalizedIp,
+        path: "/api/login",
+        status: "alerted",
+        detail: `该 IP 在 15 分钟内登录密码错误达到 ${PASSWORD_BRUTE_FORCE_THRESHOLD} 次，请核查后决定是否封禁。`,
+      });
+    } catch (error) {
+      securityCache.delete(alertKey);
+      logger.error("保存密码爆破风险记录失败", error);
+      return;
+    }
+
+    try {
+      const admins = await this.userService.getAdmins();
+      if (admins.length === 0) {
+        return;
+      }
+      const url = await this.notificationService.getBindUrl("#/sys/security/monitor");
+      await Promise.all(
+        admins.map(admin =>
+          this.notificationService.send(
+            {
+              useDefault: true,
+              useEmail: true,
+              emailAddress: admin.email,
+              logger,
+              body: {
+                title: "检测到密码爆破尝试",
+                content: `同一来源 IP 在 15 分钟内累计 ${attemptCount} 次登录密码错误。\n来源 IP：${normalizedIp}\n请在安全监控中心核查风险记录，并决定是否封禁该 IP。`,
+                url,
+                notificationType: "password-brute-force",
+              },
+            },
+            admin.id
+          )
+        )
+      );
+    } catch (error) {
+      logger.error("发送密码爆破安全提醒失败", error);
+    }
   }
 
   async checkTwoFactorEnabled(userId: number) {
@@ -191,7 +288,7 @@ export class LoginService {
     if (authenticatorSetting.enabled && twoFactorSetting.loginEnabled !== false) {
       //要检查
       const randomKey = utils.id.simpleNanoId(12);
-      cache.set(`login_2fa_code:${randomKey}`, userId, {
+      securityCache.set(`login_2fa_code:${randomKey}`, userId, {
         ttl: 60 * 1000 * 2,
       });
       throw new Need2FAException("已开启多重认证，请在2分钟内输入OPT验证码", randomKey);
@@ -203,11 +300,16 @@ export class LoginService {
     if (!isPlus()) {
       throw new Error("本功能需要开通Certd专业版");
     }
-    const userId = cache.get(`login_2fa_code:${req.loginId}`);
+    const userId = securityCache.get(`login_2fa_code:${req.loginId}`);
     if (!userId) {
       throw new AuthException("已超时，请返回重新登录");
     }
     await this.twoFactorService.verifyAuthenticatorCode(userId, req.verifyCode);
+    // 既有OTP流程同样存在重复使用风险：验证通过后原子消费会话，最多签发一次
+    const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
+    if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
+      throw new AuthException("登录会话已失效，请返回重新登录");
+    }
 
     const user = await this.userService.info(userId);
     if (!user) {
@@ -220,7 +322,7 @@ export class LoginService {
     if (!loginId) {
       throw new AuthException("登录会话已失效，请返回重新登录");
     }
-    const userId = cache.get(`login_2fa_code:${loginId}`);
+    const userId = securityCache.get(`login_2fa_code:${loginId}`);
     if (!userId) {
       throw new AuthException("已超时，请返回重新登录");
     }
@@ -241,6 +343,7 @@ export class LoginService {
     }
     await this.assertPasskeyLoginEnabled();
     const userId = this.getTwoFactorLoginUserId(loginId);
+    this.assertPasskeyChallengeLimit("login2fa", ctx, userId);
     return await this.passkeyService.generateAuthenticationOptions(ctx, {
       userId,
       purpose: "login2fa",
@@ -255,18 +358,23 @@ export class LoginService {
     }
     await this.assertPasskeyLoginEnabled();
     const userId = this.getTwoFactorLoginUserId(req.loginId);
-    await this.passkeyService.verifyAuthenticationResponse(req.credential, req.challenge, ctx, {
-      expectedUserId: userId,
-      purpose: "login2fa",
-      requireUserVerification: true,
+    return await this.withPasskeyFailureLimit("login2fa", ctx, userId, async () => {
+      await this.passkeyService.verifyAuthenticationResponse(req.credential, req.challenge, ctx, {
+        expectedUserId: userId,
+        purpose: "login2fa",
+        requireUserVerification: true,
+      });
+      // Passkey已验证：原子消费2FA会话，只有消费成功且userId一致才签发JWT。
+      const consumedUserId = securityCache.take(`login_2fa_code:${req.loginId}`);
+      if (consumedUserId == null || Number(consumedUserId) !== Number(userId)) {
+        throw new AuthException("登录会话已失效，请返回重新登录");
+      }
+      const user = await this.userService.info(userId);
+      if (!user) {
+        throw new AuthException("用户不存在");
+      }
+      return this.generateToken(user);
     });
-    // Passkey已验证，消费登录2FA会话，避免验证码重复使用
-    cache.delete(`login_2fa_code:${req.loginId}`);
-    const user = await this.userService.info(userId);
-    if (!user) {
-      throw new AuthException("用户不存在");
-    }
-    return this.generateToken(user);
   }
 
   private async onLoginSuccess(info: UserEntity) {
@@ -361,9 +469,61 @@ export class LoginService {
     return this.generateToken(info);
   }
 
+  private getPasskeyClientKey(ctx: any) {
+    const ip = this.resolveRequestIp(ctx);
+    if (!ip) {
+      throw new CommonException("无法识别客户端IP，已拒绝Passkey请求");
+    }
+    return ip;
+  }
+
+  private getPasskeyLimitKey(scope: string, ctx: any, userId?: number, identity?: string) {
+    const userPart = userId != null ? `:${userId}` : "";
+    const identityPart = identity ? `:${String(identity).slice(0, 128)}` : "";
+    return `passkey_rate:${scope}:${this.getPasskeyClientKey(ctx)}${userPart}${identityPart}`;
+  }
+
+  private assertPasskeyChallengeLimit(scope: string, ctx: any, userId?: number) {
+    const limitKey = this.getPasskeyLimitKey(`${scope}:challenge`, ctx, userId);
+    const count = securityCache.increment(limitKey, { ttl: PASSKEY_CHALLENGE_WINDOW_MS });
+    if (count > PASSKEY_CHALLENGE_LIMIT) {
+      throw new CommonException("Passkey登录请求过于频繁，请稍后再试");
+    }
+  }
+
+  private async withPasskeyFailureLimit<T>(scope: string, ctx: any, userId: number | undefined, action: () => Promise<T>, identity?: string): Promise<T> {
+    const failKey = this.getPasskeyLimitKey(`${scope}:fail`, ctx, userId, identity);
+    const ipFailKey = this.getPasskeyLimitKey(`${scope}:ipfail`, ctx);
+    // 先原子占用尝试次数再执行验证，避免并发请求同时通过get检查后突破上限
+    const ipAttempts = securityCache.increment(ipFailKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+    if (ipAttempts > PASSKEY_IP_MAX_FAILURES) {
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
+    const attempts = securityCache.increment(failKey, { ttl: PASSKEY_LOGIN_FAIL_WINDOW_MS });
+    if (attempts > PASSKEY_LOGIN_MAX_FAILURES) {
+      securityCache.decrement(ipFailKey);
+      throw new CommonException("Passkey尝试次数过多，请15分钟后再试");
+    }
+    const result = await action();
+    securityCache.delete(failKey);
+    // IP总量桶按失败计：成功请求释放本次预占
+    securityCache.decrement(ipFailKey);
+    return result;
+  }
+
+  /** 主登录Passkey选项：站点关闭Passkey后必须整体拒绝，不能只靠前端隐藏入口。 */
+  async generatePasskeyLoginOptions(ctx: any) {
+    await this.assertPasskeyLoginEnabled();
+    this.assertPasskeyChallengeLimit("login", ctx);
+    return await this.passkeyService.generateAuthenticationOptions(ctx);
+  }
+
   async loginByPasskey(req: { credential: any; challenge: string }, ctx: any) {
-    const { credential, challenge } = req;
-    const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
-    return this.generateToken(user);
+    await this.assertPasskeyLoginEnabled();
+    return await this.withPasskeyFailureLimit("login", ctx, undefined, async () => {
+      const { credential, challenge } = req;
+      const user = await this.passkeyService.loginByPasskey(credential, challenge, ctx);
+      return this.generateToken(user);
+    }, req.credential?.id);
   }
 }

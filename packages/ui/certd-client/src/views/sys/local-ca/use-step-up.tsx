@@ -3,11 +3,7 @@ import { ref } from "vue";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
 import { useI18n } from "/src/locales";
 import { createAccessApi } from "/@/views/certd/access/api";
-
-function base64UrlToUint8Array(value: string) {
-  const base64 = value.replace(/-/g, "+").replace(/_/g, "/");
-  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-}
+import { buildPasskeyAuthenticationPublicKey, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 
 /**
  * 高危操作二次验证（TOTP 动态码 / Passkey），本地CA各页签共享。
@@ -65,13 +61,7 @@ export function useStepUp() {
         let credential: any;
         try {
           credential = await (navigator.credentials as any).get({
-            publicKey: {
-              challenge: base64UrlToUint8Array(options.challenge),
-              rpId: options.rpId,
-              allowCredentials: (options.allowCredentials || []).map((item: any) => ({ ...item, id: base64UrlToUint8Array(item.id) })),
-              timeout: options.timeout || 60000,
-              userVerification: "required",
-            },
+            publicKey: buildPasskeyAuthenticationPublicKey(options),
             signal: passkeyAbort.signal,
           });
         } catch (e: any) {
@@ -80,7 +70,7 @@ export function useStepUp() {
         if (!credential) {
           throw new Error(t("certd.localCa.passkeyCancelled"));
         }
-        await secretAccessApi.VerifyPasskeySecretAccess(credential, options.challenge);
+        await secretAccessApi.VerifyPasskeySecretAccess(serializePasskeyAuthenticationCredential(credential), options.challenge);
         await runAction();
       };
       modalRef.value = Modal.confirm({

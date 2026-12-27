@@ -12,7 +12,7 @@ desc: 插件说明
 icon: clarity:plugin-line
 pluginType: task
 group: other
-version: 1.0.0
+version: 1.0.0 # 不要带v
 input:
   cert: # 输入字段定义
     title: 域名证书

@@ -7,6 +7,8 @@ export default {
   select: "选择",
   selectProvider: "选择授权提供者",
   deleteConfirm: "授权如果已经被使用，可能会导致流水线无法正常运行，请谨慎操作",
+  secretCopyLocked: "请先完成 2FA 验证后再复制或查看密钥，当前显示的是脱敏内容，不能作为真实密钥使用",
+  secretLockedTip: "请先完成 2FA 验证后查看或修改密钥",
   name: "名称",
   user: "用户",
   type: "类型",

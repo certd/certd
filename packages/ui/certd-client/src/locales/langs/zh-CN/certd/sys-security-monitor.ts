@@ -1,5 +1,5 @@
 export default {
-  description: "查看自动识别的可疑来源，并管理当前内存中的 IP 封禁。",
+  description: "查看风险摘要、管理检测开关，并接收高危风险提醒。",
   refresh: "刷新",
   urlScanEnabled: "URL 扫描风险识别",
   suspiciousPipelineEnabled: "可疑流水线检测",

@@ -26,7 +26,7 @@ export async function OauthToken(type: string, validationCode: string) {
   });
 }
 
-export async function AutoRegister(type: string, code: string, inviteCode?: string) {
+export async function AutoRegister(type: string, code: string, inviteCode?: string, inviteToken?: string) {
   return await request({
     url: apiPrefix + `/autoRegister`,
     method: "post",
@@ -34,6 +34,7 @@ export async function AutoRegister(type: string, code: string, inviteCode?: stri
       validationCode: code,
       type,
       inviteCode,
+      inviteToken,
     },
   });
 }

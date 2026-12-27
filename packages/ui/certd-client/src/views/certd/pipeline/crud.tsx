@@ -686,6 +686,27 @@ export default function ({ crudExpose, context: { selectedRowKeys, openCertApply
             },
           },
         },
+        remainDays: {
+          title: t("certd.pipeline.filterRemainingDays"),
+          type: "dict-select",
+          search: {
+            show: true,
+            col: { span: 2 },
+          },
+          dict: dict({
+            data: [
+              { value: "15", label: t("certd.pipeline.filterRemainingDays15") },
+              { value: "30", label: t("certd.pipeline.filterRemainingDays30") },
+              { value: "60", label: t("certd.pipeline.filterRemainingDays60") },
+            ],
+          }),
+          form: {
+            show: false,
+          },
+          column: {
+            show: false,
+          },
+        },
         order: {
           title: t("certd.common.fields.order"),
           type: "number",

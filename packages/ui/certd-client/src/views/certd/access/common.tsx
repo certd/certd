@@ -52,7 +52,8 @@ export function getCommonColumnDefine(crudExpose: any, typeRef: any, api: any, f
       };
       const column = merge({ title: key }, defaultPluginConfig, field);
 
-      if (value.encrypt === true && mode != "add") {
+      const isCopy = form?._copyFrom != null;
+      if (value.encrypt === true && (mode != "add" || isCopy)) {
         column.suffixRender = (scope: { form: any; key: string }) => {
           const { form, key } = scope;
           const inputKey = scope.key.replace("access.", "");
@@ -60,7 +61,8 @@ export function getCommonColumnDefine(crudExpose: any, typeRef: any, api: any, f
             set(form, key, val);
           };
           const value = get(form, key);
-          return <SecretPlainGetter accessId={form.id} inputKey={inputKey} modalValue={value} onUpdate:modelValue={onChange} />;
+          const accessId = form.id > 0 ? form.id : form._copyFrom;
+          return <SecretPlainGetter accessId={accessId} inputKey={inputKey} modalValue={value} onUpdate:modelValue={onChange} />;
         };
       }
       //eval

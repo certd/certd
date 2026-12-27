@@ -83,27 +83,28 @@ export class QiniuDeployCertToCDN extends AbstractTaskPlugin {
     for (const domain of domains) {
       //获取域名详情
       const getUrl = `https://api.qiniu.com/domain/${domain}`;
-      const res = await qiniuClient.doRequest(getUrl, "get");
-      this.logger.info(`域名https详情:${JSON.stringify(res.https)}`);
-      if (!res.https.certId) {
+      const res = await qiniuClient.doRequestV2(getUrl, "get");
+      const https = res.https || {};
+      this.logger.info(`域名https详情:${JSON.stringify(https)}`);
+      const body: any = {
+        certId: certId,
+        forceHttps: https.forceHttps ?? false,
+        http2Enable: https.http2Enable ?? true,
+      };
+      if (Array.isArray(https.tlsVersions)) {
+        body.tlsVersions = https.tlsVersions;
+      }
+      if (!https.certId) {
         this.logger.info("未开启https，即将开启https，并设置证书");
         //未开启https
-        const body = {
-          certId: certId,
-        };
         const url = `https://api.qiniu.com/domain/${domain}/sslize`;
-        await qiniuClient.doRequest(url, "put", body);
+        await qiniuClient.doRequestV2(url, "put", body);
         this.logger.info(`开启https并设置证书成功,certId:${certId},domain:${domain}`);
       } else {
         //开始修改证书
         this.logger.info(`开始修改证书,certId:${certId},domain:${domain}`);
-        const body = {
-          certID: certId,
-          forceHttps: res.https.forceHttps,
-          http2Enable: res.https.http2Enable,
-        };
         const url = `https://api.qiniu.com/domain/${domain}/httpsconf`;
-        await qiniuClient.doRequest(url, "put", body);
+        await qiniuClient.doRequestV2(url, "put", body);
         this.logger.info(`修改证书成功,certId:${certId},domain:${domain}`);
       }
     }

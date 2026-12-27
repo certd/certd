@@ -112,10 +112,13 @@ function createService() {
         async execute() {
           const item = store.get(params?.id);
           if (item && (params?.crlNumber == null || Number(item.crlNumber) === Number(params.crlNumber))) {
+            const plainValues = { ...(values || {}) };
+            delete plainValues.crlNumber;
+            Object.assign(item, plainValues);
             if (typeof values?.crlNumber === "function") {
               item.crlNumber = (Number(item.crlNumber) || 0) + 1;
-            } else {
-              Object.assign(item, values);
+            } else if (values?.crlNumber !== undefined) {
+              item.crlNumber = values.crlNumber;
             }
             return { affected: 1 };
           }
@@ -287,8 +290,13 @@ function createService() {
       const key = `${req.caId}:${String(req.serialNumber).toUpperCase()}`;
       if (!revocations.has(key)) {
         revocations.set(key, { ...req, serialNumber: String(req.serialNumber).toUpperCase() });
+        return revocations.get(key);
       }
-      return revocations.get(key);
+      const existing = revocations.get(key);
+      if (req.allowExpiresTimeCorrection === true && req.expiresTime != null && Number.isFinite(Number(req.expiresTime)) && Number(req.expiresTime) > 0) {
+        existing.expiresTime = Number(req.expiresTime);
+      }
+      return existing;
     },
     async listByCa(caId: number) {
       return [...revocations.values()].filter(item => item.caId === caId);
@@ -315,6 +323,7 @@ function createService() {
     "certRevocationService",
     "sysSettingsService",
     "providerSync",
+    "projectService",
   ];
   for (const sub of [accessService, crlService, acmeService]) {
     for (const key of sharedKeys) {
@@ -339,6 +348,13 @@ function createService() {
     async removeForCa() {},
     async onRotated() {},
     async reconcileAll() {},
+  } as any;
+  const projects = new Map<number, any>([[10, { id: 10, userId: -1, adminId: 1, name: "Project 10", disabled: false }]]);
+  (service as any).projectService = {
+    projects,
+    async info(id: number) {
+      return projects.get(Number(id)) || null;
+    },
   } as any;
 
   return { service, store, encryptService, revocations };
@@ -898,6 +914,54 @@ describe("LocalCaService", () => {
     assert.equal(capturedSet.revoked, undefined, "不得写入 revoked");
     assert.equal(bean.disabled, true, "不可恢复禁用标记必须保留");
     assert.equal(bean.revoked, true, "不可恢复泄漏标记必须保留");
+  });
+
+  it("EAB创建和修改统一校验有效期范围并拒绝非法数值", async () => {
+    const { service } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Expiry CA" });
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true });
+    for (const value of [3651, Infinity, NaN, 1.5, -1]) {
+      await assert.rejects(() => service.createAcmeEab({ caId: id, userId: 1, name: "bad expiry", expiresDays: value as any }), /EAB有效期必须为0-3650天/);
+    }
+
+    const bean: any = { id: "eab-exp", caId: id, name: "old", disabled: false, revoked: false, updateTime: 0 };
+    service.acmeEabRepository = {
+      async findOne({ where }: any) {
+        return where.id === bean.id ? { ...bean } : null;
+      },
+      async update(where: any, set: any) {
+        Object.assign(bean, set);
+        return { affected: 1 };
+      },
+      async save(entity: any) {
+        Object.assign(bean, entity);
+        return entity;
+      },
+    } as any;
+    for (const value of [3651, Infinity, NaN, 1.5, -1]) {
+      await assert.rejects(() => service.updateAcmeEab({ caId: id, eabId: "eab-exp", userId: 1, expiresDays: value as any }), /EAB有效期必须为0-3650天/);
+    }
+    await service.updateAcmeEab({ caId: id, eabId: "eab-exp", userId: 1, expiresDays: 3650 });
+    assert.ok(bean.expiresTime > Date.now() + 3640 * 86400000);
+  });
+
+  it("EAB修改接口拒绝根CA且revoked状态拒绝签发授权", async () => {
+    const { service } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "EAB Root CA",
+      subject: { CN: "EAB Root CA" },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    await assert.rejects(() => service.updateAcmeEab({ caId: root.id, userId: 1, eabId: "eab-x" }), /只有中间CA可以管理ACME凭证/);
+
+    service.acmeEabRepository = {
+      async findOne() {
+        return { id: "eab-revoked", caId: root.id, disabled: false, revoked: true, privileged: true, allowedDomains: null };
+      },
+    } as any;
+    assert.equal(await service.getAcmeEabProfile("eab-revoked"), null);
   });
 
   it("updateAcmeEab 拒绝将可注册账户数降到已注册数以下", async () => {
@@ -1598,6 +1662,41 @@ describe("LocalCaService", () => {
     assert.equal((await service.listOptions({ userId: 2, projectId: 99 })).length, 0);
   });
 
+  it("项目授权必须校验项目存在且未禁用", async () => {
+    const { service } = createService();
+    const { id } = await createIssuingCa(service, { name: "Project Validate CA" });
+
+    await assert.rejects(() => service.addGrant({ id, userId: 1, grantProjectId: 999 }), /项目不存在/);
+    (service as any).projectService.projects.set(12, { id: 12, userId: -1, adminId: 1, name: "Disabled Project", disabled: true });
+    await assert.rejects(() => service.addGrant({ id, userId: 1, grantProjectId: 12 }), /项目已禁用/);
+
+    const grant = await service.addGrant({ id, userId: 1, grantProjectId: 10 });
+    assert.equal(grant.projectId, 10);
+  });
+
+  it("getOptionsByIds保留已有引用但标记不可用原因，listOptions仅返回可用CA", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCa(service, { name: "Options Status CA" });
+    await service.addGrant({ id, userId: 1, grantUserId: 2 });
+    const usableList = await service.getOptionsByIds({ ids: [id], userId: 2 });
+    assert.equal(usableList.length, 1);
+    assert.equal((usableList[0] as any).usable, true);
+    assert.equal((usableList[0] as any).unavailableReason, null);
+
+    await service.setDisabled({ id, userId: 1, disabled: true });
+    assert.equal((await service.listOptions({ userId: 2 })).length, 0);
+    const disabledList = await service.getOptionsByIds({ ids: [id], userId: 2 });
+    assert.equal(disabledList.length, 1);
+    assert.equal((disabledList[0] as any).usable, false);
+    assert.match((disabledList[0] as any).unavailableReason, /已禁用/);
+
+    store.get(id).disabled = false;
+    store.get(id).revoked = true;
+    const revokedList = await service.getOptionsByIds({ ids: [id], userId: 2 });
+    assert.equal((revokedList[0] as any).usable, false);
+    assert.match((revokedList[0] as any).unavailableReason, /已吊销/);
+  });
+
   it("EAB不再绑定用户/项目授权，独立存在", async () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "EAB Grant CA" });
@@ -2087,6 +2186,406 @@ describe("LocalCaService", () => {
     const effective: any = await service.getAcmeCa(id);
     assert.equal(effective.id, res.id);
   });
+
+  it("leakRevokeEab系统证书吊销使用叶子证书NotAfter而非订单TTL", async () => {
+    const { service, revocations } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Leak Cert NotAfter CA" });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: id, userId: 1, name: "leak eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accCertAfter", { id: "accCertAfter", caId: id, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const leaf = await makeLeafFullchain();
+    const certNotAfter = new Date(new X509Certificate(leaf.certPem).validTo).getTime();
+    const expiredOrderTtl = Date.now() - 86400000;
+    service.acmeOrderRepository.find = async () => [
+      { accountId: "accCertAfter", caId: id, status: "valid", serialNumber: "0AC101", expiresTime: expiredOrderTtl, certPem: leaf.fullchainPem },
+    ] as any;
+    const result = await service.leakRevokeEab({ caId: id, eabId: eab.id, accountIds: ["accCertAfter"], userId: 1 });
+    assert.equal(result.revokedCerts, 1);
+    const record = revocations.get(`${id}:0AC101`);
+    assert.ok(record, "应写入吊销记录");
+    assert.equal(record.expiresTime, certNotAfter, "吊销记录有效期必须使用证书NotAfter");
+    assert.ok(record.expiresTime > Date.now(), "不能在订单TTL过期时将吊销条目标为过期");
+  });
+
+  it("leakRevokeEab证书PEM缺失或无法解析时不得回退订单TTL，CRL仍保留吊销条目", async () => {
+    const { service, revocations } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Leak Missing Cert CA" });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: id, userId: 1, name: "leak missing pem eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accNoPem", { id: "accNoPem", caId: id, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const expiredOrderTtl = Date.now() - 86400000;
+    service.acmeOrderRepository.find = async () => [
+      { accountId: "accNoPem", caId: id, status: "valid", serialNumber: "0AC102", expiresTime: expiredOrderTtl, certPem: null },
+      { accountId: "accNoPem", caId: id, status: "valid", serialNumber: "0AC103", expiresTime: expiredOrderTtl, certPem: "not-a-pem" },
+    ] as any;
+    const result = await service.leakRevokeEab({ caId: id, eabId: eab.id, accountIds: ["accNoPem"], userId: 1 });
+    assert.equal(result.revokedCerts, 2);
+    for (const serialNumber of ["0AC102", "0AC103"]) {
+      const record = revocations.get(`${id}:${serialNumber}`);
+      assert.ok(record, `应写入吊销记录 ${serialNumber}`);
+      assert.equal(record.expiresTime, undefined, "不得回退到订单TTL");
+    }
+    const crl = await service.getCrl(id);
+    const parsed = new x509.X509Crl(crl.pem);
+    assert.ok(parsed.findRevoked("0AC102"), "缺失证书PEM的吊销条目必须保留在CRL中");
+    assert.ok(parsed.findRevoked("0AC103"), "无效证书PEM的吊销条目必须保留在CRL中");
+  });
+
+  it("leakRevokeEab重试可修正已有吊销记录有效期、保留吊销时间并推进CRL", async () => {
+    const { service, store, revocations } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Leak Retry CA" });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: id, userId: 1, name: "leak retry eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accRetry", { id: "accRetry", caId: id, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const serialNumber = "0AC104";
+    const pastOrderTtl = Date.now() - 86400000;
+    const originalRevokedTime = 123456789;
+    await service.certRevocationService.record({ caId: id, userId: 1, serialNumber, revokedTime: originalRevokedTime, expiresTime: pastOrderTtl, reason: "EAB泄漏应急处置" });
+    const oldCrl = await service.getCrl(id);
+    assert.equal(new x509.X509Crl(oldCrl.pem).findRevoked(serialNumber), null, "订单TTL过期时旧CRL不含该条目");
+    const beforeCrlNumber = Number(store.get(id).crlNumber);
+
+    const leaf = await makeLeafFullchain();
+    const certNotAfter = new Date(new X509Certificate(leaf.certPem).validTo).getTime();
+    service.acmeOrderRepository.find = async () => [
+      { accountId: "accRetry", caId: id, status: "valid", serialNumber, expiresTime: pastOrderTtl, certPem: leaf.fullchainPem },
+    ] as any;
+    const result = await service.leakRevokeEab({ caId: id, eabId: eab.id, accountIds: ["accRetry"], userId: 1 });
+    assert.equal(result.revokedCerts, 1);
+
+    const record = revocations.get(`${id}:${serialNumber}`);
+    assert.equal(record.expiresTime, certNotAfter, "重试应修正已有记录为可信证书NotAfter");
+    assert.equal(record.revokedTime, originalRevokedTime, "修正有效期不得改变原始吊销时间");
+    assert.ok(Number(store.get(id).crlNumber) > beforeCrlNumber, "修正后必须推进CRL序号");
+    assert.equal(store.get(id).lastCrlTime, -1, "修正后必须失效CRL缓存");
+    const newCrl = await service.getCrl(id);
+    assert.ok(new x509.X509Crl(newCrl.pem).findRevoked(serialNumber), "修正后CRL必须重新包含该吊销条目");
+  });
+
+  it("leakRevokeEab重试缺失证书PEM时不得清空已有吊销有效期", async () => {
+    const { service, store, revocations } = createService();
+    const { id } = await createIssuingCa(service, { name: "EAB Leak Retry Missing PEM CA" });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: id, userId: 1, name: "leak retry missing pem eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accRetryNoPem", { id: "accRetryNoPem", caId: id, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const serialNumber = "0AC105";
+    const existingExpiresTime = Date.now() + 86400000;
+    await service.certRevocationService.record({ caId: id, userId: 1, serialNumber, revokedTime: 123456789, expiresTime: existingExpiresTime, reason: "EAB泄漏应急处置" });
+    const beforeCrlNumber = Number(store.get(id).crlNumber);
+    service.acmeOrderRepository.find = async () => [
+      { accountId: "accRetryNoPem", caId: id, status: "valid", serialNumber, expiresTime: Date.now() - 86400000, certPem: null },
+    ] as any;
+    await service.leakRevokeEab({ caId: id, eabId: eab.id, accountIds: ["accRetryNoPem"], userId: 1 });
+    const record = revocations.get(`${id}:${serialNumber}`);
+    assert.equal(record.expiresTime, existingExpiresTime, "缺失证书PEM时不得清空或覆盖已有有效期");
+    assert.equal(Number(store.get(id).crlNumber), beforeCrlNumber, "未发生修正时不应推进CRL序号");
+  });
+
+  it("轮换事务失败时不提前刷新Root CRL", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCa(service, { name: "Rotate CRL Atomic CA" });
+    const rootId = store.get(id).parentId;
+    const beforeCrlNumber = store.get(rootId).crlNumber;
+    let refreshCount = 0;
+    const originalRefresh = service.crlService.refreshRootCrlCache.bind(service.crlService);
+    service.crlService.refreshRootCrlCache = async (...args: any[]) => {
+      refreshCount++;
+      return await originalRefresh(...args);
+    };
+    const originalCopy = service.accessService.copyAdminsAndGrants.bind(service.accessService);
+    service.accessService.copyAdminsAndGrants = async () => {
+      throw new Error("copy grants failed");
+    };
+    try {
+      await assert.rejects(() => service.rotateIntermediateCa({ id, userId: 1 }), /copy grants failed/);
+    } finally {
+      service.accessService.copyAdminsAndGrants = originalCopy;
+    }
+    assert.equal(refreshCount, 0, "轮换失败不应刷新Root CRL");
+    assert.equal(store.get(rootId).crlNumber, beforeCrlNumber, "Root CRL序号不应提前推进");
+    assert.equal(store.get(id).rotatedToId, undefined);
+  });
+
+  it("普通CA查询DTO不包含内部Token、ACME配置或私钥", async () => {
+    const { service } = createService();
+    const { id } = await createIssuingCa(service, { name: "Token DTO Safe CA" });
+    await service.setAcmeEnabled({ id, userId: 1, enabled: true, mode: "local" });
+    await service.addGrant({ id, userId: 1, grantUserId: 2 });
+    const outputs: any[] = [
+      await service.infoSafe({ id, userId: 1 }),
+      ...(await service.listSafe({ adminUserId: 1 })),
+      await service.listOptions({ userId: 2 }),
+      await service.listAdminOptions({ adminUserId: 1, includeAll: true }),
+      await service.getOptionsByIds({ ids: [id], userId: 2 }),
+    ];
+    const items = outputs.flatMap(item => (Array.isArray(item) ? item : [item])).filter(Boolean);
+    assert.ok(items.length > 0);
+    for (const item of items) {
+      assert.equal("localAcmeToken" in item, false);
+      assert.equal("internalToken" in item, false);
+      assert.equal("acmeConfig" in item, false);
+      assert.equal("privateKeyEncrypted" in item, false);
+    }
+  });
+});
+
+describe("LocalCaService 归档签发者归属回归", () => {
+  async function createIssuingCaForArchive(service: LocalCaService, name: string) {
+    const root = await service.generateCa({
+      userId: 1,
+      name: `${name} Root`,
+      subject: { CN: `${name} Root` },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      maxValidityDays: 365,
+      userId: 1,
+      name,
+      subject: { CN: name },
+      keyType: "rsa2048",
+      validityYears: 1,
+    });
+    await service.updateMeta({ id: intermediate.id, userId: 1, allowDirectSign: true });
+    return { rootId: root.id, id: intermediate.id };
+  }
+
+  it("A签发的系统级ACME证书未吊销且未过期时拒绝归档", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Unrevoked A");
+    const { csrPem } = await createCsr({ domains: ["unrevoked.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-unrevoked", caId: id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    store.get(id).disabled = true;
+    store.get(id).revoked = true;
+    await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /未吊销且未过期/);
+  });
+
+  it("A签发的系统级ACME证书已在A的CRL吊销时允许归档", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Revoked A");
+    const { csrPem } = await createCsr({ domains: ["revoked.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    await service.certRevocationService.record({ caId: id, userId: 1, serialNumber, expiresTime: signed.notAfter, reason: "unspecified" });
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-revoked", caId: id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    store.get(id).disabled = true;
+    store.get(id).revoked = true;
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true);
+  });
+
+  it("A轮换为B，B签发未吊销系统级证书不阻止归档A", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Rotated A With B Cert");
+    const rotated = await service.rotateIntermediateCa({ id, userId: 1 });
+    const { csrPem } = await createCsr({ domains: ["new-ca.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id: rotated.id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-b", caId: id, issuedCaId: rotated.id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true, "B签发证书不应归入A的归档检查");
+  });
+
+  it("A轮换为B，B签发且已在B吊销的系统级证书不阻止归档A", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Rotated A Revoked B Cert");
+    const rotated = await service.rotateIntermediateCa({ id, userId: 1 });
+    const { csrPem } = await createCsr({ domains: ["new-ca-revoked.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id: rotated.id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    await service.certRevocationService.record({ caId: rotated.id, userId: 1, serialNumber, expiresTime: signed.notAfter, reason: "unspecified" });
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-b-revoked", caId: id, issuedCaId: rotated.id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true);
+  });
+
+  it("历史订单无issuedCaId时按证书签发者解析，B签发的新证书不阻止归档A", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Historical B Cert");
+    const rotated = await service.rotateIntermediateCa({ id, userId: 1 });
+    const { csrPem } = await createCsr({ domains: ["historical-b.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id: rotated.id, userId: 1, csrPem, validityDays: 30 });
+    const serialNumber = signed.serialNumber.toUpperCase();
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-history-b", caId: id, status: "valid", serialNumber, expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem },
+    ];
+    await service.archiveCa({ id, userId: 1 });
+    assert.equal(store.get(id).deleted, true);
+  });
+
+  it("历史订单无法解析证书签发者时保守拒绝归档", async () => {
+    const { service, store } = createService();
+    const { id } = await createIssuingCaForArchive(service, "Archive Unknown Issuer");
+    const { csrPem } = await createCsr({ domains: ["unknown.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
+    (service as any).acmeOrderRepository.find = async () => [
+      { id: "ord-unknown", caId: id, status: "valid", serialNumber: signed.serialNumber.toUpperCase(), expiresTime: Date.now() + 86400000, certPem: "not-a-pem" },
+    ];
+    store.get(id).disabled = true;
+    store.get(id).revoked = true;
+    await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /无法确定签发者/);
+  });
+});
+
+describe("LocalCaService EAB泄漏吊销CA归属回归", () => {
+  async function runLeakScenario(opts: { rotate: boolean; signedBy: "old" | "new"; issuedCaId?: "old" | "new" | null; certPem?: "full" | "none" }) {
+    const { service, revocations } = createService();
+    const root = await service.generateCa({
+      userId: 1,
+      name: "Leak Owner Root",
+      subject: { CN: "Leak Owner Root" },
+      keyType: "rsa2048",
+      validityYears: 2,
+    });
+    const intermediate = await service.generateIntermediateCa({
+      rootId: root.id,
+      maxValidityDays: 365,
+      userId: 1,
+      name: "Leak Owner Intermediate",
+      subject: { CN: "Leak Owner Intermediate" },
+      keyType: "rsa2048",
+      validityYears: 1,
+    });
+    const oldId = intermediate.id;
+    await service.updateMeta({ id: oldId, userId: 1, allowDirectSign: true });
+    (service.certInfoService as any).findOne = async () => null;
+    await service.setAcmeEnabled({ id: oldId, userId: 1, enabled: true, mode: "standard" });
+    const eab = await service.createAcmeEab({ caId: oldId, userId: 1, name: "leak owner eab", mode: "standard" });
+    const accounts = new Map<string, any>([["accOwner", { id: "accOwner", caId: oldId, eabId: eab.id, status: "valid", userId: 1 }]]);
+    (service as any).acmeAccountRepository = {
+      async findOne({ where }: any) {
+        const item = accounts.get(where.id);
+        if (!item) return null;
+        if (where.eabId && item.eabId !== where.eabId) return null;
+        return item;
+      },
+      async save(entity: any) {
+        accounts.set(entity.id, entity);
+        return entity;
+      },
+    };
+    const { csrPem } = await createCsr({ domains: ["owner.example.com"], keyType: "rsa2048" });
+    let signedOld: any = null;
+    if (opts.signedBy === "old") {
+      signedOld = await service.signCsr({ id: oldId, userId: 1, csrPem, validityDays: 30 });
+    }
+    let newId = oldId;
+    if (opts.rotate) {
+      const rotated = await service.rotateIntermediateCa({ id: oldId, userId: 1 });
+      newId = rotated.id;
+    }
+    let signedNew: any = null;
+    if (opts.signedBy === "new") {
+      signedNew = await service.signCsr({ id: newId, userId: 1, csrPem, validityDays: 30 });
+    }
+    const signed = opts.signedBy === "old" ? signedOld : signedNew;
+    const serialNumber = String(signed.serialNumber).toUpperCase();
+    let issuedCaId: number | null = null;
+    if (opts.issuedCaId === "old") {
+      issuedCaId = oldId;
+    } else if (opts.issuedCaId === "new") {
+      issuedCaId = newId;
+    }
+    const order: any = {
+      accountId: "accOwner",
+      caId: oldId,
+      issuedCaId,
+      status: "valid",
+      serialNumber,
+      expiresTime: Date.now() - 86400000,
+      certPem: opts.certPem === "none" ? null : signed.fullchainPem,
+    };
+    service.acmeOrderRepository.find = async () => [order] as any;
+    const result = await service.leakRevokeEab({ caId: oldId, eabId: eab.id, accountIds: ["accOwner"], userId: 1 });
+    assert.equal(result.revokedCerts, 1);
+    return { oldId, newId, serialNumber, revocations };
+  }
+
+  it("A未轮换，A签发的证书吊销写入A", async () => {
+    const { oldId, serialNumber, revocations } = await runLeakScenario({ rotate: false, signedBy: "old" });
+    assert.ok(revocations.has(`${oldId}:${serialNumber}`));
+  });
+
+  it("A轮换为B，A签发的历史证书吊销写入A而非B", async () => {
+    const { oldId, newId, serialNumber, revocations } = await runLeakScenario({ rotate: true, signedBy: "old" });
+    assert.ok(revocations.has(`${oldId}:${serialNumber}`), "历史证书吊销必须写入实际签发CA A");
+    assert.equal(revocations.has(`${newId}:${serialNumber}`), false, "不得写入轮换后的新CA B");
+  });
+
+  it("A轮换为B，B签发的新证书无issuedCaId时按证书签发者写入B", async () => {
+    const { oldId, newId, serialNumber, revocations } = await runLeakScenario({ rotate: true, signedBy: "new", issuedCaId: null });
+    assert.ok(revocations.has(`${newId}:${serialNumber}`), "新证书吊销必须写入实际签发CA B");
+    assert.equal(revocations.has(`${oldId}:${serialNumber}`), false, "不得写入旧CA A");
+  });
+
+  it("有持久化issuedCaId时优先按issuedCaId归属", async () => {
+    const { oldId, newId, serialNumber, revocations } = await runLeakScenario({ rotate: true, signedBy: "new", issuedCaId: "new", certPem: "none" });
+    assert.ok(revocations.has(`${newId}:${serialNumber}`));
+    assert.equal(revocations.has(`${oldId}:${serialNumber}`), false);
+  });
 });
 
 describe("LocalCaService 轮换生命周期与权限级联回归", () => {
@@ -2137,19 +2636,21 @@ describe("LocalCaService 轮换生命周期与权限级联回归", () => {
   it("已轮换CA归档不豁免未过期ACME证书检查", async () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "Rotated Archive CA" });
+    const { csrPem } = await createCsr({ domains: ["rot-archive.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
     await service.rotateIntermediateCa({ id, userId: 1 });
-    const leaf = await makeLeafFullchain();
-    (service as any).acmeOrderRepository.find = async () => [{ id: "order-rot-1", caId: id, status: "valid", serialNumber: "AABBCC", expiresTime: Date.now() + 86400000, certPem: leaf.fullchainPem }];
+    (service as any).acmeOrderRepository.find = async () => [{ id: "order-rot-1", caId: id, status: "valid", serialNumber: signed.serialNumber.toUpperCase(), expiresTime: Date.now() + 86400000, certPem: signed.fullchainPem }];
     await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /未吊销且未过期/);
   });
 
   it("订单已过期但证书仍有效时仍阻止归档（用证书NotAfter而非订单TTL）", async () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "Expired Order Valid Cert CA" });
+    const { csrPem } = await createCsr({ domains: ["exp-order.example.com"], keyType: "rsa2048" });
+    const signed = await service.signCsr({ id, userId: 1, csrPem, validityDays: 30 });
     await service.rotateIntermediateCa({ id, userId: 1 });
-    const leaf = await makeLeafFullchain();
     // 订单TTL已过期，但证书NotAfter仍在未来
-    (service as any).acmeOrderRepository.find = async () => [{ id: "order-exp-1", caId: id, status: "valid", serialNumber: "DDEEFF", expiresTime: Date.now() - 86400000, certPem: leaf.fullchainPem }];
+    (service as any).acmeOrderRepository.find = async () => [{ id: "order-exp-1", caId: id, status: "valid", serialNumber: signed.serialNumber.toUpperCase(), expiresTime: Date.now() - 86400000, certPem: signed.fullchainPem }];
     await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /未吊销且未过期/);
   });
 
@@ -2157,7 +2658,7 @@ describe("LocalCaService 轮换生命周期与权限级联回归", () => {
     const { service } = createService();
     const { id } = await createIssuingCa(service, { name: "Missing CertPem CA" });
     await service.rotateIntermediateCa({ id, userId: 1 });
-    (service as any).acmeOrderRepository.find = async () => [{ id: "order-nopem", caId: id, status: "valid", serialNumber: "112233", expiresTime: Date.now() - 86400000, certPem: null }];
+    (service as any).acmeOrderRepository.find = async () => [{ id: "order-nopem", caId: id, issuedCaId: id, status: "valid", serialNumber: "112233", expiresTime: Date.now() - 86400000, certPem: null }];
     await assert.rejects(() => service.archiveCa({ id, userId: 1 }), /无法解析有效期/);
   });
 

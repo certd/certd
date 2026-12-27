@@ -46,7 +46,7 @@ export class AuditLogMiddleware implements IWebMiddleware {
   }
 
   private async checkUnusualLogin(ctx: IMidwayKoaContext) {
-    if (!isPlus() || ctx.method !== "POST" || !LOGIN_PATHS.has(ctx.path)) {
+    if (ctx.method !== "POST" || !LOGIN_PATHS.has(ctx.path)) {
       return;
     }
 
@@ -72,7 +72,7 @@ export class AuditLogMiddleware implements IWebMiddleware {
 
     const url = await this.notificationService.getBindUrl("#/cert/audit");
 
-    const content = `您的账号 ${user.username} 从非常用 IP 登录。\n登录 IP：${ipAddress}\n登录时间：${new Date().toLocaleString("zh-CN")}\n该 IP 未出现在您此前 ${USER_IP_HISTORY_DAYS} 天的成功审计记录中。如非本人操作，请及时修改密码并检查账号安全。`
+    const content = `您的账号 ${user.username} 从非常用 IP 登录。\n登录 IP：${ipAddress}\n登录时间：${new Date().toLocaleString("zh-CN")}\n该 IP 未出现在您此前 ${USER_IP_HISTORY_DAYS} 天的成功审计记录中。如非本人操作，请及时修改密码并检查账号安全。`;
 
     try {
       await this.auditService.log({
@@ -109,7 +109,6 @@ export class AuditLogMiddleware implements IWebMiddleware {
     } catch (error) {
       logger.error("非常用 IP 登录警告发送失败", error);
     }
-
   }
 
   private async writeAuditLog(ctx: IMidwayKoaContext, err?: any) {
@@ -119,9 +118,6 @@ export class AuditLogMiddleware implements IWebMiddleware {
     }
     const auditLog = ctx.auditLog;
     if (!auditLog?.enabled) {
-      return;
-    }
-    if (!isPlus()) {
       return;
     }
     // 匿名请求不记录操作日志
@@ -138,6 +134,9 @@ export class AuditLogMiddleware implements IWebMiddleware {
     }
 
     const type = auditLog.type || (await this.resolveControllerType(routeInfo.controllerClz, ctx as any));
+    if (!isPlus() && (type !== "login" || !isSuccess)) {
+      return;
+    }
     const action = auditLog.action || routeInfo.summary || "";
     const append = auditLog.append;
     const appendList = Array.isArray(append) ? append : append ? [append] : [];

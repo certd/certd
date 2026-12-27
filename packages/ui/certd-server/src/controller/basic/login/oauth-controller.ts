@@ -10,6 +10,7 @@ import { AddonGetterService } from "../../../modules/pipeline/service/addon-gett
 import { UserEntity } from "../../../modules/sys/authority/entity/user.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 import { IOauthProvider } from "../../../plugins/plugin-oauth/api.js";
+import { RegisterInviteService, resolveRegisterMode } from "../../../modules/login/service/register-invite-service.js";
 
 type OauthProviderSetting = {
   type: string;
@@ -49,6 +50,9 @@ export class ConnectController extends BaseController {
   @Inject()
   addonService: AddonService;
 
+  @Inject()
+  registerInviteService: RegisterInviteService;
+
   getAuditType(): string {
     return AuditType.login.value;
   }
@@ -82,6 +86,7 @@ export class ConnectController extends BaseController {
 
     const stateObj = {
       forType: body.forType || "login",
+      nonce: simpleNanoId(32),
     };
     const state = utils.hash.base64(JSON.stringify(stateObj));
     const { loginUrl, ticketValue } = await oauthProvider.addon.buildLoginUrl({
@@ -110,18 +115,13 @@ export class ConnectController extends BaseController {
     //处理登录回调
     const oauthProvider = await this.getOauthProvider(type);
     const request = this.ctx.request;
-    // const ticketValue = this.codeService.getValidationValue(ticket);
-    // if (!ticketValue) {
-    //   throw new Error("登录ticket已过期");
-    // }
-
     const ticket = this.ctx.cookies.get("oauth_ticket");
     if (!ticket) {
       throw new Error("ticket已过期");
     }
-    const ticketValue = this.codeService.getValidationValue(ticket);
+    const ticketValue = this.codeService.consumeValidationValue(ticket, value => !!query.state && value.state === query.state);
     if (!ticketValue) {
-      throw new Error("ticketValue已过期");
+      throw new Error("登录ticket已过期或state校验失败");
     }
 
     const installInfo = await this.sysSettingsService.getSetting<SysInstallInfo>(SysInstallInfo);
@@ -188,6 +188,11 @@ export class ConnectController extends BaseController {
       });
     }
 
+    const consumedValue = this.codeService.consumeValidationValue(body.validationCode, value => value.type === type && value.userInfo?.openId === openId);
+    if (!consumedValue) {
+      throw new Error("校验码已使用");
+    }
+
     this.writeTokenCookie(loginRes);
     //返回登录成功token
     this.auditLog({ userId: loginRes.userId, username: loginRes.username, content: `第三方登录成功,类型: ${body.type}` });
@@ -199,8 +204,22 @@ export class ConnectController extends BaseController {
   }
 
   @Post("/autoRegister", { description: Constants.per.guest, summary: "第三方自动注册" })
-  public async autoRegister(@Body(ALL) body: { validationCode: string; type: string; inviteCode?: string }) {
-    const validationValue = this.codeService.getValidationValue(body.validationCode);
+  public async autoRegister(@Body(ALL) body: { validationCode: string; type: string; inviteCode?: string; inviteToken?: string }) {
+    const publicSettings = await this.sysSettingsService.getPublicSettings();
+    const registerMode = resolveRegisterMode(publicSettings);
+    this.registerInviteService.assertRateLimit(this.ctx.ip, "register");
+    if (registerMode === "closed") {
+      throw new Error("未开放注册");
+    }
+    let inviteToken = "";
+    if (registerMode === "invite") {
+      inviteToken = String(body.inviteToken || "").trim();
+      const usable = await this.registerInviteService.findUsableByToken(inviteToken);
+      if (!usable) {
+        throw new Error("未开放注册");
+      }
+    }
+    const validationValue = this.codeService.consumeValidationValue(body.validationCode, value => value.type === body.type || value.type?.startsWith(`${body.type}:`));
     if (!validationValue) {
       throw new Error("第三方认证授权已过期");
     }
@@ -212,13 +231,27 @@ export class ConnectController extends BaseController {
     newUser.nickName = userInfo.nickName || simpleNanoId(6);
     newUser.email = userInfo.email || "";
 
-    newUser = await this.loginService.register("username", newUser, body.inviteCode, async txManager => {
+    const withTx = async txManager => {
       const oauthBound: OauthBoundEntity = new OauthBoundEntity();
       oauthBound.userId = newUser.id;
       oauthBound.type = oauthType;
       oauthBound.openId = userInfo.openId;
       await txManager.save(oauthBound);
-    });
+      if (registerMode === "invite") {
+        const usedUserName = newUser.username || newUser.mobile || newUser.email || "";
+        const consumed = await this.registerInviteService.consume({
+          token: inviteToken,
+          usedUserId: newUser.id,
+          usedUserName,
+          manager: txManager,
+        });
+        if (!consumed) {
+          throw new Error("未开放注册");
+        }
+      }
+    };
+
+    newUser = await this.loginService.register("username", newUser, body.inviteCode, withTx);
 
     const loginRes = await this.loginService.generateToken(newUser);
     this.writeTokenCookie(loginRes);
@@ -236,6 +269,10 @@ export class ConnectController extends BaseController {
     const type = validationValue.type;
     const userInfo = validationValue.userInfo;
     const openId = userInfo.openId;
+    const consumedValue = this.codeService.consumeValidationValue(body.validationCode, value => value.type === type && value.userInfo?.openId === openId);
+    if (!consumedValue) {
+      throw new Error("校验码已使用");
+    }
     await this.oauthBoundService.bind({
       userId,
       type,

@@ -1,10 +1,141 @@
 import assert from "node:assert/strict";
 import esmock from "esmock";
-import { executorQueue, ValidateException } from "@certd/lib-server";
+import { AccessEntity, executorQueue, ValidateException } from "@certd/lib-server";
 import { PipelineEntity } from "../entity/pipeline.js";
+import { HistoryEntity } from "../entity/history.js";
+import { HistoryLogEntity } from "../entity/history-log.js";
+import { SiteInfoEntity } from "../../monitor/entity/site-info.js";
+import { SiteIpEntity } from "../../monitor/entity/site-ip.js";
+import { JobHistoryEntity } from "../../monitor/entity/job-history.js";
+import { CertInfoEntity } from "../../monitor/entity/cert-info.js";
 import { PipelineService } from "./pipeline-service.js";
 
 describe("PipelineService", () => {
+  it("keeps selected users, the caller, enterprise data, and system data during user-data cleanup", async () => {
+    const service = new PipelineService();
+    const deleteQueries: Array<{ entity: string; where: any }> = [];
+    const cleanedPipelineFiles: number[] = [];
+    const cancelledHistoryIds: number[] = [];
+    let pipelineUserQuery: any;
+    let siteUserQuery: any;
+    let activeHistoryUserQuery: any;
+    let retainedHistoryUserQuery: any;
+    const manager = {
+      getRepository(entity: any) {
+        return {
+          async find(options: any) {
+            if (entity === PipelineEntity) {
+              pipelineUserQuery = options.where.userId;
+              return [{ id: 55 }];
+            }
+            if (entity === SiteInfoEntity) {
+              siteUserQuery = options.where.userId;
+              return [];
+            }
+            if (entity === HistoryEntity) {
+              retainedHistoryUserQuery = options.where.userId;
+              return [];
+            }
+            return [];
+          },
+          async delete(where: any) {
+            deleteQueries.push({ entity: entity.name, where });
+          },
+        };
+      },
+    };
+
+    service.transaction = async callback => await callback(manager as any);
+    service.cron = { queue: [], remove() {} } as any;
+    service.historyService = {
+      async find(options: any) {
+        activeHistoryUserQuery = options.where.userId;
+        return [{ id: 91 }];
+      },
+      deleteFilesByPipelineId(id: number) {
+        cleanedPipelineFiles.push(id);
+      },
+    } as any;
+    service.siteInfoService = {
+      clearSiteMonitorJob() {},
+    } as any;
+    service.cancel = async (historyId: number) => {
+      cancelledHistoryIds.push(historyId);
+    };
+
+    await service.deleteUserData({ keepUserIds: [22, 22, 1], currentUserId: 1 });
+
+    assert.deepEqual(cleanedPipelineFiles, [55]);
+    assert.deepEqual(cancelledHistoryIds, [91]);
+    for (const userQuery of [pipelineUserQuery, siteUserQuery, activeHistoryUserQuery, ...deleteQueries.filter(item => item.where.userId).map(item => item.where.userId)]) {
+      assert.equal(userQuery.type, "and");
+      const [positiveUserIds, excludedIds] = userQuery.value;
+      assert.equal(positiveUserIds.type, "moreThan");
+      assert.equal(positiveUserIds.value, 0);
+      assert.equal(excludedIds.type, "not");
+      assert.equal(excludedIds.child.type, "in");
+      assert.deepEqual(excludedIds.child.value, [22, 1, -1, 0]);
+    }
+    assert.equal(retainedHistoryUserQuery.type, "in");
+    assert.deepEqual(retainedHistoryUserQuery.value, [22, 1, -1, 0]);
+    const userOwnedTables = deleteQueries.filter(item => item.where.userId).map(item => item.entity);
+    assert.deepEqual(
+      Array.from(new Set(userOwnedTables)).sort(),
+      [AccessEntity, CertInfoEntity, HistoryEntity, HistoryLogEntity, JobHistoryEntity, PipelineEntity, SiteInfoEntity, SiteIpEntity].map(entity => entity.name).sort()
+    );
+  });
+
+  it("rejects invalid user ids before starting user-data cleanup", async () => {
+    const service = new PipelineService();
+    let repositoryRead = false;
+    service.repository = {
+      async find() {
+        repositoryRead = true;
+        return [];
+      },
+    } as any;
+
+    await assert.rejects(() => service.deleteUserData({ keepUserIds: [0, -1, 2.5] as any, currentUserId: 1 }), /保留用户ID/);
+    assert.equal(repositoryRead, false);
+  });
+
+  it("preserves files for a pipeline that still has a retained user history", async () => {
+    const service = new PipelineService();
+    const cleanedPipelineFiles: number[] = [];
+    const manager = {
+      getRepository(entity: any) {
+        return {
+          async find() {
+            if (entity === PipelineEntity) {
+              return [{ id: 55 }];
+            }
+            if (entity === HistoryEntity) {
+              return [{ pipelineId: 55 }];
+            }
+            return [];
+          },
+          async delete() {},
+        };
+      },
+    };
+
+    service.transaction = async callback => await callback(manager as any);
+    service.cron = { queue: [], remove() {} } as any;
+    service.historyService = {
+      async find() {
+        return [];
+      },
+      deleteFilesByPipelineId(id: number) {
+        cleanedPipelineFiles.push(id);
+      },
+    } as any;
+    service.siteInfoService = { clearSiteMonitorJob() {} } as any;
+
+    await service.deleteUserData({ keepUserIds: [22], currentUserId: 1 });
+
+    assert.deepEqual(cleanedPipelineFiles, []);
+  });
+
   it("blocks a pipeline when a matching security ban exists", async () => {
     const service = new PipelineService();
     let banQuery: any;
@@ -51,6 +182,128 @@ describe("PipelineService", () => {
     const service = new PipelineService();
     service.info = async () => null;
     await assert.rejects(() => service.run({ id: 42 }), /流水线42不存在/);
+  });
+
+  it("rejects a transfer when any pipeline is outside the source project", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 99;
+    pipeline.content = JSON.stringify({ stages: [] });
+    service.info = async () => pipeline;
+
+    await assert.rejects(() => service.batchTransfer([42], 10, 11), /来源项目/);
+  });
+
+  it("rejects copying an access credential that belongs to another project", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+      "@certd/pipeline": {
+        pluginRegistry: {
+          getDefine: () => ({ input: { accessId: { component: { name: "access-selector" } } } }),
+        },
+      },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 10;
+    pipeline.content = JSON.stringify({
+      stages: [{ tasks: [{ steps: [{ type: "test-plugin", input: { accessId: 99 } }] }] }],
+    });
+    service.info = async () => pipeline;
+    let copyCalled = false;
+    service.accessService = {
+      async info() {
+        return { id: 99, projectId: 11 };
+      },
+      async copyTo() {
+        copyCalled = true;
+        return 100;
+      },
+    } as any;
+
+    await assert.rejects(() => service.batchTransfer([42], 10, 12), /授权不属于来源项目/);
+    assert.equal(copyCalled, false);
+  });
+
+  it("rejects an after-task that references an access credential from another project", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+      "@certd/pipeline": {
+        pluginRegistry: {
+          getDefine: () => ({ input: { accessId: { component: { name: "access-selector" } } } }),
+        },
+      },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 10;
+    pipeline.content = JSON.stringify({
+      stages: [],
+      afterTasks: [{ id: "after1", type: "test-plugin", input: { accessId: 99 } }],
+    });
+    service.info = async () => pipeline;
+    service.accessService = {
+      async info() {
+        return { id: 99, projectId: 11 };
+      },
+      async copyTo() {
+        throw new Error("copyTo must not run for a foreign credential");
+      },
+    } as any;
+
+    await assert.rejects(() => service.batchTransfer([42], 10, 12), /授权不属于来源项目/);
+  });
+
+  it("copies an after-task access credential when transferring its pipeline", async () => {
+    const { PipelineService: EnterprisePipelineService } = await esmock("./pipeline-service.js", {
+      "@certd/plus-core": { isPlus: () => true },
+      "@certd/lib-server": { isEnterprise: () => true },
+      "@certd/pipeline": {
+        pluginRegistry: {
+          getDefine: () => ({ input: { accessId: { component: { name: "access-selector" } } } }),
+        },
+      },
+    });
+    const service = new EnterprisePipelineService();
+    const pipeline = new PipelineEntity();
+    pipeline.id = 42;
+    pipeline.projectId = 10;
+    pipeline.content = JSON.stringify({
+      stages: [],
+      afterTasks: [{ id: "after1", type: "test-plugin", input: { accessId: 99 } }],
+    });
+    service.info = async () => pipeline;
+    service.accessService = {
+      async info() {
+        return { id: 99, projectId: 10 };
+      },
+      async copyTo() {
+        return 100;
+      },
+    } as any;
+    let savedEntity: PipelineEntity | null = null;
+    service.repository = {
+      async save(entity: PipelineEntity) {
+        savedEntity = entity;
+        return entity;
+      },
+    } as any;
+    service.unregisterTriggers = async () => {};
+    service.save = async () => 1;
+
+    await service.batchTransfer([42], 10, 12);
+
+    assert.ok(savedEntity);
+    assert.equal(JSON.parse(savedEntity.content).afterTasks[0].input.accessId, 100);
   });
 
   for (const wait of [true, false]) {
@@ -185,6 +438,35 @@ describe("PipelineService", () => {
       ]);
     });
   }
+
+  it("filters pipeline ids by certificate remaining days", async () => {
+    const now = Date.now();
+    const day = 24 * 60 * 60 * 1000;
+    const service = new PipelineService();
+    service.repository = {
+      async find(options: any) {
+        assert.deepEqual(options.where, { userId: 17 });
+        return [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }];
+      },
+    } as any;
+    service.storageService = {
+      async findPipelineVars(ids: number[]) {
+        assert.deepEqual(ids, [1, 2, 3, 4, 5]);
+        return [
+          { namespace: "1", value: JSON.stringify({ value: { certExpiresTime: now + 10 * day } }) },
+          { namespace: "2", value: JSON.stringify({ value: { certExpiresTime: now + 20 * day } }) },
+          { namespace: "3", value: JSON.stringify({ value: { certExpiresTime: now + 45 * day } }) },
+          { namespace: "4", value: JSON.stringify({ value: { certExpiresTime: now - 2 * day } }) },
+          { namespace: "5", value: JSON.stringify({ value: { certDomains: ["example.com"] } }) },
+          { namespace: "6", value: "not-json" },
+        ];
+      },
+    } as any;
+
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 15), [1, 4]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 30), [1, 2, 4]);
+    assert.deepEqual(await (service as any).findPipelineIdsByRemainDays({ userId: 17 }, 60), [1, 2, 3, 4]);
+  });
 
   it("getCronNextTimes returns empty list for invalid cron such as Feb 31", () => {
     const service = new PipelineService();

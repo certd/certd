@@ -194,4 +194,13 @@ export class CodeService {
   getValidationValue(code: string) {
     return cache.get(this.buildValidationValueKey(code));
   }
+  consumeValidationValue(code: string, validate?: (value: any) => boolean) {
+    const key = this.buildValidationValueKey(code);
+    const value = cache.get(key);
+    if (value === undefined || (validate && !validate(value))) {
+      return undefined;
+    }
+    cache.delete(key);
+    return value;
+  }
 }
