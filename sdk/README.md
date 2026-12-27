@@ -26,6 +26,7 @@
 - `certId` 和 `domains` 至少传一个；两个都传时，服务端优先使用 `certId`
 - `autoApply=true` 时，如果没有可用证书，会尝试自动创建或触发流水线申请证书
 - `format` 可选：`pem`、`jks`、`pfx`、`der`、`one`、`p7b`
+- 返回字段中 `pfx`、`der`、`jks`、`p7b` 是二进制内容的 Base64 字符串，其中 `p7b` 对应二进制 PKCS#7 证书集合，匹配到可信根证书时会包含完整证书路径
 
 ## Token 生成规则
 
