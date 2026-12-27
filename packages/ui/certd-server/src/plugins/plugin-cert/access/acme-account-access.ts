@@ -2,6 +2,7 @@ import { AccessInput, BaseAccess, IsAccess } from "@certd/pipeline";
 import * as acme from "@certd/acme-client";
 import { CustomAcmeProvider } from "@certd/lib-server";
 import { AcmeService } from "../plugin/cert-plugin/acme.js";
+import { AWS_ACM_LINKS, getSslProviderFeature, getValidDirectoryUrl } from "../plugin/cert-plugin/ssl-provider-features.js";
 
 export type AcmeAccountInfo = {
   accountKey: string;
@@ -39,12 +40,15 @@ function parseAccount(account?: string | AcmeAccountInfo): AcmeAccountInfo | nul
       input: {
         caType: { title: "Certificate Authority" },
         email: { title: "Email", helper: "Enter a valid email address." },
-        directoryUrl: { title: "ACME Directory URL", helper: "For legacy custom ACME only. Manage custom ACME providers in Pipeline Settings." },
+        directoryUrl: {
+          title: "ACME Endpoint Directory URL",
+          component: { placeholder: "https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory" },
+          helper: `Required when generating an AWS ACM account. Copy the ACME endpoint's EndpointUrl as is, in the format https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory.\n[AWS ACM ACME endpoints](${AWS_ACM_LINKS.endpointDoc})\nComplete [domain validation](${AWS_ACM_LINKS.domainValidationDoc}) in AWS ACM before requesting a certificate.`,
+        },
         eabKid: {
           title: "EAB KID",
           component: { placeholder: "Required when creating an account with a CA that requires EAB" },
-          helper:
-            "EAB credentials are required by some CAs.\nZeroSSL: Generate EAB credentials in the [ZeroSSL Developer Center](https://app.zerossl.com/developer).\nGoogle: See the [Google EAB guide](https://certd.docmirror.cn/guide/use/google/).\nSSL.com: Open Account > API Credentials and view the Secret Key and HMAC Key.\nlitessl: Create an EAB on the [litessl EAB page](https://freessl.cn/automation/eab-manager).\nLocal CA: ACME accounts are assigned by administrators in Local CA Management > EAB credentials. Users should not self-generate local CA accounts or self-obtain standard EAB credentials; standard EAB credentials are delivered offline by administrators.",
+          helper: `EAB credentials are required by some CAs.\nZeroSSL: Generate EAB credentials in the [ZeroSSL Developer Center](https://app.zerossl.com/developer).\nGoogle: See the [Google EAB guide](https://certd.docmirror.cn/guide/use/google/).\nSSL.com: Open Account > API Credentials and view the Secret Key and HMAC Key.\nlitessl: Create an EAB on the [litessl EAB page](https://freessl.cn/automation/eab-manager).\nAWS ACM: Create an external account binding for the ACME endpoint; see [AWS ACM external account bindings](${AWS_ACM_LINKS.eabDoc}).\nLocal CA: ACME accounts are assigned by administrators in Local CA Management > EAB credentials. Users should not self-generate local CA accounts or self-obtain standard EAB credentials; standard EAB credentials are delivered offline by administrators.`,
         },
         eabHmacKey: { title: "EAB HMAC Key", component: { placeholder: "Required when creating an account with a CA that requires EAB" } },
         account: {
@@ -79,9 +83,10 @@ export class AcmeAccountAccess extends BaseAccess {
         disabled: ctx.compute(({form})=> !!form.access?.account),
         on: {
           "selected-change": (scope)=>{
-            // 把选中颁发机构的 needEAB 同步到表单隐藏字段，用于控制 EAB 输入框显隐
+            // 把选中颁发机构的 needEAB / needDirectoryUrl 同步到表单隐藏字段，用于控制 EAB 与 Directory URL 输入框显隐
             let form = scope.form || {};
             form.access._needEAB = scope.$event?.needEAB
+            form.access._needDirectoryUrl = scope.$event?.needDirectoryUrl
           }
         }
       },
@@ -108,15 +113,20 @@ export class AcmeAccountAccess extends BaseAccess {
   email = "";
 
   @AccessInput({
-    title: "ACME Directory URL",
+    title: "ACME端点 Directory URL",
     component: {
-      placeholder: "https://your-ca.example.com/directory",
+      placeholder: "https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory",
     },
-    helper: "旧版自定义ACME使用，现已由系统「流水线设置」中的自定义ACME配置管理",
+    helper: `AWS ACM 生成账号时必须填写：原样复制 ACME 端点的 EndpointUrl，格式为 https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory\n[AWS ACM ACME 端点文档](${AWS_ACM_LINKS.endpointDoc})\n申请证书前，请先在 AWS ACM 完成[域名预验证](${AWS_ACM_LINKS.domainValidationDoc})。`,
+    // 不能设为必填：授权表单会把任何真值的 required 变成静态必填规则，已生成的账号改名时会因为表单上没有地址而无法保存。
+    // 生成账号时的必填由服务端 getDirectoryUrl 校验保证。
     required: false,
     mergeScript: `
     return {
-      show: false,
+      show: ctx.compute(({form})=> form.access?._needDirectoryUrl === true),
+      component: {
+        disabled: ctx.compute(({form})=> !!form.access?.account && !form.access?.editAccount)
+      }
     }
     `,
   })
@@ -132,7 +142,8 @@ export class AcmeAccountAccess extends BaseAccess {
       "\nZeroSSL：[开发者中心](https://app.zerossl.com/developer)生成 EAB Credentials" +
       "\nGoogle：[获取EAB帮助文档](https://certd.docmirror.cn/guide/use/google/)" +
       "\nSSL.com：[账号页面](https://secure.ssl.com/account) → API credentials → 编辑查看 Key" +
-      "\nlitessl：[EAB管理页面](https://freessl.cn/automation/eab-manager)新增EAB",
+      "\nlitessl：[EAB管理页面](https://freessl.cn/automation/eab-manager)新增EAB" +
+      `\nAWS ACM：为 ACME 端点创建外部账号绑定（EAB），[AWS ACM EAB 文档](${AWS_ACM_LINKS.eabDoc})`,
     required: true,
     encrypt: true,
     mergeScript: `
@@ -221,6 +232,7 @@ export class AcmeAccountAccess extends BaseAccess {
   /**
    * 获取颁发机构对应的 ACME Directory URL：
    * - custom：旧版自定义ACME（入口已隐藏，兼容历史数据），使用本配置填写的 directoryUrl
+   * - 端点地址来自账号的颁发机构（AWS ACM）：使用本配置填写的 directoryUrl（去首尾空白，必须符合端点格式）
    * - 内置颁发机构（builtIn=true）：使用内置端点
    * - 自定义ACME：按 sslProvider 从「流水线设置」读取 directoryUrl
    */
@@ -238,6 +250,17 @@ export class AcmeAccountAccess extends BaseAccess {
     // 软停用的颁发机构拒绝生成/刷新账号（配置保留，运行时同样拒绝）
     if (provider?.enabled === false) {
       throw new Error(`颁发机构【${provider.title || this.caType}】已停用，请到「系统设置-流水线设置」中启用后再生成账号`);
+    }
+    const feature = getSslProviderFeature(this.caType);
+    if (feature?.directoryUrlFromAccount) {
+      if (!String(this.directoryUrl || "").trim()) {
+        throw new Error(`${feature.title} 需要填写 ACME 端点 Directory URL`);
+      }
+      const directoryUrl = getValidDirectoryUrl(feature, this.directoryUrl);
+      if (!directoryUrl) {
+        throw new Error(`Directory URL 不是 ${feature.title} ACME 端点地址，格式应为 ${feature.directoryUrlFormat}`);
+      }
+      return directoryUrl;
     }
     if (provider?.builtIn) {
       return acme.getDirectoryUrl({ sslProvider: this.caType, pkType: "rsa_2048" });
@@ -283,11 +306,17 @@ export class AcmeAccountAccess extends BaseAccess {
         }
         return true;
       })
-      .map(provider => ({
-        value: provider.sslProvider,
-        label: provider.builtIn ? provider.title : `${provider.title}（自定义ACME）`,
-        needEAB: provider.needEAB === true,
-      }));
+      .map(provider => {
+        const option: { value: string; label: string; needEAB: boolean; needDirectoryUrl?: boolean } = {
+          value: provider.sslProvider,
+          label: provider.builtIn ? provider.title : `${provider.title}（自定义ACME）`,
+          needEAB: provider.needEAB === true,
+        };
+        if (getSslProviderFeature(provider.sslProvider)?.directoryUrlFromAccount) {
+          option.needDirectoryUrl = true;
+        }
+        return option;
+      });
   }
 
   async onGenerateAccount() {
@@ -315,6 +344,8 @@ export class AcmeAccountAccess extends BaseAccess {
   private async createAccountInfo(): Promise<AcmeAccountInfo> {
     const directoryUrl = await this.getDirectoryUrl();
     const provider = await this.getProvider();
+    // 自定义ACME与端点地址来自账号的颁发机构（AWS ACM）必须传 Directory URL；其他内置颁发机构走内置端点
+    const serviceDirectoryUrl = !provider?.builtIn || getSslProviderFeature(this.caType)?.directoryUrlFromAccount ? directoryUrl : undefined;
     const externalAccountBinding = this.eabKid && this.eabHmacKey ? { kid: this.eabKid, hmacKey: this.eabHmacKey } : undefined;
     // 仅本地档的本地CA颁发机构：账号生成是Certd自身的管理操作，携带内部凭证通过门禁
     let extraHeaders: Record<string, string> | undefined;
@@ -344,8 +375,7 @@ export class AcmeAccountAccess extends BaseAccess {
       userContext: userContext as any,
       logger: (this.ctx?.logger || console) as any,
       sslProvider: this.caType as any,
-      // 自定义ACME时把 Directory URL 传给 AcmeService（生成账号必须走自定义端点）；内置颁发机构走内置端点
-      directoryUrl: provider?.builtIn ? undefined : directoryUrl,
+      directoryUrl: serviceDirectoryUrl,
       // 自定义ACME配置的反向代理地址，生成账号（访问directory/newAccount）时同样使用
       reverseProxy: provider?.reverseProxy,
       eab: externalAccountBinding ? ({ ...externalAccountBinding, id: 0 } as any) : undefined,

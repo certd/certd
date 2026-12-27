@@ -467,9 +467,14 @@ export const createCsr = async (data, keyPem = null) => {
     /* CryptoKeyPair and signing algorithm from private key */
     const [keys, signingAlgorithm] = await getWebCryptoKeyPair(keyPem);
 
+    /* RFC 5280 §4.2.1.3 / RFC 5480 §3：ECDSA 仅用于签名，不请求 keyEncipherment（AWS ACM 会拒签） */
+    let keyUsage = x509.KeyUsageFlags.digitalSignature | x509.KeyUsageFlags.keyEncipherment; // eslint-disable-line no-bitwise
+    if (signingAlgorithm.name === 'ECDSA') {
+        keyUsage = x509.KeyUsageFlags.digitalSignature;
+    }
+
     const extensions = [
-        /* https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.3 */
-        new x509.KeyUsagesExtension(x509.KeyUsageFlags.digitalSignature | x509.KeyUsageFlags.keyEncipherment), // eslint-disable-line no-bitwise
+        new x509.KeyUsagesExtension(keyUsage),
 
         /* https://datatracker.ietf.org/doc/html/rfc5280#section-4.2.1.6 */
         createSubjectAltNameExtension(data.altNames),
