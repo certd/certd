@@ -585,7 +585,8 @@ async function createArchiveInSnapshotDir(opts: {
   });
   const zipPassword = String(opts.zipPassword || "");
   const outputStream = fs.createWriteStream(outputZipPath, { flags: "wx", mode: 0o600 });
-  const zipWriterOptions: any = {
+  // @ts-ignore Node Web Stream 与 zip.js 的 DOM WritableStream 类型声明不一致。
+  const zipWriter = new ZipWriter(Writable.toWeb(outputStream), {
     useWebWorkers: false,
     bufferedWrite: false,
   };
@@ -701,13 +702,13 @@ export function resolveBackupZipLimits(overrides?: Partial<BackupZipLimits>): Ba
 class FileHandleReader extends Reader<fs.promises.FileHandle> {
   private handle: fs.promises.FileHandle;
   private queue: Promise<unknown> = Promise.resolve();
+  declare size: number;
 
   constructor(handle: fs.promises.FileHandle, size: number) {
     super(handle);
     this.handle = handle;
     this.size = size;
   }
-
   readUint8Array(index: number, length: number): Promise<Uint8Array> {
     const result = this.queue.then(async () => {
       if (index < 0 || index >= this.size || length <= 0) {

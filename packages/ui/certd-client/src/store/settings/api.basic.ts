@@ -149,6 +149,13 @@ export type RegisterStatus = {
   methods: { username: boolean; email: boolean; mobile: boolean };
 };
 
+export type PublicSettings = {
+  sysPublic: SysPublicSetting;
+  registerStatus: RegisterStatus;
+  siteInfo: SiteInfo;
+  edition: { isPlus: boolean; isComm: boolean };
+};
+
 export type AllSettings = {
   sysPublic: SysPublicSetting;
   registerStatus: RegisterStatus;
@@ -162,11 +169,18 @@ export type AllSettings = {
   app: AppInfo;
 };
 
-export async function loadAllSettings(inviteToken?: string): Promise<AllSettings> {
+export async function loadPublicSettings(inviteToken?: string): Promise<PublicSettings> {
+  return await request({
+    url: "/basic/settings/public",
+    method: "get",
+    params: inviteToken ? { inviteToken } : undefined,
+  });
+}
+
+export async function loadAllSettings(): Promise<AllSettings> {
   return await request({
     url: "/basic/settings/all",
     method: "get",
-    params: inviteToken ? { inviteToken } : undefined,
   });
 }
 

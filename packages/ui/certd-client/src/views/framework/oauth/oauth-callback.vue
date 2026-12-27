@@ -48,10 +48,7 @@ async function handleOauthToken() {
   //处理第三方登录回调
   const res = await api.OauthToken(oauthType, validationCode);
   if (res.token) {
-    //登录成功
-    userStore.onLoginSuccess(res);
-    //跳转到首页
-    router.replace("/index");
+    await userStore.onLoginSuccess(res);
     return;
   }
   if (res.bindRequired) {
@@ -59,7 +56,7 @@ async function handleOauthToken() {
     bindCode.value = res.validationCode;
     //如果开启了自动注册，默认自动注册账号
     if (settingStore.sysPublic.oauthAutoRegister) {
-      autoRegister();
+      await autoRegister();
     } else {
       bindRequired.value = true;
     }
@@ -110,10 +107,7 @@ async function autoRegister() {
   if (inviteToken) {
     inviteUtils.clearRegisterToken();
   }
-  //登录成功
-  userStore.onLoginSuccess(res);
-  //跳转到首页
-  router.replace("/index");
+  await userStore.onLoginSuccess(res);
 }
 </script>
 <style lang="less">
