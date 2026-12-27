@@ -594,6 +594,7 @@ async function createArchiveInSnapshotDir(opts: {
     zipWriterOptions.encryptionStrength = 3;
     zipWriterOptions.zipCrypto = false;
   }
+  //@ts-ignore
   const zipWriter = new ZipWriter(Writable.toWeb(outputStream), zipWriterOptions);
   try {
     for (const entry of zipEntries) {
