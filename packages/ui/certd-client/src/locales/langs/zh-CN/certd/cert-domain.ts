@@ -58,7 +58,7 @@ export default {
     dnsProvider: "DNS提供商",
     dnsAccess: "DNS授权",
     pleaseSelect: "请选择",
-    httpHelper: "证书颁发机构将请求 https://yourdomain/.well-known/acme-challenge/xxxxxx 来验证域名所有权。",
+    httpHelper: "证书颁发机构将请求 http://yourdomain/.well-known/acme-challenge/xxxxxx 来验证域名所有权。",
     dnsChallenge: "DNS验证",
     cnameChallenge: "CNAME验证",
     cnameProxyChallenge: "CNAME代理验证",

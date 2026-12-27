@@ -58,7 +58,7 @@ export default {
     dnsProvider: "DNS Provider",
     dnsAccess: "DNS Access",
     pleaseSelect: "Please select",
-    httpHelper: "The CA will request https://yourdomain/.well-known/acme-challenge/xxxxxx to verify domain ownership.",
+    httpHelper: "The CA will request http://yourdomain/.well-known/acme-challenge/xxxxxx to verify domain ownership.",
     dnsChallenge: "DNS Challenge",
     cnameChallenge: "CNAME Challenge",
     cnameProxyChallenge: "CNAME Proxy Challenge",
