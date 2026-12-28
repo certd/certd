@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { securityCache } from "@certd/basic";
 import { DbBackupSettingService } from "../../../modules/db/db-backup-setting-service.js";
 import { SysDbBackupController } from "./db-backup-controller.js";
@@ -31,7 +32,7 @@ function createController() {
     importTrustedSigningKey: record("importTrustedSigningKey"),
     updateTrustedSigningKeyRemark: record("updateTrustedSigningKeyRemark"),
     deleteTrustedSigningKey: record("deleteTrustedSigningKey"),
-    runBackup: record("runBackup"),
+    startBackup: record("startBackup"),
     previewBackup: record("previewBackup"),
     getBackupFileIdentity: async (req: any) => ({
       dir: req?.dir || "",
@@ -87,6 +88,85 @@ describe("SysDbBackupController 二次验证保护", () => {
   });
 });
 
+describe("SysDbBackupController 下载数据库备份", () => {
+  it("以备份文件名返回经服务端解析的备份文件流", async () => {
+    const { controller } = createController();
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-controller-download-"));
+    const filename = "Certd_db_backup_manual_test_SQLite.zip";
+    const filePath = path.join(tempDir, filename);
+    const attachments: string[] = [];
+    const downloadRequests: any[] = [];
+    const headers = new Map<string, string>();
+    try {
+      await fs.promises.writeFile(filePath, "backup-content");
+      controller.ctx = {
+        attachment(value: string) {
+          attachments.push(value);
+        },
+        set(name: string, value: string) {
+          headers.set(name, value);
+        },
+      };
+      controller.service.getBackupFileForDownload = async (req: any) => {
+        downloadRequests.push({ ...req });
+        return { dir: req.dir, filename: req.filename, filePath };
+      };
+
+      const stream = await controller.download("/tmp/backups", filename);
+
+      assert.deepEqual(downloadRequests, [{ dir: "/tmp/backups", filename }]);
+      assert.deepEqual(attachments, [filename]);
+      assert.equal(headers.get("Content-Type"), "application/octet-stream");
+      assert.equal((stream as any).path, filePath);
+      (stream as any).destroy();
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SysDbBackupController 导入数据库备份", () => {
+  it("校验二次验证并透传文件流和文件名", async () => {
+    const { controller } = createController();
+    const verifyToken = token("valid-import-backup-token", 7);
+    const source = Readable.from([Buffer.from("backup-content")]);
+    const requests: any[] = [];
+    controller.ctx = {
+      get(name: string) {
+        return name === "x-verify-token" ? verifyToken : "";
+      },
+      req: source,
+    };
+    controller.service.importBackupFile = async (req: any) => {
+      requests.push(req);
+      return { dir: "/tmp/backups", filename: req.filename };
+    };
+
+    const result = await controller.importBackup("uploaded-backup.zip");
+
+    assert.equal(result.filename, "uploaded-backup.zip");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].filename, "uploaded-backup.zip");
+    assert.equal(requests[0].source, source);
+    await assert.rejects(() => controller.importBackup("again.zip"), /2FA/);
+  });
+});
+
+describe("SysDbBackupController 异步备份状态", () => {
+  it("提交备份后立即返回运行中的任务", async () => {
+    const { controller, calls } = createController();
+    const task = { taskId: "backup-task-1", name: "manual-backup-1", status: "running" };
+    controller.service.startBackup = async (req: any) => {
+      calls.startBackup = [{ ...req }];
+      return task;
+    };
+    const result = await controller.run({ dir: "/tmp/backups" });
+    assert.equal(result.taskId, task.taskId);
+    assert.deepEqual(calls.startBackup, [{ dir: "/tmp/backups", filePrefix: undefined, withUpload: undefined, pgDumpPath: undefined }]);
+    assert.equal(result.status, "running");
+  });
+});
+
 describe("SysDbBackupController 恢复数据库", () => {
   it("有效验证令牌透传恢复参数并返回恢复前自动备份信息", async () => {
     const { controller, calls } = createController();
@@ -129,7 +209,7 @@ describe("SysDbBackupController 加密参数透传", () => {
 
     const runBody: any = { dir: "/tmp/backups", filePrefix: "enc", withUpload: false, backupPassword: password, backupKey };
     await controller.run(runBody);
-    assert.deepEqual(calls.runBackup[0], {
+    assert.deepEqual(calls.startBackup[0], {
       dir: "/tmp/backups",
       filePrefix: "enc",
       withUpload: false,
@@ -154,21 +234,25 @@ describe("SysDbBackupController 加密参数透传", () => {
 
     const scheduleToken = token("valid-schedule-enc-token", 7);
     await controller.saveSchedule({
+      backupDir: "/tmp/backups",
       cron: "0 0 3 * * *",
       filePrefix: "enc",
       withUpload: false,
+      encryption: "key",
       backupPassword: password,
       clearBackupPassword: true,
       backupKey,
       verifyToken: scheduleToken,
     });
     assert.deepEqual(calls.saveBackupSchedule[0], {
+      backupDir: "/tmp/backups",
       cron: "0 0 3 * * *",
       filePrefix: "enc",
       withUpload: false,
       pgDumpPath: undefined,
       retainDays: undefined,
       maxBackupCount: undefined,
+      encryption: "key",
       backupPassword: password,
       clearBackupPassword: true,
       backupKey,
@@ -211,9 +295,9 @@ describe("SysDbBackupController 敏感参数清理", () => {
     const { controller } = createController();
     const refs: Record<string, any> = {};
 
-    controller.service.runBackup = async (payload: any) => {
+    controller.service.startBackup = async (payload: any) => {
       refs.run = payload;
-      return { ok: true };
+      return { taskId: "task-id", status: "running" };
     };
     const runBody: any = { dir: "/tmp/backups", filePrefix: "x", backupPassword: "p" };
     await controller.run(runBody);

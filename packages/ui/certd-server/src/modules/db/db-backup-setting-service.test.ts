@@ -3,10 +3,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { execFileSync } from "node:child_process";
 import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSettingService } from "./db-backup-setting-service.js";
-import { DbBackupSigningService, createBackupArchive, createBackupSigningKey, runLocalDatabaseBackup, verifyBackupManifestSignature } from "./backup/index.js";
+import { DbBackupSigningService, createBackupArchive, createBackupSigningKey, encryptBackupFile, runLocalDatabaseBackup, verifyBackupManifestSignature } from "./backup/index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
 
@@ -139,6 +140,11 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(preview.encryption, "plain");
       assert.equal(verifyBackupManifestSignature(preview.manifest, [signingKey.publicKeyPem]).verified, true);
 
+      const downloadFile = await service.getBackupFileForDownload({ filename });
+      assert.equal(downloadFile.filePath, zipPath);
+      await fs.promises.writeFile(path.join(backupDir, "not-a-backup.txt"), "not a backup");
+      await assert.rejects(() => service.getBackupFileForDownload({ filename: "not-a-backup.txt" }), /不是可下载的备份文件/);
+
       await assert.rejects(() => service.previewBackup({ filename: "../outside.zip" }), /备份文件名不合法/);
       await assert.rejects(() => service.previewBackup({ filename: "missing.zip" }), /备份文件不存在/);
       const otherDir = path.join(tempDir, "other-backups");
@@ -149,6 +155,103 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(deleted.filename, filename);
       assert.equal(fs.existsSync(zipPath), false);
       await assert.rejects(() => service.deleteBackupFile({ filename }), /备份文件不存在/);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("导入有效备份文件到配置目录并拒绝覆盖或无效文件", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-import-"));
+    try {
+      const { service, signingService } = createServiceFixture(tempDir);
+      const backupDir = path.join(tempDir, "backups");
+      await service.saveBackupDir(backupDir);
+
+      const dumpPath = path.join(tempDir, "database.sqlite");
+      const sourcePath = path.join(tempDir, "source-backup.zip");
+      const filename = "imported-backup.zip";
+      await fs.promises.writeFile(dumpPath, "sqlite-dump-content");
+      const signingKey = await signingService.ensureSigningKey();
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "database.sqlite",
+        dbType: "sqlite",
+        outputZipPath: sourcePath,
+        withUpload: false,
+        backupSource: "manual",
+        signingKey,
+        logger,
+      });
+
+      const imported = await service.importBackupFile({ filename, source: fs.createReadStream(sourcePath) });
+      assert.equal(imported.filename, filename);
+      assert.equal(imported.dir, backupDir);
+      assert.deepEqual(await fs.promises.readFile(path.join(backupDir, filename)), await fs.promises.readFile(sourcePath));
+      const listed = await service.listFiles();
+      assert.equal(listed.files.length, 1);
+      assert.equal(listed.files[0].name, filename);
+      assert.equal((await service.previewBackup({ filename })).signature.status, "valid");
+
+      const keyPair = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const encryptedPath = path.join(tempDir, "encrypted-backup.zip.enc");
+      await encryptBackupFile({ inputPath: sourcePath, outputPath: encryptedPath, publicKey: keyPair.publicKey });
+      const encrypted = await service.importBackupFile({ filename: "encrypted-backup.zip.enc", source: fs.createReadStream(encryptedPath) });
+      assert.equal(encrypted.filename, "encrypted-backup.zip.enc");
+      assert.equal((await service.listFiles()).files.length, 2);
+
+      await assert.rejects(() => service.importBackupFile({ filename, source: fs.createReadStream(sourcePath) }), /已存在/);
+      await assert.rejects(() => service.importBackupFile({ filename: "invalid.zip", source: Readable.from(Buffer.from("not a backup")) }), /不是有效的备份文件/);
+      await assert.rejects(() => service.importBackupFile({ filename: "../escape.zip", source: Readable.from(Buffer.from("not a backup")) }), /文件名不合法/);
+      await assert.rejects(() => service.importBackupFile({ filename: "C:escape.zip", source: Readable.from(Buffer.from("not a backup")) }), /文件名不合法/);
+      assert.deepEqual((await fs.promises.readdir(backupDir)).sort(), [filename, "encrypted-backup.zip.enc"].sort());
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("异步启动手动备份并更新任务状态，启动后保留请求参数快照", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-task-"));
+    try {
+      const { service } = createServiceFixture(tempDir);
+      const backupDir = path.join(tempDir, "backups");
+      await service.saveBackupDir(backupDir);
+      let capturedRequest: any;
+      let finishBackup: ((result: any) => void) | undefined;
+      (service as any).runBackup = (req: any) => {
+        capturedRequest = req;
+        return new Promise(resolve => {
+          finishBackup = resolve;
+        });
+      };
+
+      const request = { backupPassword: "one-time-password" };
+      const started = await service.startBackup(request);
+      request.backupPassword = "";
+      assert.equal(started.status, "running");
+      assert.equal(capturedRequest.backupPassword, "one-time-password");
+      const listed = await service.listFiles();
+      assert.equal(listed.files.some(file => file.taskId === started.taskId && file.status === "running"), true);
+
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await fs.promises.writeFile(path.join(backupDir, "manual-result.zip"), "backup-content");
+      finishBackup?.({ filename: "manual-result.zip", size: 123, encryption: "none" });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const completedFiles = await service.listFiles();
+      const completed = completedFiles.files.find(file => file.taskId === started.taskId);
+      assert.equal(completed?.status, "completed");
+      assert.equal(completed?.name, "manual-result.zip");
+
+      service.runBackup = async () => {
+        throw new Error("backup failed");
+      };
+      const failing = await service.startBackup();
+      assert.equal(failing.status, "running");
+      const failedFiles = await service.listFiles();
+      assert.equal(failedFiles.files.find(file => file.taskId === failing.taskId)?.status, "failed");
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -199,6 +302,40 @@ describe("DbBackupSettingService 系统备份管理", () => {
   });
 
 
+  it("按选择保存备份加密方式并校验凭据", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-encryption-"));
+    try {
+      const { service, stored } = createServiceFixture(tempDir);
+      assert.equal((await service.getBackupSchedule()).encryption, "none");
+      await assert.rejects(() => service.saveBackupSchedule({ encryption: "unsupported" as "none" }), /加密方式无效/);
+      await assert.rejects(() => service.saveBackupSchedule({ encryption: "password" }), /请输入.*密码/);
+      await assert.rejects(() => service.saveBackupSchedule({ encryption: "key" }), /请输入.*公钥/);
+
+      const password = await service.saveBackupSchedule({ encryption: "password", backupPassword: "test-password" });
+      assert.equal(password.encryption, "password");
+      assert.equal(password.hasBackupPassword, true);
+      assert.equal((await service.saveBackupSchedule({ encryption: "password" })).hasBackupPassword, true);
+
+      const { publicKey } = crypto.generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      const key = await service.saveBackupSchedule({ encryption: "key", backupKey: publicKey, backupPassword: "ignored" });
+      assert.equal(key.encryption, "key");
+      assert.equal(key.backupKey.trim(), publicKey.trim());
+      assert.equal(key.hasBackupPassword, false);
+
+      const disabled = await service.saveBackupSchedule({ encryption: "none", backupKey: publicKey, backupPassword: "ignored" });
+      assert.equal(disabled.encryption, "none");
+      const setting = JSON.parse(stored.get("sys.db.backup") || "{}");
+      assert.equal(setting.backupKey, "");
+      assert.equal(setting.backupPasswordEncrypted, "");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   const sqliteIt = hasSqlite3Cli() ? it : it.skip;
 
   sqliteIt("恢复数据库前自动生成prerestore备份，恢复成功后数据库与上传文件备份可预览", async () => {
@@ -246,7 +383,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(preview.manifest.backup_source, "prerestore");
       assert.equal(preview.signature.status, "valid");
       assert.equal(preview.signatureSource, "local");
-      assert.ok(preview.manifest.files.some((file: any) => /^upload-\d{8}\/keep\.txt$/.test(file.name)));
+      assert.deepEqual(preview.manifest.files.map((file: any) => file.name), ["database.sqlite"]);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -389,6 +526,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(manualPreview.signature.status, "valid");
       assert.equal(manualPreview.signatureSource, "local");
       assert.equal(manualPreview.manifest.backup_source, "manual");
+      assert.equal(manualPreview.databaseFile, "source.sqlite");
 
       await service.saveBackupSchedule({
         cron: "0 0 3 * * *",
@@ -398,12 +536,35 @@ describe("DbBackupSettingService 系统备份管理", () => {
         maxBackupCount: 1,
       });
       const first = await service.runScheduledBackup();
-      assert.match(first.filename, /^ScheduledBackup_pipeline_.*_SQLite\.zip$/);
+      assert.match(first.filename, /^ScheduledBackup_timer_.*_SQLite\.zip$/);
       await fs.promises.utimes(first.path, new Date(Date.now() - 10000), new Date(Date.now() - 10000));
       const second = await service.runScheduledBackup();
-      const scheduledFiles = (await fs.promises.readdir(backupDir)).filter(name => name.startsWith("ScheduledBackup_pipeline_"));
+      const scheduledFiles = (await fs.promises.readdir(backupDir)).filter(name => name.startsWith("ScheduledBackup_timer_"));
       assert.deepEqual(scheduledFiles, [second.filename]);
       assert.equal(fs.existsSync(first.path), false);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("手动备份使用统一备份设置中的目录和选项", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-shared-"));
+    try {
+      const { service, dbConfig } = createServiceFixture(tempDir);
+      const dbPath = path.join(tempDir, "source.sqlite");
+      execFileSync("sqlite3", [dbPath, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'ok');"]);
+      dbConfig.database = dbPath;
+      const backupDir = path.join(tempDir, "shared-backups");
+      await service.saveBackupSchedule({
+        backupDir,
+        cron: "",
+        filePrefix: "SharedBackup",
+        withUpload: false,
+      });
+
+      const backup = await service.runBackup({});
+      assert.equal(path.dirname(backup.path), backupDir);
+      assert.match(backup.filename, /^SharedBackup_manual_.*_SQLite\.zip$/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -418,18 +579,22 @@ describe("DbBackupSettingService 系统备份管理", () => {
         publicKeyEncoding: { type: "spki", format: "pem" },
         privateKeyEncoding: { type: "pkcs8", format: "pem" },
       });
+      const backupDir = path.join(tempDir, "configured-backups");
       const saved = await service.saveBackupSchedule({
+        backupDir,
         cron: "0 0 3 * * *",
         filePrefix: "EncSchedule",
         withUpload: false,
         backupPassword: "cron-pass",
         backupKey: keyPair.publicKey,
       });
+      assert.equal(saved.backupDir, backupDir);
+      assert.equal(saved.resolvedDir, backupDir);
       assert.equal(saved.hasBackupPassword, true);
       assert.equal(saved.backupKey.trim(), keyPair.publicKey.trim());
       const storedSetting = JSON.parse(stored.get("sys.db.backup") || "{}");
-      assert.ok(storedSetting.schedulePasswordEncrypted);
-      assert.equal(storedSetting.schedulePasswordEncrypted.includes("cron-pass"), false);
+      assert.ok(storedSetting.backupPasswordEncrypted);
+      assert.equal(storedSetting.backupPasswordEncrypted.includes("cron-pass"), false);
       const schedule = await service.getBackupSchedule();
       assert.equal(schedule.hasBackupPassword, true);
       assert.equal(JSON.stringify(schedule).includes("cron-pass"), false);
@@ -444,7 +609,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       const cleared = await service.saveBackupSchedule({ cron: "", filePrefix: "EncSchedule", clearBackupPassword: true });
       assert.equal(cleared.hasBackupPassword, false);
       const clearedSetting = JSON.parse(stored.get("sys.db.backup") || "{}");
-      assert.equal(clearedSetting.schedulePasswordEncrypted, "");
+      assert.equal(clearedSetting.backupPasswordEncrypted, "");
       await assert.rejects(() => service.saveBackupSchedule({ cron: "0 0 3 * * *", backupKey: "invalid" }), /公钥|格式无效/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
@@ -573,7 +738,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       });
       const first = await service.runScheduledBackup();
       assert.equal(first.encryption, "password");
-      assert.match(first.filename, /^CronEnc_pipeline_.*-encrypt\.zip$/);
+      assert.match(first.filename, /^CronEnc_timer_.*-encrypt\.zip$/);
       const needCredential = await service.previewBackup({ filename: first.filename });
       assert.equal(needCredential.needCredential, true);
       assert.equal(needCredential.encryption, "password");
@@ -583,7 +748,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
 
       await fs.promises.utimes(first.path, new Date(Date.now() - 10000), new Date(Date.now() - 10000));
       const second = await service.runScheduledBackup();
-      const scheduledFiles = (await fs.promises.readdir(backupDir)).filter(name => name.startsWith("CronEnc_pipeline_"));
+      const scheduledFiles = (await fs.promises.readdir(backupDir)).filter(name => name.startsWith("CronEnc_timer_"));
       assert.deepEqual(scheduledFiles, [second.filename]);
       assert.equal(fs.existsSync(first.path), false);
     } finally {
@@ -611,7 +776,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       const initialSchedule = await service.getBackupSchedule();
       assert.equal(initialSchedule.hasBackupPassword, true);
       assert.equal(initialSchedule.backupPasswordInvalid, false);
-      const storedCipher = JSON.parse(stored.get("sys.db.backup") || "{}").schedulePasswordEncrypted;
+      const storedCipher = JSON.parse(stored.get("sys.db.backup") || "{}").backupPasswordEncrypted;
       assert.ok(storedCipher);
 
       encryptService.encryptor = new Encryptor(Buffer.alloc(32, 9).toString("base64"));
@@ -674,7 +839,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
 
       const result = await service.runScheduledBackup();
       assert.equal(result.encryption, "key");
-      assert.match(result.filename, /^RsaPriority_pipeline_.*-encrypt\.zip\.enc$/);
+      assert.match(result.filename, /^RsaPriority_timer_.*-encrypt\.zip\.enc$/);
       const preview = await service.previewBackup({ filename: result.filename, privateKey: keyPair.privateKey });
       assert.equal(preview.signature.status, "valid");
       assert.equal(preview.encryption, "key");

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
-import { ALL, Body, Controller, Inject, Post, Provide } from "@midwayjs/core";
+import fs from "node:fs";
+import { ALL, Body, Controller, Get, Inject, Post, Provide, Query } from "@midwayjs/core";
 import { BaseController, PermissionException } from "@certd/lib-server";
 import { securityCache } from "@certd/basic";
 import { DbBackupSettingService } from "../../../modules/db/db-backup-setting-service.js";
@@ -80,6 +81,26 @@ export class SysDbBackupController extends BaseController {
     return this.ok(await this.service.listFiles({ dir: body?.dir }));
   }
 
+  @Get("/download", { description: "sys:settings:view", summary: "下载数据库备份文件" })
+  async download(@Query("dir") dir: string, @Query("filename") filename: string) {
+    const file = await this.service.getBackupFileForDownload({ dir, filename });
+    this.ctx.attachment(file.filename);
+    this.ctx.set("Content-Type", "application/octet-stream");
+    await this.auditLog({ content: `下载数据库备份文件：${file.filename}` });
+    return fs.createReadStream(file.filePath);
+  }
+
+  @Post("/import", { description: "sys:settings:edit", summary: "导入数据库备份文件" })
+  async importBackup(@Query("filename") filename: string) {
+    this.assertStepUp(this.ctx.get("x-verify-token"), "导入数据库备份文件");
+    const res = await this.service.importBackupFile({
+      filename,
+      source: this.ctx.req,
+    });
+    await this.auditLog({ content: `导入数据库备份文件：${res.filename}` });
+    return this.ok(res);
+  }
+
   @Post("/dir/get", { description: "sys:settings:view", summary: "查询当前数据库备份目录配置" })
   async getDir() {
     return this.ok(await this.service.getBackupDir());
@@ -114,8 +135,8 @@ export class SysDbBackupController extends BaseController {
       if (body?.backupKey !== undefined) {
         runReq.backupKey = body.backupKey;
       }
-      const res = await this.service.runBackup(runReq);
-      await this.auditLog({ content: `手动执行数据库备份：${res.filename}（加密:${res.encryption || "none"}）` });
+      const res = await this.service.startBackup(runReq);
+      await this.auditLog({ content: `已提交手动数据库备份任务：${res.taskId}` });
       return this.ok(res);
     } finally {
       this.clearSensitiveBody(body);
@@ -238,17 +259,18 @@ export class SysDbBackupController extends BaseController {
     return this.ok(res);
   }
 
-  @Post("/schedule/get", { description: "sys:settings:view", summary: "查询定时数据库备份设置" })
+  @Post("/schedule/get", { description: "sys:settings:view", summary: "查询数据库备份设置" })
   async getSchedule() {
     return this.ok(await this.service.getBackupSchedule());
   }
 
-  @Post("/schedule/save", { description: "sys:settings:edit", summary: "保存定时数据库备份设置" })
+  @Post("/schedule/save", { description: "sys:settings:edit", summary: "保存数据库备份设置" })
   async saveSchedule(@Body(ALL) body: any) {
     let scheduleReq: any;
     try {
-      this.assertStepUp(body?.verifyToken, "修改定时数据库备份设置");
+      this.assertStepUp(body?.verifyToken, "修改数据库备份设置");
       scheduleReq = {
+        backupDir: body?.backupDir,
         cron: body?.cron,
         filePrefix: body?.filePrefix,
         withUpload: body?.withUpload,
@@ -259,6 +281,9 @@ export class SysDbBackupController extends BaseController {
       if (body?.backupPassword !== undefined) {
         scheduleReq.backupPassword = body.backupPassword;
       }
+      if (body?.encryption !== undefined) {
+        scheduleReq.encryption = body.encryption;
+      }
       if (body?.clearBackupPassword === true) {
         scheduleReq.clearBackupPassword = true;
       }
@@ -266,7 +291,7 @@ export class SysDbBackupController extends BaseController {
         scheduleReq.backupKey = body.backupKey;
       }
       const res = await this.service.saveBackupSchedule(scheduleReq);
-      await this.auditLog({ content: `修改定时数据库备份设置（cron:${res.cron || "关闭"}）` });
+      await this.auditLog({ content: `修改数据库备份设置（cron:${res.cron || "关闭"}）` });
       return this.ok(res);
     } finally {
       this.clearSensitiveBody(body);

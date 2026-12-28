@@ -1,4 +1,4 @@
-import { CreateCrudOptionsProps, CreateCrudOptionsRet, dict, UserPageQuery, UserPageRes } from "@fast-crud/fast-crud";
+import { CreateCrudOptionsProps, CreateCrudOptionsRet, compute, dict, UserPageQuery, UserPageRes } from "@fast-crud/fast-crud";
 import { Tag } from "ant-design-vue";
 import { useI18n } from "/src/locales";
 import type { DbBackupFileItem } from "./api";
@@ -6,6 +6,7 @@ import { formatSize, formatTime, getBackupSourceColor, getBackupSourceLabel, get
 
 export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptionsRet {
   const { t } = useI18n();
+  const fileAvailable = compute(({ row }) => row?.status === "completed");
 
   async function pageRequest(query: UserPageQuery): Promise<UserPageRes> {
     let records: DbBackupFileItem[] = [...context.getFiles()];
@@ -49,20 +50,53 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
       settings: { plugins: { rowSelection: { enabled: false } } },
       request: { pageRequest },
       toolbar: { show: false },
-      actionbar: { show: false },
+      actionbar: {
+        buttons: {
+          add: { show: false },
+          manualBackup: {
+            text: t("certd.sys.settings.dbBackup.manualBackup"),
+            type: "primary",
+            click: () => context.openBackupDialog(),
+          },
+          importBackup: {
+            text: t("certd.sys.settings.dbBackup.importBackup"),
+            click: () => context.openBackupImportPicker(),
+          },
+          backupSettings: {
+            text: t("certd.sys.settings.dbBackup.scheduleButton"),
+            click: () => context.openScheduleDialog(),
+          },
+          signingKeys: {
+            text: t("certd.sys.settings.dbBackup.signingKeys"),
+            click: () => context.openSigningKeyDialog(),
+          },
+        },
+      },
       search: { show: true },
       pagination: { show: true, pageSize: 20, pageSizeOptions: ["10", "20", "50", "100"] },
-      table: { rowKey: "name", size: "middle", scroll: { x: "100%" }, rowSelection: null as any },
+      table: { rowKey: (row: DbBackupFileItem) => row.taskId || row.name, size: "middle", scroll: { x: "100%" }, rowSelection: null as any },
       rowHandle: {
         title: t("certd.sys.settings.dbBackup.fileAction"),
-        width: 120,
+        width: 160,
         buttons: {
           view: { show: false },
           edit: { show: false },
           remove: { show: false },
           copy: { show: false },
-          preview: {
+          downloadFile: {
+            show: fileAvailable,
             order: 1,
+            type: "link",
+            text: null,
+            icon: "ion:download-outline",
+            tooltip: { title: t("certd.sys.settings.dbBackup.downloadFile") },
+            click: async ({ row }: any) => {
+              await context.downloadFile(row);
+            },
+          },
+          preview: {
+            show: fileAvailable,
+            order: 2,
             type: "link",
             text: null,
             icon: "ion:eye-outline",
@@ -72,7 +106,8 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
             },
           },
           restore: {
-            order: 2,
+            show: fileAvailable,
+            order: 3,
             type: "link",
             danger: true,
             text: null,
@@ -83,7 +118,8 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
             },
           },
           removeFile: {
-            order: 3,
+            show: fileAvailable,
+            order: 4,
             type: "link",
             danger: true,
             text: null,
@@ -114,7 +150,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
             cellRender({ row }: any) {
               return (
                 <div class="db-backup-file-cell" title={row.name}>
-                  <span class="db-backup-file-title">{row.name}</span>
+                  <span class="db-backup-file-title">{row.taskId && row.status !== "completed" ? t("certd.sys.settings.dbBackup.sourceManual") : row.name}</span>
                   {row.filenameModified ? (
                     <Tag class="db-backup-modified-tag" color="warning">
                       {t("certd.sys.settings.dbBackup.filenameModifiedHint")}
@@ -130,7 +166,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
           type: "dict-select",
           dict: dict({
             data: [
-              { label: t("certd.sys.settings.dbBackup.sourcePipeline"), value: "pipeline", color: "blue" },
+              { label: t("certd.sys.settings.dbBackup.sourceTimer"), value: "timer", color: "blue" },
               { label: t("certd.sys.settings.dbBackup.sourceManual"), value: "manual", color: "cyan" },
               { label: t("certd.sys.settings.dbBackup.sourcePrerestore"), value: "prerestore", color: "orange" },
               { label: t("certd.sys.settings.dbBackup.sourceUnknown"), value: "unknown", color: "default" },
@@ -162,6 +198,26 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
             cellRender({ row }: any) {
               const source = row.source || "unknown";
               return <Tag color={getSignatureSourceColor(source)}>{getSignatureSourceLabel(t, source)}</Tag>;
+            },
+          },
+        },
+        status: {
+          title: t("certd.sys.settings.dbBackup.backupStatus"),
+          type: "text",
+          column: {
+            width: 110,
+            cellRender({ row }: { row: DbBackupFileItem }) {
+              if (row.status === "running") {
+                return <Tag color="processing">{t("certd.sys.settings.dbBackup.backupStatusRunning")}</Tag>;
+              }
+              if (row.status === "failed") {
+                return (
+                  <Tag color="error" title={row.error}>
+                    {t("certd.sys.settings.dbBackup.backupStatusFailed")}
+                  </Tag>
+                );
+              }
+              return <Tag color="success">{t("certd.sys.settings.dbBackup.backupStatusCompleted")}</Tag>;
             },
           },
         },

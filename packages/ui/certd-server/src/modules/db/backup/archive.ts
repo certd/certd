@@ -10,20 +10,20 @@ import { hashFile, normalizeZipEntryName, withTempDir } from "./common.js";
 import type { DatabaseBackupSummary } from "./database.js";
 import { createBackupManifestSignature, type BackupSigningKey, type BackupManifestSigner } from "./signing.js";
 
-export type BackupSource = "pipeline" | "manual" | "prerestore";
+export type BackupSource = "timer" | "manual" | "prerestore";
 
 export type BackupEncryption = "none" | "password" | "key";
 export type BackupEncryptionInfo = BackupEncryption | "unknown";
 
 export function normalizeBackupSource(source?: BackupSource | null): BackupSource {
-  if (source === "pipeline" || source === "manual" || source === "prerestore") {
+  if (source === "timer" || source === "manual" || source === "prerestore") {
     return source;
   }
   return "manual";
 }
 
 export function inferBackupSourceFromFilename(filename: string): BackupSource | null {
-  const match = String(filename || "").match(/_(pipeline|manual|prerestore)_/);
+  const match = String(filename || "").match(/_(timer|manual|prerestore)_/);
   if (!match) {
     return null;
   }
@@ -407,13 +407,6 @@ type UploadFileEntry = {
   relativePath: string;
 };
 
-function formatLocalDateLabel(date: Date) {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}${month}${day}`;
-}
-
 async function collectUploadFiles(uploadDir: string, uploadFolderName: string, logger: ILogger): Promise<UploadFileEntry[]> {
   const files: UploadFileEntry[] = [];
   async function walk(dir: string, relativeDir: string) {
@@ -538,10 +531,9 @@ async function createArchiveInSnapshotDir(opts: {
     },
   ];
 
-  const uploadSnapshotFiles: Array<{ snapshotPath: string; manifestName: string; size: number }> = [];
   const zipEntries: Array<{ name: string; sourcePath?: string; content?: Buffer; size: number }> = [{ name: dumpFilename, sourcePath: dumpSnapshotPath, size: dumpHash.size }];
   const uploadDirExists = Boolean(withUpload && uploadDir && fs.existsSync(uploadDir));
-  const uploadFolderName = `upload-${formatLocalDateLabel(new Date())}`;
+  const uploadFolderName = "upload";
   if (uploadDirExists) {
     const entries = await collectUploadFiles(uploadDir as string, uploadFolderName, logger);
     let index = 0;
@@ -549,12 +541,6 @@ async function createArchiveInSnapshotDir(opts: {
       const manifestName = normalizeZipEntryName(entry.manifestName);
       const snapshotPath = path.join(snapshotDir, `upload_${index}`);
       const fileHash = await snapshotFileWithHash(entry.fullPath, snapshotPath);
-      manifestFiles.push({
-        name: manifestName,
-        size: fileHash.size,
-        sha256: fileHash.sha256,
-      });
-      uploadSnapshotFiles.push({ snapshotPath, manifestName, size: fileHash.size });
       zipEntries.push({ name: manifestName, sourcePath: snapshotPath, size: fileHash.size });
       index++;
     }
@@ -1056,6 +1042,26 @@ function validateManifestStructure(manifest: any) {
   }
 }
 
+function isUploadArchiveEntryName(name: string) {
+  return /^upload(?:-\d{8})?\//.test(name);
+}
+
+export async function listBackupZipEntries(
+  zipPath: string,
+  opts: { limits?: Partial<BackupZipLimits> } = {}
+): Promise<Array<{ name: string; size: number }>> {
+  const limits = resolveBackupZipLimits(opts.limits);
+  const opened = await openZip(zipPath, limits);
+  try {
+    return validateZipEntries(opened.entries, limits).map(entry => ({
+      name: entry.filename,
+      size: entry.uncompressedSize,
+    }));
+  } finally {
+    await opened.close();
+  }
+}
+
 export async function readBackupArchiveManifest(
   filePath: string,
   opts: { password?: string; privateKey?: string; privateKeyPassphrase?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
@@ -1154,18 +1160,21 @@ export async function verifyBackupZip(
         throw new Error("备份ZIP校验超时");
       }
       const expected = expectedFiles.get(entry.filename);
-      if (!expected) {
+      const isUnlistedUpload = !expected && isUploadArchiveEntryName(entry.filename);
+      if (!expected && !isUnlistedUpload) {
         throw new Error(`备份ZIP包含manifest中未记录的文件：${entry.filename}`);
       }
       const verified = await processEntry(entry, { password: opts.password, limits, deadline });
-      if (verified.size !== expected.size || verified.sha256 !== expected.sha256) {
+      if (expected && (verified.size !== expected.size || verified.sha256 !== expected.sha256)) {
         throw new Error(`备份ZIP条目与manifest校验不一致：${entry.filename}`);
       }
       totalUncompressedBytes += verified.size;
       if (totalUncompressedBytes > limits.maxTotalUncompressedBytes) {
         throw new Error(`备份ZIP解压总大小超过限制（${totalUncompressedBytes} > ${limits.maxTotalUncompressedBytes} 字节）`);
       }
-      expectedFiles.delete(entry.filename);
+      if (expected) {
+        expectedFiles.delete(entry.filename);
+      }
     }
     if (expectedFiles.size > 0) {
       throw new Error(`备份ZIP缺少manifest中记录的文件：${Array.from(expectedFiles.keys()).join(", ")}`);
@@ -1193,20 +1202,20 @@ export async function assertBackupZipManifestEntry(zipPath: string, opts: { limi
 export async function assertBackupArchiveEntry(filePath: string): Promise<void> {
   const encryption = await detectBackupEncryption(filePath);
   if (encryption === "unknown") {
-    throw new Error("目标文件不是有效的备份文件，禁止删除");
+    throw new Error("目标文件不是有效的备份文件");
   }
   if (encryption === "key") {
     const handle = await fs.promises.open(filePath, "r");
     try {
       const stat = await handle.stat();
       if (stat.size < KEY_HEADER_FIXED_LENGTH + KEY_TAG_LENGTH) {
-        throw new Error("目标文件不是有效的加密备份文件，禁止删除");
+        throw new Error("目标文件不是有效的加密备份文件");
       }
       const header = await readExact(handle, KEY_HEADER_FIXED_LENGTH, 0);
       try {
         parseKeyArchiveHeader(header, stat.size);
       } catch (e) {
-        throw new Error("目标文件不是有效的加密备份文件，禁止删除");
+        throw new Error("目标文件不是有效的加密备份文件");
       }
     } finally {
       await handle.close().catch(() => undefined);

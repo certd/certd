@@ -232,6 +232,30 @@ export const sysResources = [
         },
       },
       {
+        title: "certd.navigation.sysResources.registerInviteManager",
+        name: "SysRegisterInviteManager",
+        path: "/sys/register-invite",
+        component: "/sys/register-invite/index.vue",
+        meta: {
+          show: () => useUserStore().isAdmin,
+          icon: "ion:link-outline",
+          permission: "sys:settings:view",
+          auth: true,
+          keepAlive: true,
+        },
+      },
+      {
+        title: "certd.navigation.sysResources.dbBackup",
+        name: "SysBackupRestore",
+        path: "/sys/backup",
+        component: "/sys/backup/index.vue",
+        meta: {
+          icon: "ion:archive-outline",
+          permission: "sys:settings:view",
+          auth: true,
+        },
+      },
+      {
         title: "certd.navigation.sysResources.localCa",
         name: "SysLocalCaManager",
         path: "/sys/local-ca",

@@ -182,6 +182,7 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     encryption = "password";
   }
   const dbTmpFilename = config.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
+  const databaseFilename = config.type === "sqlite" ? path.basename(config.database) : `${String(config.database).replaceAll(/[^A-Za-z0-9._-]/g, "_")}.sql`;
   const archiveBaseName = encryption === "none" ? backupBaseName : `${backupBaseName}-encrypt`;
   const archiveFilename = encryption === "key" ? `${archiveBaseName}.zip.enc` : `${archiveBaseName}.zip`;
   const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
@@ -213,7 +214,7 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   const withUpload = opts.withUpload !== false;
   const archive = await createBackupArchive({
     dumpPath: dbTmpPath,
-    dumpFilename: dbTmpFilename,
+    dumpFilename: databaseFilename,
     dbType: config.type,
     outputZipPath: rawArchivePath,
     uploadDir,

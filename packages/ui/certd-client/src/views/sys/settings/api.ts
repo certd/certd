@@ -50,7 +50,15 @@ export async function RegisterInviteList() {
   });
 }
 
-export async function RegisterInviteCreate(data: { expiresDays?: number; remark?: string }) {
+export async function RegisterInvitePage(data: any) {
+  return await request({
+    url: "/sys/register-invite/page",
+    method: "post",
+    data,
+  });
+}
+
+export async function RegisterInviteCreate(data: { expiresDays?: number; remark?: string; maxUses?: number; unlimited?: boolean }) {
   return await request({
     url: "/sys/register-invite/create",
     method: "post",

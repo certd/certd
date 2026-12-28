@@ -56,6 +56,7 @@ Certd 是可私有化部署的 SSL/TLS 证书自动化管理平台。核心模�
 - 后端用 Mocha + Node `assert/strict`；纯单测放 `src/**/*.test.ts`，尽量与被测文件相邻。`test:unit` 只跑这些文件，构建/打包排除 `*.test.ts`；各包 `test:unit` 显式设置 `NODE_ENV=unittest`。
 - mock ESM 静态 import（如 `@certd/plus-core` 的 `isPlus`、第三方包）优先用 `esmock(被测模块路径, { 依赖模块: { 导出: mock实现 } })`，不为测试添加 `isPlusFn` 等注入点。
 - 优先验证改动文件/包；跨包影响明显时才扩大构建范围。后端测试参考 `src/utils/random.test.ts`、`src/controller/basic/app-controller.test.ts`、`src/modules/pipeline/service/pipeline-service.test.ts`。
+- 不要打开浏览器验证，直接让用户验证
 
 ### 常用命令
 

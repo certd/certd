@@ -1,5 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import parser from "cron-parser";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { cache, logger } from "@certd/basic";
@@ -22,22 +25,51 @@ import {
   normalizeRetainDays,
   readBackupArchiveManifest,
   readBackupZipManifest,
+  resolveBackupZipLimits,
   restoreDatabaseFromBackup,
   runLocalDatabaseBackup,
   verifyBackupManifestSignature,
 } from "./backup/index.js";
 import type { BackupManifest } from "./backup/archive.js";
 
+export type DbBackupTaskStatus = "running" | "completed" | "failed";
+
+export type DbBackupTaskInfo = {
+  taskId: string;
+  name: string;
+  status: DbBackupTaskStatus;
+  mtime: string;
+  size: number;
+  filename?: string;
+  encryption?: "none" | "password" | "key";
+  error?: string;
+};
+
+const manualBackupTasks = new Map<string, DbBackupTaskInfo & { dir: string }>();
+const MAX_RETAINED_BACKUP_TASKS = 50;
+
+function pruneManualBackupTasks() {
+  const completedTasks = Array.from(manualBackupTasks.values())
+    .filter(task => task.status !== "running")
+    .sort((left, right) => Date.parse(left.mtime) - Date.parse(right.mtime));
+  while (completedTasks.length > MAX_RETAINED_BACKUP_TASKS) {
+    const task = completedTasks.shift();
+    if (task) {
+      manualBackupTasks.delete(task.taskId);
+    }
+  }
+}
+
 export class DbBackupSetting extends BaseSettings {
   static __key__ = "sys.db.backup";
   static __title__ = "数据库备份设置";
   backupDir = DEFAULT_BACKUP_DIR;
+  backupFilePrefix = DEFAULT_FILE_PREFIX;
+  backupWithUpload = true;
+  backupKey = "";
+  backupPasswordEncrypted = "";
+  backupPgDumpPath = "";
   scheduleCron = "";
-  scheduleFilePrefix = DEFAULT_FILE_PREFIX;
-  scheduleWithUpload = true;
-  scheduleBackupKey = "";
-  schedulePasswordEncrypted = "";
-  schedulePgDumpPath = "";
   scheduleRetainDays = 0;
   scheduleMaxBackupCount = 0;
 }
@@ -71,6 +103,8 @@ export type DbBackupRestoreRequest = {
 };
 
 export type DbBackupScheduleRequest = {
+  backupDir?: string;
+  encryption?: "none" | "password" | "key";
   cron?: string;
   filePrefix?: string;
   withUpload?: boolean;
@@ -299,6 +333,8 @@ export class DbBackupSettingService {
 
   async listFiles(req: { dir?: string } = {}) {
     const backupDir = await this.resolveRequestBackupDir(req.dir);
+    const directoryTasks = Array.from(manualBackupTasks.values()).filter(task => task.dir === backupDir);
+    const activeTasks = directoryTasks.filter(task => task.status !== "completed");
     const listed = await listLocalBackupFiles({ backupDir });
     const localKeyId = (await this.signingService.loadExistingSigningKey())?.keyId;
     const trustedPublicKeys = await this.signingService.getTrustedPublicKeys();
@@ -308,21 +344,77 @@ export class DbBackupSettingService {
       const info = await this.inspectFileInfo(filePath, file.name, file.encryption, localKeyId, trustedPublicKeys);
       files.push({ ...file, source: info.signatureSource, backupSource: info.backupSource });
     }
-    return { ...listed, files };
+    const taskFiles = activeTasks
+      .filter(task => !files.some(file => file.name === task.filename))
+      .map(task => ({
+        name: task.name,
+        size: task.size,
+        mtime: task.mtime,
+        encryption: "none" as const,
+        filenameModified: false,
+        source: undefined,
+        backupSource: "manual" as const,
+        taskId: task.taskId,
+        status: task.status === "failed" ? ("failed" as const) : ("running" as const),
+        error: task.error,
+      }));
+    const completedTasks = new Map(directoryTasks.filter(task => task.status === "completed").map(task => [task.filename, task.taskId]));
+    const listedFiles = files.map(file => ({ ...file, taskId: completedTasks.get(file.name), status: "completed" as const }));
+    const allFiles = [...listedFiles, ...taskFiles].sort((left, right) => Date.parse(right.mtime) - Date.parse(left.mtime));
+    return { ...listed, files: allFiles };
+  }
+
+  async startBackup(req: DbBackupRunRequest = {}) {
+    const dir = await this.resolveRequestBackupDir(req.dir);
+    const taskId = crypto.randomUUID();
+    const task: DbBackupTaskInfo = {
+      taskId,
+      name: `manual-backup-${taskId}`,
+      status: "running",
+      mtime: new Date().toISOString(),
+      size: 0,
+    };
+    const trackedTask = { ...task, dir };
+    manualBackupTasks.set(taskId, trackedTask);
+    pruneManualBackupTasks();
+
+    const backupRequest = { ...req, dir };
+    void this.runBackup(backupRequest)
+      .then(result => {
+        trackedTask.name = result.filename;
+        trackedTask.filename = result.filename;
+        trackedTask.size = result.size;
+        trackedTask.encryption = result.encryption;
+        trackedTask.status = "completed";
+        trackedTask.mtime = new Date().toISOString();
+        pruneManualBackupTasks();
+      })
+      .catch(error => {
+        trackedTask.status = "failed";
+        trackedTask.error = "数据库备份失败，请查看服务日志";
+        trackedTask.mtime = new Date().toISOString();
+        logger.error(`[db-backup] 手动数据库备份失败 taskId=${taskId}:`, error);
+        pruneManualBackupTasks();
+      });
+
+    return task;
   }
 
   async runBackup(req: DbBackupRunRequest) {
     const config = this.getDbBackupConfig();
     const backupDir = await this.resolveRequestBackupDir(req.dir);
+    const setting = await this.getDbBackupSetting();
+    const backupKey = req.backupKey === undefined ? setting.backupKey || "" : String(req.backupKey || "").trim();
+    const backupPassword = req.backupPassword === undefined && !backupKey ? await this.resolveBackupPassword(setting) : req.backupPassword;
     return await runLocalDatabaseBackup({
       config,
       backupDir,
-      filePrefix: req.filePrefix,
-      withUpload: req.withUpload,
-      backupPassword: req.backupPassword,
-      backupKey: req.backupKey,
+      filePrefix: req.filePrefix ?? setting.backupFilePrefix,
+      withUpload: req.withUpload ?? setting.backupWithUpload,
+      backupPassword: backupPassword || undefined,
+      backupKey: backupKey || undefined,
       retainDays: 0,
-      pgDumpPath: req.pgDumpPath,
+      pgDumpPath: req.pgDumpPath ?? setting.backupPgDumpPath,
       allowMysqlEngineCheckFailure: false,
       backupSource: "manual",
       signManifest: manifest => this.signingService.signManifest(manifest),
@@ -344,6 +436,91 @@ export class DbBackupSettingService {
       filename: file.filename,
       filePath: file.filePath,
     };
+  }
+
+  async getBackupFileForDownload(req: { dir?: string; filename: string }) {
+    const file = await this.getBackupFileIdentity(req);
+    const listed = await listLocalBackupFiles({ backupDir: file.dir });
+    if (!listed.files.some(item => item.name === file.filename)) {
+      throw new Error("备份文件不存在或不是可下载的备份文件");
+    }
+    return file;
+  }
+
+  async importBackupFile(req: { filename: string; source: NodeJS.ReadableStream }) {
+    const filename = String(req.filename || "").trim();
+    const isEncryptedFile = filename.toLowerCase().endsWith(".zip.enc");
+    const isZipFile = filename.toLowerCase().endsWith(".zip");
+    if (
+      !filename ||
+      filename === "." ||
+      filename === ".." ||
+      path.basename(filename) !== filename ||
+      filename.includes("\\") ||
+      /[<>:"|?*]/.test(filename) ||
+      /[. ]$/.test(filename) ||
+      /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(filename) ||
+      /[\x00-\x1f\x7f]/.test(filename) ||
+      (!isZipFile && !isEncryptedFile)
+    ) {
+      throw new Error("备份文件名不合法，仅支持ZIP备份文件");
+    }
+
+    const backupDir = await this.resolveConfiguredBackupDir();
+    await fs.promises.mkdir(backupDir, { recursive: true });
+    const resolvedBackupDir = await fs.promises.realpath(backupDir);
+    await this.validateBackupDir(resolvedBackupDir);
+    const backupPath = path.join(resolvedBackupDir, filename);
+    const tempPath = path.join(resolvedBackupDir, `.import-${crypto.randomBytes(12).toString("hex")}.part`);
+    const maxBytes = resolveBackupZipLimits().maxArchiveBytes + 1024 * 1024;
+    let receivedBytes = 0;
+    const sizeLimit = new Transform({
+      transform(chunk: Buffer, encoding, callback) {
+        receivedBytes += chunk.length;
+        if (receivedBytes > maxBytes) {
+          callback(new Error("上传的备份文件超过大小限制"));
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+
+    try {
+      await pipeline(req.source, sizeLimit, fs.createWriteStream(tempPath, { flags: "wx", mode: 0o600 }));
+      if (receivedBytes === 0) {
+        throw new Error("上传的备份文件为空");
+      }
+      const encryption = await detectBackupEncryption(tempPath);
+      if ((isEncryptedFile && encryption !== "key") || (isZipFile && encryption === "key")) {
+        throw new Error("备份文件扩展名与加密格式不匹配");
+      }
+      await assertBackupArchiveEntry(tempPath);
+      try {
+        await fs.promises.link(tempPath, backupPath);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+          throw new Error(`备份文件已存在：${filename}`);
+        }
+        if (["EPERM", "ENOSYS", "EXDEV", "EACCES"].includes(String((e as NodeJS.ErrnoException).code || ""))) {
+          try {
+            await fs.promises.copyFile(tempPath, backupPath, fs.constants.COPYFILE_EXCL);
+          } catch (copyError) {
+            if ((copyError as NodeJS.ErrnoException).code === "EEXIST") {
+              throw new Error(`备份文件已存在：${filename}`);
+            }
+            await fs.promises.rm(backupPath, { force: true }).catch(() => undefined);
+            throw copyError;
+          }
+        } else {
+          throw e;
+        }
+      }
+    } finally {
+      await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+    }
+
+    logger.info(`[db-backup] 已导入数据库备份文件：${backupPath}`);
+    return { dir: backupDir, filename };
   }
 
   async previewBackup(req: DbBackupPreviewRequest) {
@@ -592,39 +769,48 @@ export class DbBackupSettingService {
     return count;
   }
 
-  private async resolveSchedulePassword(setting: DbBackupSetting) {
-    if (!setting.schedulePasswordEncrypted) {
+  private async resolveBackupPassword(setting: DbBackupSetting) {
+    if (!setting.backupPasswordEncrypted) {
       return "";
     }
     try {
       await this.ensureEncryptorReady();
-      return this.encryptService.decrypt(setting.schedulePasswordEncrypted);
+      return this.encryptService.decrypt(setting.backupPasswordEncrypted);
     } catch (e) {
-      logger.error("[db-backup] 定时备份密码解密失败（BACKUP_SCHEDULE_PASSWORD_DECRYPT_FAILED），请检查系统加密密钥是否变化并重新设置定时备份ZIP密码");
-      throw new Error("定时备份密码无法解密，请检查系统加密密钥是否变化，并在系统设置-备份与恢复中重新设置定时备份ZIP密码");
+      logger.error("[db-backup] 备份密码解密失败（BACKUP_PASSWORD_DECRYPT_FAILED），请检查系统加密密钥是否变化并重新设置ZIP密码");
+      throw new Error("备份密码无法解密，请检查系统加密密钥是否变化，并在系统设置-备份与恢复中重新设置ZIP密码");
     }
   }
 
   async getBackupSchedule() {
     const setting = await this.getDbBackupSetting();
-    const backupKey = setting.scheduleBackupKey || "";
+    const backupKey = setting.backupKey || "";
+    const backupDir = await this.getBackupDir();
+    let encryption: NonNullable<DbBackupScheduleRequest["encryption"]> = "none";
+    if (backupKey) {
+      encryption = "key";
+    } else if (setting.backupPasswordEncrypted) {
+      encryption = "password";
+    }
     let backupPasswordInvalid = false;
-    // RSA 公钥优先于ZIP密码，配置公钥时不依赖旧密码是否可解密
-    if (!backupKey && setting.schedulePasswordEncrypted) {
+    if (encryption === "password") {
       try {
-        await this.resolveSchedulePassword(setting);
+        await this.resolveBackupPassword(setting);
       } catch (e) {
         backupPasswordInvalid = true;
       }
     }
     return {
+      backupDir: backupDir.dir,
+      resolvedDir: backupDir.resolvedDir,
       cron: setting.scheduleCron || "",
-      filePrefix: setting.scheduleFilePrefix || DEFAULT_FILE_PREFIX,
-      withUpload: setting.scheduleWithUpload !== false,
+      filePrefix: setting.backupFilePrefix || DEFAULT_FILE_PREFIX,
+      withUpload: setting.backupWithUpload !== false,
+      encryption,
       backupKey,
-      hasBackupPassword: Boolean(setting.schedulePasswordEncrypted),
+      hasBackupPassword: Boolean(setting.backupPasswordEncrypted),
       backupPasswordInvalid,
-      pgDumpPath: setting.schedulePgDumpPath || "",
+      pgDumpPath: setting.backupPgDumpPath || "",
       retainDays: Number(setting.scheduleRetainDays || 0),
       maxBackupCount: Number(setting.scheduleMaxBackupCount || 0),
     };
@@ -632,29 +818,49 @@ export class DbBackupSettingService {
 
   async saveBackupSchedule(req: DbBackupScheduleRequest) {
     const setting = await this.getDbBackupSetting();
+    const backupDir = String(req.backupDir ?? setting.backupDir ?? DEFAULT_BACKUP_DIR).trim() || DEFAULT_BACKUP_DIR;
+    await this.validateBackupDir(backupDir);
     const cron = this.normalizeScheduleCron(req.cron);
     const filePrefix = normalizeBackupFilePrefix(req.filePrefix);
     const pgDumpPath = String(req.pgDumpPath || "").trim();
     const retainDays = normalizeRetainDays(req.retainDays);
     const maxBackupCount = this.normalizeScheduleMaxBackupCount(req.maxBackupCount);
-    const backupKey = req.backupKey === undefined ? setting.scheduleBackupKey || "" : String(req.backupKey || "").trim();
-    if (backupKey) {
-      loadBackupPublicKey(backupKey);
+    const encryption = req.encryption;
+    if (encryption !== undefined && encryption !== "none" && encryption !== "password" && encryption !== "key") {
+      throw new Error("备份加密方式无效");
     }
-    let schedulePasswordEncrypted = setting.schedulePasswordEncrypted;
+    let backupKey = "";
+    if (encryption === undefined || encryption === "key") {
+      backupKey = req.backupKey === undefined ? setting.backupKey || "" : String(req.backupKey || "").trim();
+      if (backupKey) {
+        loadBackupPublicKey(backupKey);
+      } else if (encryption === "key") {
+        throw new Error("请输入备份加密 RSA 公钥");
+      }
+    }
+    let backupPasswordEncrypted = setting.backupPasswordEncrypted;
     const newPassword = String(req.backupPassword || "");
-    if (req.clearBackupPassword === true) {
-      schedulePasswordEncrypted = "";
+    if (encryption === "none" || encryption === "key" || req.clearBackupPassword === true) {
+      backupPasswordEncrypted = "";
     } else if (newPassword) {
       await this.ensureEncryptorReady();
-      schedulePasswordEncrypted = this.encryptService.encrypt(newPassword);
+      backupPasswordEncrypted = this.encryptService.encrypt(newPassword);
     }
+    if (encryption === "password") {
+      if (!backupPasswordEncrypted) {
+        throw new Error("请输入备份 ZIP 密码");
+      }
+      if (!newPassword) {
+        await this.resolveBackupPassword(setting);
+      }
+    }
+    setting.backupDir = backupDir;
+    setting.backupFilePrefix = filePrefix;
+    setting.backupWithUpload = req.withUpload !== false;
+    setting.backupKey = backupKey;
+    setting.backupPasswordEncrypted = backupPasswordEncrypted;
+    setting.backupPgDumpPath = pgDumpPath;
     setting.scheduleCron = cron;
-    setting.scheduleFilePrefix = filePrefix;
-    setting.scheduleWithUpload = req.withUpload !== false;
-    setting.scheduleBackupKey = backupKey;
-    setting.schedulePasswordEncrypted = schedulePasswordEncrypted;
-    setting.schedulePgDumpPath = pgDumpPath;
     setting.scheduleRetainDays = retainDays;
     setting.scheduleMaxBackupCount = maxBackupCount;
     if (this.sysSettingsService) {
@@ -694,7 +900,7 @@ export class DbBackupSettingService {
     if (maxBackupCount <= 0) {
       return;
     }
-    const token = `${filePrefix}_pipeline_`;
+    const token = `${filePrefix}_timer_`;
     const entries = await fs.promises.readdir(backupDir, { withFileTypes: true });
     const candidates: Array<{ file: string; filePath: string; mtimeMs: number }> = [];
     for (const entry of entries) {
@@ -729,22 +935,22 @@ export class DbBackupSettingService {
     const setting = await this.getDbBackupSetting();
     const config = this.getDbBackupConfig();
     const backupDir = await this.resolveConfiguredBackupDir();
-    const filePrefix = normalizeBackupFilePrefix(setting.scheduleFilePrefix);
+    const filePrefix = normalizeBackupFilePrefix(setting.backupFilePrefix);
     const retainDays = normalizeRetainDays(setting.scheduleRetainDays);
     const maxBackupCount = this.normalizeScheduleMaxBackupCount(setting.scheduleMaxBackupCount);
-    const backupKey = setting.scheduleBackupKey || "";
-    const backupPassword = backupKey ? "" : await this.resolveSchedulePassword(setting);
+    const backupKey = setting.backupKey || "";
+    const backupPassword = backupKey ? "" : await this.resolveBackupPassword(setting);
     const result = await runLocalDatabaseBackup({
       config,
       backupDir,
       filePrefix,
-      withUpload: setting.scheduleWithUpload !== false,
+      withUpload: setting.backupWithUpload !== false,
       backupPassword: backupPassword || undefined,
       backupKey: backupKey || undefined,
       retainDays,
-      pgDumpPath: setting.schedulePgDumpPath || undefined,
+      pgDumpPath: setting.backupPgDumpPath || undefined,
       allowMysqlEngineCheckFailure: false,
-      backupSource: "pipeline",
+      backupSource: "timer",
       signManifest: manifest => this.signingService.signManifest(manifest),
       logger,
     });

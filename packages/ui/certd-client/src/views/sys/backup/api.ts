@@ -11,7 +11,10 @@ export type DbBackupFileItem = {
   encryption?: DbBackupEncryption;
   filenameModified?: boolean;
   source?: "local" | "trusted" | "unknown" | "encrypted";
-  backupSource?: "pipeline" | "manual" | null;
+  backupSource?: "timer" | "manual" | "prerestore" | null;
+  taskId?: string;
+  status?: "running" | "completed" | "failed";
+  error?: string;
 };
 
 export type DbBackupListResult = {
@@ -28,11 +31,6 @@ export type DbBackupRunOptions = {
   backupPassword?: string;
   backupKey?: string;
   pgDumpPath?: string;
-};
-
-export type DbBackupDirResult = {
-  dir: string;
-  resolvedDir: string;
 };
 
 export type DbBackupInfo = {
@@ -88,14 +86,15 @@ export type DbBackupRestoreResult = {
   message?: string;
 };
 
-export type DbBackupRunResult = {
-  filename: string;
-  path: string;
+export type DbBackupTask = {
+  taskId: string;
+  name: string;
+  status: "running" | "completed" | "failed";
+  mtime: string;
   size: number;
-  sha256: string;
+  filename?: string;
   encryption?: "none" | "password" | "key";
-  createdAt: string;
-  summary?: any;
+  error?: string;
 };
 
 export type DbBackupSignatureState = {
@@ -142,10 +141,15 @@ export type DbBackupSigningKeysResult = {
   imported: DbBackupSigningKeyInfo[];
 };
 
+export type DbBackupEncryption = "none" | "password" | "key";
+
 export type DbBackupSchedule = {
+  backupDir: string;
+  resolvedDir: string;
   cron: string;
   filePrefix: string;
   withUpload: boolean;
+  encryption: DbBackupEncryption;
   backupKey: string;
   hasBackupPassword: boolean;
   backupPasswordInvalid?: boolean;
@@ -155,25 +159,18 @@ export type DbBackupSchedule = {
 };
 
 export type DbBackupScheduleSaveRequest = {
+  backupDir: string;
   cron: string;
   filePrefix: string;
   withUpload: boolean;
+  encryption: DbBackupEncryption;
   backupPassword?: string;
-  clearBackupPassword?: boolean;
   backupKey?: string;
   pgDumpPath?: string;
   retainDays: number;
   maxBackupCount: number;
   verifyToken: string;
 };
-
-export async function GetDbBackupDir(): Promise<DbBackupDirResult> {
-  return await request({ url: `${apiPrefix}/dir/get`, method: "post", data: {}, showErrorNotify: false });
-}
-
-export async function SaveDbBackupDir(data: { dir: string; verifyToken: string }): Promise<DbBackupDirResult> {
-  return await request({ url: `${apiPrefix}/dir/save`, method: "post", data, showErrorNotify: false });
-}
 
 export async function GetDbBackupInfo(): Promise<DbBackupInfo> {
   return await request({ url: `${apiPrefix}/info`, method: "post", data: {}, showErrorNotify: false });
@@ -183,12 +180,37 @@ export async function ListDbBackupFiles(dir: string): Promise<DbBackupListResult
   return await request({ url: `${apiPrefix}/list`, method: "post", data: { dir }, showErrorNotify: false });
 }
 
-export async function RunDbBackup(data: DbBackupRunOptions): Promise<DbBackupRunResult> {
+export async function DownloadDbBackupFile(data: { dir?: string; filename: string }): Promise<{ data: Blob }> {
+  return await request({
+    url: `${apiPrefix}/download`,
+    method: "get",
+    params: data,
+    responseType: "blob",
+    timeout: 30 * 60 * 1000,
+    showErrorNotify: false,
+  });
+}
+
+export async function ImportDbBackupFile(file: File, verifyToken: string): Promise<{ dir: string; filename: string }> {
+  return await request({
+    url: `${apiPrefix}/import`,
+    method: "post",
+    params: { filename: file.name },
+    data: file,
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "x-verify-token": verifyToken,
+    },
+    timeout: 30 * 60 * 1000,
+    showErrorNotify: false,
+  });
+}
+
+export async function RunDbBackup(data: DbBackupRunOptions): Promise<DbBackupTask> {
   return await request({
     url: `${apiPrefix}/run`,
     method: "post",
     data,
-    timeout: 30 * 60 * 1000,
     showErrorNotify: false,
   });
 }

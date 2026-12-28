@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
-import { Provide, Scope, ScopeEnum } from "@midwayjs/core";
+import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
-import { EntityManager, IsNull, MoreThan, Repository } from "typeorm";
-import { BaseService } from "@certd/lib-server";
+import { EntityManager, MoreThan, Repository } from "typeorm";
+import { BaseService, EncryptService } from "@certd/lib-server";
 import { RegisterInviteEntity } from "../entity/register-invite.js";
 
 export type RegisterMode = "closed" | "invite" | "open";
@@ -21,6 +21,7 @@ export function resolveRegisterMode(pub: { registerMode?: string; registerEnable
 
 const DEFAULT_EXPIRES_DAYS = 3;
 const MAX_EXPIRES_DAYS = 30;
+const MAX_USES = 1000000;
 const DAY_MS = 86400000;
 
 @Provide()
@@ -28,6 +29,9 @@ const DAY_MS = 86400000;
 export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
   @InjectEntityModel(RegisterInviteEntity)
   repository: Repository<RegisterInviteEntity>;
+
+  @Inject()
+  encryptService: EncryptService;
 
   //@ts-ignore
   getRepository() {
@@ -81,17 +85,63 @@ export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
     return Math.min(MAX_EXPIRES_DAYS, Math.max(1, Math.floor(n)));
   }
 
-  /** 生成邀请：明文 token 仅在此处返回一次，数据库只保存哈希。 */
-  async create(req: { createdBy: number; expiresDays?: number; remark?: string }) {
+  private normalizeMaxUses(input?: number, unlimited?: boolean) {
+    if (unlimited) {
+      return 0;
+    }
+    const n = Number(input);
+    if (!Number.isFinite(n) || n <= 0) {
+      return 1;
+    }
+    return Math.min(MAX_USES, Math.floor(n));
+  }
+
+  private getUseCount(item: Pick<RegisterInviteEntity, "useCount" | "usedTime" | "maxUses">) {
+    if (item.maxUses == null) {
+      return item.usedTime != null ? 1 : 0;
+    }
+    return Math.max(0, Number(item.useCount || 0));
+  }
+
+  private isUsable(item: Pick<RegisterInviteEntity, "useCount" | "usedTime" | "maxUses" | "disabled" | "expiresTime">) {
+    if (item.disabled || Number(item.expiresTime) <= Date.now()) {
+      return false;
+    }
+    const count = this.getUseCount(item);
+    const maxUses = item.maxUses == null ? null : Number(item.maxUses);
+    return maxUses == null ? item.usedTime == null : maxUses === 0 || count < maxUses;
+  }
+
+  private buildInviteLink(token: string) {
+    return `/#/register?inviteToken=${encodeURIComponent(token)}`;
+  }
+
+  private async ensureEncryptor() {
+    if (!this.encryptService) {
+      return false;
+    }
+    if (!this.encryptService.encryptor) {
+      await this.encryptService.doInit();
+    }
+    return !!this.encryptService.encryptor;
+  }
+
+  /** 生成邀请。token 哈希用于校验，加密值用于新链接在首次使用前复制。 */
+  async create(req: { createdBy: number; expiresDays?: number; remark?: string; maxUses?: number; unlimited?: boolean }) {
+    const canEncrypt = await this.ensureEncryptor();
     const days = this.normalizeDays(req.expiresDays);
+    const maxUses = this.normalizeMaxUses(req.maxUses, req.unlimited);
     const token = crypto.randomBytes(32).toString("base64url");
     const entity = this.repository.create({
       tokenHash: this.hashToken(token),
+      tokenEncrypted: canEncrypt ? this.encryptService.encrypt(token) : null,
       createdBy: req.createdBy,
       expiresTime: Date.now() + days * DAY_MS,
       usedTime: null,
       usedUserId: null,
       usedUserName: null,
+      maxUses,
+      useCount: 0,
       disabled: false,
       disabledTime: null,
       remark: req.remark || "",
@@ -102,6 +152,7 @@ export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
       token,
       expiresTime: Number(saved.expiresTime),
       expiresDays: days,
+      maxUses,
     };
   }
 
@@ -114,17 +165,16 @@ export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
     const bean = await this.repository.findOne({
       where: {
         tokenHash: this.hashToken(text),
-        usedTime: IsNull(),
         disabled: false,
         expiresTime: MoreThan(Date.now()),
       },
     });
-    return bean ?? null;
+    return bean && this.isUsable(bean) ? bean : null;
   }
 
   /**
-   * 在注册事务内原子消费：条件 UPDATE 只有一次能成功，避免并发注册绕过一次性限制。
-   * 返回 false 表示不存在/已过期/已被消费。
+   * 在注册事务内原子消费：条件 UPDATE 只有允许的次数能成功，避免并发注册绕过使用次数限制。
+   * 返回 false 表示不存在、已过期、已禁用或已达到次数限制。
    */
   async consume(req: { token: string; usedUserId: number; usedUserName: string; manager?: EntityManager }) {
     const tokenHash = this.hashToken(req.token);
@@ -132,32 +182,43 @@ export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
     const result = await repository
       .createQueryBuilder()
       .update()
-      .set({ usedTime: Date.now(), usedUserId: req.usedUserId, usedUserName: req.usedUserName })
+      .set({
+        usedTime: Date.now(),
+        usedUserId: req.usedUserId,
+        usedUserName: req.usedUserName,
+        useCount: () => "COALESCE(use_count, 0) + 1",
+      })
       .where("token_hash = :tokenHash", { tokenHash })
-      .andWhere("used_time IS NULL")
       .andWhere("disabled = :disabled", { disabled: false })
       .andWhere("expires_time > :now", { now: Date.now() })
+      .andWhere("((max_uses IS NULL AND used_time IS NULL AND COALESCE(use_count, 0) = 0) OR max_uses = 0 OR COALESCE(use_count, 0) < max_uses)")
       .execute();
     return (result.affected || 0) > 0;
   }
 
-  /** 禁用未使用且未过期的邀请链接：条件 UPDATE 原子生效，禁用后立即无法用于注册。 */
+  /** 禁用仍可使用且未过期的邀请链接：条件 UPDATE 原子生效，禁用后立即无法用于注册。 */
   async disable(id: number) {
     const result = await this.repository
       .createQueryBuilder()
       .update()
       .set({ disabled: true, disabledTime: Date.now() })
       .where("id = :id", { id })
-      .andWhere("used_time IS NULL")
       .andWhere("disabled = :disabled", { disabled: false })
       .andWhere("expires_time > :now", { now: Date.now() })
+      .andWhere("((max_uses IS NULL AND used_time IS NULL) OR max_uses = 0 OR COALESCE(use_count, 0) < max_uses)")
       .execute();
     return (result.affected || 0) > 0;
   }
 
   /** 失效所有未使用的邀请链接（切换到开放注册时调用）：批量禁用，立即失效并从列表隐藏。 */
   async invalidateUnused() {
-    const result = await this.repository.createQueryBuilder().update().set({ disabled: true, disabledTime: Date.now() }).where("used_time IS NULL").andWhere("disabled = :disabled", { disabled: false }).execute();
+    const result = await this.repository
+      .createQueryBuilder()
+      .update()
+      .set({ disabled: true, disabledTime: Date.now() })
+      .where("((max_uses IS NULL AND used_time IS NULL) OR max_uses = 0 OR COALESCE(use_count, 0) < max_uses)")
+      .andWhere("disabled = :disabled", { disabled: false })
+      .execute();
     return result.affected || 0;
   }
 
@@ -187,8 +248,9 @@ export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
     return (result.affected || 0) > 0;
   }
 
-  /** 管理列表：隐藏“已过期且未使用”的链接；已使用保留用于审计（含注册用户）。 */
+  /** 管理列表：隐藏“已过期且未使用”的链接；已使用保留用于审计（含最近注册用户）。 */
   async listInvites() {
+    const canDecrypt = await this.ensureEncryptor();
     const now = Date.now();
     const rows = await this.repository.find({ order: { createTime: "DESC" } });
     return rows
@@ -200,8 +262,11 @@ export class RegisterInviteService extends BaseService<RegisterInviteEntity> {
         usedTime: item.usedTime != null ? Number(item.usedTime) : null,
         usedUserId: item.usedUserId ?? null,
         usedUserName: item.usedUserName || null,
-        status: item.usedTime != null ? "used" : "active",
+        maxUses: item.maxUses == null ? 1 : Number(item.maxUses),
+        useCount: this.getUseCount(item),
+        status: this.getUseCount(item) > 0 ? "used" : "active",
         remark: item.remark || "",
+        inviteLink: this.isUsable(item) && item.tokenEncrypted && canDecrypt ? this.buildInviteLink(this.encryptService.decrypt(item.tokenEncrypted)) : null,
       }));
   }
 }

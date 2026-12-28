@@ -68,21 +68,8 @@
       <template v-if="formState.public.registerMode === 'invite'">
         <a-form-item :label="t('certd.sys.settings.inviteLinks')">
           <div class="invite-block">
-            <a-button type="primary" @click="openInviteModal">{{ t("certd.sys.settings.inviteGenerate") }}</a-button>
+            <router-link to="/sys/register-invite">{{ t("certd.sys.settings.inviteManageLink") }}</router-link>
             <div class="helper">{{ t("certd.sys.settings.inviteLinksHelper") }}</div>
-            <a-table class="mt-3" size="small" row-key="id" :columns="inviteColumns" :data-source="invites" :pagination="false">
-              <template #bodyCell="{ column, record }">
-                <template v-if="column.key === 'createTime'">{{ formatDate(record.createTime) }}</template>
-                <template v-else-if="column.key === 'expiresTime'">{{ formatTime(record.expiresTime) }}</template>
-                <template v-else-if="column.key === 'status'">
-                  {{ record.status === "used" ? t("certd.sys.settings.inviteStatusUsed") : t("certd.sys.settings.inviteStatusActive") }}
-                </template>
-                <template v-else-if="column.key === 'action'">
-                  <a-button type="link" size="small" @click="openRemark(record)">{{ t("certd.sys.settings.inviteEditRemark") }}</a-button>
-                  <a-button type="link" size="small" danger @click="disableInvite(record)">{{ t("certd.sys.settings.inviteDisable") }}</a-button>
-                </template>
-              </template>
-            </a-table>
           </div>
         </a-form-item>
       </template>
@@ -90,40 +77,11 @@
         <a-button :loading="saveLoading" type="primary" html-type="submit">{{ t("certd.sys.settings.saveButton") }}</a-button>
       </a-form-item>
     </a-form>
-    <a-modal
-      v-model:open="inviteModalOpen"
-      :title="t('certd.sys.settings.inviteGenerate')"
-      :confirm-loading="inviteCreating"
-      :ok-text="createdLink ? t('certd.common.copy') : t('certd.common.confirm')"
-      :cancel-text="t('certd.common.cancel')"
-      :cancel-button-props="createdLink ? { style: { display: 'none' } } : {}"
-      @ok="onInviteModalOk"
-    >
-      <a-form layout="vertical">
-        <a-form-item :label="t('certd.sys.settings.inviteExpiresDays')">
-          <a-input-number v-model:value="inviteDays" :min="1" :max="30" class="invite-days" />
-        </a-form-item>
-        <a-form-item :label="t('certd.sys.settings.inviteRemark')">
-          <a-input v-model:value="inviteRemark" />
-        </a-form-item>
-      </a-form>
-      <div v-if="createdLink" class="created-link mt-3">
-        <a-input :value="createdLink" readonly />
-        <div class="helper warning">{{ t("certd.sys.settings.inviteLinkOnce") }}</div>
-      </div>
-    </a-modal>
-    <a-modal v-model:open="remarkModalOpen" :title="t('certd.sys.settings.inviteEditRemark')" :confirm-loading="remarkSaving" :ok-text="t('certd.common.confirm')" :cancel-text="t('certd.common.cancel')" @ok="saveRemark">
-      <a-form layout="vertical">
-        <a-form-item :label="t('certd.sys.settings.inviteRemark')">
-          <a-input v-model:value="remarkEditingValue" :maxlength="255" />
-        </a-form-item>
-      </a-form>
-    </a-modal>
   </div>
 </template>
 
 <script setup lang="tsx">
-import { Modal, notification } from "ant-design-vue";
+import { notification } from "ant-design-vue";
 import { merge } from "lodash-es";
 import { computed, reactive, ref, Ref } from "vue";
 import { useSettingStore } from "/@/store/settings";
@@ -137,128 +95,6 @@ const registerModeOptions = computed(() => [
   { label: t("certd.sys.settings.registerModeInvite"), value: "invite" },
   { label: t("certd.sys.settings.registerModeOpen"), value: "open" },
 ]);
-
-const invites = ref<any[]>([]);
-const inviteModalOpen = ref(false);
-const inviteCreating = ref(false);
-const inviteDays = ref(3);
-const inviteRemark = ref("");
-const createdLink = ref("");
-
-function formatTime(value: any) {
-  if (value == null || value === "") {
-    return "";
-  }
-  return new Date(Number(value)).toLocaleString();
-}
-
-function formatDate(value: any) {
-  if (!value) {
-    return "";
-  }
-  return new Date(value).toLocaleString();
-}
-
-const remarkModalOpen = ref(false);
-const remarkSaving = ref(false);
-const remarkEditingId = ref<number | null>(null);
-const remarkEditingValue = ref("");
-
-function openRemark(record: any) {
-  remarkEditingId.value = record.id;
-  remarkEditingValue.value = record.remark || "";
-  remarkModalOpen.value = true;
-}
-
-async function saveRemark() {
-  if (remarkEditingId.value == null) {
-    return;
-  }
-  remarkSaving.value = true;
-  try {
-    await api.RegisterInviteUpdateRemark({ id: remarkEditingId.value, remark: remarkEditingValue.value });
-    remarkModalOpen.value = false;
-    await loadInvites();
-    notification.success({ message: t("certd.sys.settings.inviteRemarkUpdated") });
-  } finally {
-    remarkSaving.value = false;
-  }
-}
-
-function disableInvite(record: any) {
-  Modal.confirm({
-    title: t("certd.sys.settings.inviteDisable"),
-    content: t("certd.sys.settings.inviteDisableConfirm"),
-    okText: t("certd.common.confirm"),
-    cancelText: t("certd.common.cancel"),
-    okButtonProps: { danger: true },
-    async onOk() {
-      await api.RegisterInviteDisable(record.id);
-      notification.success({ message: t("certd.sys.settings.inviteDisabled") });
-      await loadInvites();
-    },
-  });
-}
-
-const inviteColumns = computed(() => [
-  { title: t("certd.sys.settings.inviteCreateTime"), dataIndex: "createTime", key: "createTime" },
-  { title: t("certd.sys.settings.inviteExpiresTime"), dataIndex: "expiresTime", key: "expiresTime" },
-  { title: t("certd.sys.settings.inviteStatus"), dataIndex: "status", key: "status" },
-  { title: t("certd.sys.settings.inviteRemark"), dataIndex: "remark", key: "remark" },
-  { title: t("certd.sys.settings.inviteUsedUser"), dataIndex: "usedUserName", key: "usedUserName" },
-  { title: t("certd.sys.settings.inviteActions"), key: "action" },
-]);
-
-async function loadInvites() {
-  try {
-    invites.value = (await api.RegisterInviteList()) || [];
-  } catch {
-    invites.value = [];
-  }
-}
-
-function openInviteModal() {
-  inviteModalOpen.value = true;
-  inviteDays.value = 3;
-  inviteRemark.value = "";
-  createdLink.value = "";
-}
-
-async function createInvite() {
-  inviteCreating.value = true;
-  try {
-    // 生成邀请前先落库“受邀注册”，避免设置未保存导致链接与当前注册模式不一致
-    formState.public.registerMode = "invite";
-    await api.SysSettingsSave({ public: { ...formState.public, registerEnabled: false }, private: formState.private } as any);
-    await settingsStore.loadSysSettings();
-    const res: any = await api.RegisterInviteCreate({ expiresDays: inviteDays.value, remark: inviteRemark.value });
-    if (res?.token) {
-      const base = `${window.location.origin}${window.location.pathname}`;
-      createdLink.value = `${base}#/register?inviteToken=${encodeURIComponent(res.token)}`;
-    }
-    await loadInvites();
-    notification.success({ message: t("certd.sys.settings.inviteCreated") });
-  } finally {
-    inviteCreating.value = false;
-  }
-}
-
-async function onInviteModalOk() {
-  if (createdLink.value) {
-    await copyLink();
-    return;
-  }
-  await createInvite();
-}
-
-async function copyLink() {
-  try {
-    await navigator.clipboard.writeText(createdLink.value);
-    notification.success({ message: t("certd.common.copySuccess") });
-  } catch {
-    notification.error({ message: t("certd.common.copyFailed") });
-  }
-}
 
 defineOptions({
   name: "SettingRegister",
@@ -350,9 +186,6 @@ async function loadSysSettings() {
   merge(formState, data);
   // 兼容旧数据：无 registerMode 时按 registerEnabled 派生
   formState.public.registerMode = data?.public?.registerMode ?? (data?.public?.registerEnabled ? "open" : "closed");
-  if (formState.public.registerMode === "invite") {
-    await loadInvites();
-  }
   if (data?.private.sms?.type) {
     await loadTypeDefine(data.private.sms.type);
   }
@@ -378,9 +211,6 @@ const onFinish = async (form: any) => {
     }
     await api.SysSettingsSave(form);
     await settingsStore.loadSysSettings();
-    if (form?.public?.registerMode === "invite") {
-      await loadInvites();
-    }
     notification.success({
       message: t("certd.common.saveSuccess"),
     });
@@ -411,14 +241,6 @@ const loginTypeOptions = computed(() => [
   .invite-block {
     width: 100%;
   }
-  .invite-days {
-    width: 160px;
-  }
-  .created-link {
-    display: flex;
-    align-items: center;
-  }
-
   .register-warning {
     color: #fa8c16;
   }

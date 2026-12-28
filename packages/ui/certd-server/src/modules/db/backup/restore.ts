@@ -25,6 +25,7 @@ import {
   decryptBackupFile,
   detectBackupEncryption,
   extractBackupZipEntryToFile,
+  listBackupZipEntries,
   verifyBackupZip,
   type BackupEncryption,
   type BackupManifest,
@@ -1403,7 +1404,7 @@ export async function restoreDatabaseFromBackup(opts: {
     if (!manifestFile) {
       throw new Error("备份清单中缺少数据库导出文件信息");
     }
-    const uploadEntries = opened.manifest.files.filter(file => isUploadEntryName(file.name));
+    const uploadEntries = (await listBackupZipEntries(opened.zipPath, { limits: opts.zipLimits })).filter(file => isUploadEntryName(file.name));
     const dumpBytes = Math.max(0, Number(manifestFile.size || 0));
     const uploadBytes = uploadEntries.reduce((sum, file) => sum + Math.max(0, Number(file.size || 0)), 0);
     const restoreDataDir = path.resolve(opts.dataDir || path.resolve("data"));
@@ -1451,8 +1452,8 @@ export async function restoreDatabaseFromBackup(opts: {
         limits: opts.zipLimits,
         timeoutMs: remainingTimeoutMs(),
       });
-      if (extractedUpload.size !== uploadEntry.size || extractedUpload.sha256 !== uploadEntry.sha256) {
-        throw new Error(`上传文件校验失败，备份包可能已损坏或被篡改：${uploadEntry.name}`);
+      if (extractedUpload.size !== uploadEntry.size) {
+        throw new Error(`上传文件大小校验失败：${uploadEntry.name}`);
       }
       extractedUploads.push({ tempPath: uploadTempPath, folderName, relativePath });
     }

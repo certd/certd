@@ -30,7 +30,7 @@ export function formatTime(value: any) {
 }
 
 export function getBackupSourceColor(source?: string | null) {
-  if (source === "pipeline") {
+  if (source === "timer") {
     return "blue";
   }
   if (source === "manual") {
@@ -43,8 +43,8 @@ export function getBackupSourceColor(source?: string | null) {
 }
 
 export function getBackupSourceLabel(t: TranslateFn, source?: string | null) {
-  if (source === "pipeline") {
-    return t("certd.sys.settings.dbBackup.sourcePipeline");
+  if (source === "timer") {
+    return t("certd.sys.settings.dbBackup.sourceTimer");
   }
   if (source === "manual") {
     return t("certd.sys.settings.dbBackup.sourceManual");

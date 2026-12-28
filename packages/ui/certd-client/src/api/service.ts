@@ -155,9 +155,11 @@ function createRequestFunction(service: any) {
       // @ts-ignore
       configDefault.headers.Authorization = token;
     }
+    const defaultHeaders = { ...configDefault.headers };
     Object.assign(configDefault, config);
     configDefault.params = configDefault.params ?? {};
     configDefault.headers = {
+      ...defaultHeaders,
       ...configDefault.headers,
       "Accept-Language": i18n.global.locale.value,
     };

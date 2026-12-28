@@ -88,7 +88,7 @@ export function useStepUp() {
         zIndex: 2000,
         body: () => <Alert type="warning" showIcon message={warning} class="mb-4" />,
         wrapper: {
-          width: 420,
+          width: 620,
           slots: {
             "form-body-bottom": () => <PasskeyVerifyButton loading={passkeyLoading.value} onClick={handlePasskey} />,
           },

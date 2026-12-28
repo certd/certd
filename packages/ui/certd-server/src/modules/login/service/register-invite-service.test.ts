@@ -47,6 +47,30 @@ describe("RegisterInviteService", () => {
     assert.ok(days.every(d => d > 0 && d <= 30.1));
   });
 
+  it("新邀请保存使用次数配置和可复制的加密token", async () => {
+    const service = createService();
+    const saved: any[] = [];
+    (service as any).encryptService = {
+      encryptor: {},
+      encrypt: (token: string) => `encrypted:${token}`,
+    };
+    (service as any).repository = {
+      create: (e: any) => e,
+      save: async (e: any) => {
+        saved.push(e);
+        return { ...e, id: 1 };
+      },
+    };
+    const result = await service.create({ createdBy: 7, maxUses: 5 });
+    assert.equal(saved[0].maxUses, 5);
+    assert.equal(saved[0].useCount, 0);
+    assert.equal(saved[0].tokenEncrypted, `encrypted:${result.token}`);
+
+    const unlimited = await service.create({ createdBy: 7, unlimited: true });
+    assert.equal(unlimited.maxUses, 0);
+    assert.equal(saved[1].maxUses, 0);
+  });
+
   it("findUsableByToken 按哈希查询，空token直接返回null", async () => {
     const service = createService();
     let captured: any;
@@ -100,6 +124,21 @@ describe("RegisterInviteService", () => {
     assert.equal(setValues.usedUserId, 9);
     assert.equal(setValues.usedUserName, "alice");
     assert.ok(setValues.usedTime > 0);
+    assert.equal(typeof setValues.useCount, "function");
+    assert.ok(conditions.some(c => /max_uses/.test(c)));
+  });
+
+  it("多次邀请在达到上限前仍可用，无限邀请不受次数限制", async () => {
+    const service = createService();
+    let row: any = { id: 1, disabled: false, expiresTime: Date.now() + 10000, maxUses: 2, useCount: 1, usedTime: Date.now() - 1000 };
+    (service as any).repository = {
+      findOne: async () => row,
+    };
+    assert.ok(await service.findUsableByToken("multi"));
+    row = { ...row, useCount: 2 };
+    assert.equal(await service.findUsableByToken("multi"), null);
+    row = { ...row, maxUses: 0 };
+    assert.ok(await service.findUsableByToken("multi"));
   });
 
   it("consume 在已被领取时返回false", async () => {
@@ -147,6 +186,28 @@ describe("RegisterInviteService", () => {
     assert.equal(list[0].status, "used");
     assert.equal(list[0].usedUserName, "bob");
     assert.equal(list[1].status, "active");
+  });
+
+  it("列表为达到次数上限前的邀请提供复制链接，并记录最近注册用户", async () => {
+    const service = createService();
+    (service as any).encryptService = {
+      encryptor: {},
+      decrypt: (value: string) => value.replace("encrypted:", ""),
+    };
+    const now = Date.now();
+    (service as any).repository = {
+      find: async () => [
+        { id: 1, expiresTime: now + 100000, maxUses: 0, useCount: 0, usedTime: null, tokenEncrypted: "encrypted:token-a", disabled: false },
+        { id: 2, expiresTime: now + 100000, maxUses: 3, useCount: 2, usedTime: now - 500, usedUserName: "last-user", tokenEncrypted: "encrypted:token-b", disabled: false },
+        { id: 3, expiresTime: now + 100000, maxUses: 3, useCount: 3, usedTime: now - 400, usedUserName: "last-user-at-limit", tokenEncrypted: "encrypted:token-c", disabled: false },
+      ],
+    };
+    const list = await service.listInvites();
+    assert.equal(list[0].inviteLink, "/#/register?inviteToken=token-a");
+    assert.equal(list[1].inviteLink, "/#/register?inviteToken=token-b");
+    assert.equal(list[1].useCount, 2);
+    assert.equal(list[1].usedUserName, "last-user");
+    assert.equal(list[2].inviteLink, null);
   });
 
   it("disable 使用条件UPDATE原子禁用未使用链接", async () => {

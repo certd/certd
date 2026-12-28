@@ -18,6 +18,7 @@ import {
   encryptBackupFile,
   extractBackupZipEntryToFile,
   inspectBackupZipEncryption,
+  listBackupZipEntries,
   loadBackupPrivateKey,
   loadBackupPublicKey,
   readBackupArchiveManifest,
@@ -146,6 +147,47 @@ describe("系统备份：纯ZIP归档与签名", () => {
           }),
         /缺少备份签名者/
       );
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("保留数据库原文件名和上传目录结构", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-archive-paths-"));
+    try {
+      const dumpPath = path.join(tempDir, "db.sqlite");
+      const uploadDir = path.join(tempDir, "upload");
+      const uploadFilePath = path.join(uploadDir, "nested", "file.txt");
+      const zipPath = path.join(tempDir, "backup.zip");
+      await fs.promises.mkdir(path.dirname(uploadFilePath), { recursive: true });
+      await fs.promises.writeFile(dumpPath, "sqlite-dump-content");
+      await fs.promises.writeFile(uploadFilePath, "upload-content");
+      const signingKey = createBackupSigningKey();
+
+      const archive = await createBackupArchive({
+        dumpPath,
+        dumpFilename: "db.sqlite",
+        dbType: "sqlite",
+        outputZipPath: zipPath,
+        uploadDir,
+        withUpload: true,
+        signingKey,
+        logger,
+      });
+
+      assert.deepEqual(
+        archive.manifest.files.map(file => file.name).sort(),
+        ["db.sqlite"]
+      );
+      const verifiedManifest = await verifyBackupZip(zipPath);
+      assert.deepEqual(verifiedManifest.files.map(file => file.name), ["db.sqlite"]);
+      assert.deepEqual(
+        (await listBackupZipEntries(zipPath)).map(file => file.name).sort(),
+        ["db.sqlite", "manifest.json", "upload/nested/file.txt"]
+      );
+      const extractedUploadPath = path.join(tempDir, "upload-extracted.txt");
+      await extractBackupZipEntryToFile(zipPath, "upload/nested/file.txt", extractedUploadPath);
+      assert.equal(await fs.promises.readFile(extractedUploadPath, "utf8"), "upload-content");
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

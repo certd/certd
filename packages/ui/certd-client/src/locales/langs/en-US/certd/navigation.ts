@@ -45,6 +45,8 @@ export default {
     sysRoot: "System Management",
     sysConsole: "Console",
     sysSettings: "System Settings",
+    dbBackup: "Backup & Restore",
+    registerInviteManager: "Registration Invite Links",
     securityMonitor: "Security Monitor",
     cnameSetting: "CNAME Service Settings",
     emailSetting: "Email Server Settings",
