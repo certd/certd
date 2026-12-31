@@ -30,13 +30,10 @@ export type DbBackupRunOptions = {
   withUpload?: boolean;
   backupPassword?: string;
   backupKey?: string;
-  pgDumpPath?: string;
 };
 
 export type DbBackupInfo = {
   dbType: "sqlite" | "mysql" | "mariadb" | "postgres";
-  pgDumpAvailable: boolean;
-  pgDumpPathRequired: boolean;
 };
 
 export type DbBackupCredentialOptions = {
@@ -53,38 +50,12 @@ export type DbBackupPreviewOptions = DbBackupCredentialOptions & {
 export type DbBackupRestoreOptions = DbBackupCredentialOptions & {
   dir?: string;
   filename: string;
-  pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
   verifyToken: string;
 };
 
-export type DbBackupUploadRestoreResult = {
-  mode: "staging" | "overwrite";
-  dir: string;
-  fileCount: number;
-};
-
-export type DbBackupPreRestoreBackupResult = {
-  filename: string;
-  path: string;
-  recoverableAfterRestore?: boolean;
-  warning?: string;
-};
-
-export type DbBackupRestoreResult = {
-  filename: string;
-  databaseType: string;
-  encryption?: "none" | "password" | "key";
-  instanceCheck?: DbBackupInstanceCheck;
-  preRestoreBackupFilename?: string;
-  preRestoreBackup?: DbBackupPreRestoreBackupResult | null;
-  preRestoreBackupRecoverable?: boolean;
-  preRestoreBackupWarning?: string;
-  runtimeReloadWarning?: string;
-  uploads?: DbBackupUploadRestoreResult;
-  message?: string;
-};
+export type DbBackupRestoreTask = { taskId: string } & ({ status: "running" } | { status: "completed"; message: string } | { status: "failed"; error: string });
 
 export type DbBackupTask = {
   taskId: string;
@@ -143,6 +114,13 @@ export type DbBackupSigningKeysResult = {
 
 export type DbBackupEncryption = "none" | "password" | "key";
 
+export type DbBackupRemote = {
+  type: "alioss" | "s3" | "qiniuoss" | "tencentcos" | "sftp";
+  accessId: number | null;
+  dir: string;
+  maxBackupCount?: number | null;
+};
+
 export type DbBackupSchedule = {
   backupDir: string;
   resolvedDir: string;
@@ -153,9 +131,9 @@ export type DbBackupSchedule = {
   backupKey: string;
   hasBackupPassword: boolean;
   backupPasswordInvalid?: boolean;
-  pgDumpPath: string;
   retainDays: number;
   maxBackupCount: number;
+  remote: DbBackupRemote | null;
 };
 
 export type DbBackupScheduleSaveRequest = {
@@ -166,9 +144,9 @@ export type DbBackupScheduleSaveRequest = {
   encryption: DbBackupEncryption;
   backupPassword?: string;
   backupKey?: string;
-  pgDumpPath?: string;
   retainDays: number;
   maxBackupCount: number;
+  remote: DbBackupRemote | null;
   verifyToken: string;
 };
 
@@ -225,14 +203,21 @@ export async function PreviewDbBackup(data: DbBackupPreviewOptions): Promise<DbB
   });
 }
 
-export async function RestoreDbBackup(data: DbBackupRestoreOptions): Promise<DbBackupRestoreResult> {
+export async function RestoreDbBackup(data: DbBackupRestoreOptions): Promise<DbBackupRestoreTask> {
   return await request({
     url: `${apiPrefix}/restore`,
     method: "post",
     data,
-    timeout: 30 * 60 * 1000,
     showErrorNotify: false,
   });
+}
+
+export async function GetDbRestoreTask(taskId: string): Promise<DbBackupRestoreTask | null> {
+  return await request({ url: `${apiPrefix}/restore/task`, method: "post", data: { taskId }, showErrorNotify: false });
+}
+
+export async function GetDbRestoreStatus(): Promise<{ running: boolean }> {
+  return await request({ url: "/basic/settings/restoreStatus", method: "post", timeout: 5000, showErrorNotify: false });
 }
 
 export async function DeleteDbBackupFile(data: { dir?: string; filename: string; verifyToken: string }): Promise<{ filename: string }> {

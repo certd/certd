@@ -39,15 +39,19 @@ function createController() {
       filename: req?.filename || "",
       filePath: `/canonical/backups/${String(req?.filename || "")}`,
     }),
-    restoreBackup: async (payload: any) => {
+    startRestore: (payload: any) => {
       calls.restoreBackup = calls.restoreBackup || [];
       calls.restoreBackup.push(snapshot(payload));
+      return { taskId: "restore-task", status: "running" };
+    },
+    getRestoreTask: (taskId: string) => {
       return {
-        manifest: { database_type: "sqlite" },
-        signature: { status: "valid" },
-        instanceCheck: { status: "same", requiresConfirmation: false },
-        preRestoreBackup: { filename: "Certd_db_backup_prerestore_test.zip", recoverableAfterRestore: true },
-        uploads: undefined,
+        taskId,
+        status: "completed",
+        result: {
+          instanceCheck: { status: "same" },
+          preRestoreBackup: { filename: "Certd_db_backup_prerestore_test.zip", recoverableAfterRestore: true },
+        },
       };
     },
   };
@@ -162,7 +166,7 @@ describe("SysDbBackupController 异步备份状态", () => {
     };
     const result = await controller.run({ dir: "/tmp/backups" });
     assert.equal(result.taskId, task.taskId);
-    assert.deepEqual(calls.startBackup, [{ dir: "/tmp/backups", filePrefix: undefined, withUpload: undefined, pgDumpPath: undefined }]);
+    assert.deepEqual(calls.startBackup, [{ dir: "/tmp/backups", filePrefix: undefined, withUpload: undefined }]);
     assert.equal(result.status, "running");
   });
 });
@@ -174,7 +178,6 @@ describe("SysDbBackupController 恢复数据库", () => {
     const res = await controller.restore({
       dir: "/tmp/backups",
       filename: "backup.zip",
-      pgDumpPath: "/usr/bin/pg_dump",
       overwriteUploads: true,
       acceptInstanceMismatchRisk: true,
       verifyToken,
@@ -183,14 +186,14 @@ describe("SysDbBackupController 恢复数据库", () => {
       {
         dir: "/tmp/backups",
         filename: "backup.zip",
-        pgDumpPath: "/usr/bin/pg_dump",
         overwriteUploads: true,
         acceptInstanceMismatchRisk: true,
       },
     ]);
-    assert.equal(res.preRestoreBackupFilename, "Certd_db_backup_prerestore_test.zip");
-    assert.equal(res.preRestoreBackupRecoverable, true);
-    assert.match(res.message, /恢复前已自动生成备份/);
+    assert.deepEqual(res, { taskId: "restore-task", status: "running" });
+    const completed = await controller.getRestoreTask(res.taskId);
+    assert.equal(completed.status, "completed");
+    assert.match(completed.message, /恢复前已自动生成备份：Certd_db_backup_prerestore_test.zip/);
     await assert.rejects(() => controller.restore({ filename: "backup.zip", verifyToken }), /2FA/);
   });
 });
@@ -213,7 +216,6 @@ describe("SysDbBackupController 加密参数透传", () => {
       dir: "/tmp/backups",
       filePrefix: "enc",
       withUpload: false,
-      pgDumpPath: undefined,
       backupPassword: password,
       backupKey,
     });
@@ -249,7 +251,6 @@ describe("SysDbBackupController 加密参数透传", () => {
       cron: "0 0 3 * * *",
       filePrefix: "enc",
       withUpload: false,
-      pgDumpPath: undefined,
       retainDays: undefined,
       maxBackupCount: undefined,
       encryption: "key",
@@ -273,7 +274,6 @@ describe("SysDbBackupController 加密参数透传", () => {
     assert.deepEqual(calls.restoreBackup[0], {
       dir: "/tmp/backups",
       filename: "enc.zip",
-      pgDumpPath: undefined,
       overwriteUploads: false,
       acceptInstanceMismatchRisk: false,
       password,
@@ -328,15 +328,9 @@ describe("SysDbBackupController 敏感参数清理", () => {
     assert.equal(deniedSchedule.backupPassword, undefined);
 
     const restoreToken = token("valid-clean-restore-token", 7);
-    controller.service.restoreBackup = async (payload: any) => {
+    controller.service.startRestore = (payload: any) => {
       refs.restore = payload;
-      return {
-        manifest: { database_type: "sqlite" },
-        signature: { status: "valid" },
-        instanceCheck: { status: "same", requiresConfirmation: false },
-        preRestoreBackup: null,
-        uploads: undefined,
-      };
+      return { taskId: "restore-task", status: "running" };
     };
     const restoreBody: any = { filename: "x.zip", password: "p", privateKey: "k", privateKeyPassphrase: "pp", verifyToken: restoreToken };
     await controller.restore(restoreBody);

@@ -20,11 +20,8 @@
     >
       <div class="sys-settings-db-backup">
         <a-spin :spinning="backupInfoLoading">
-          <a-descriptions class="db-backup-descriptions" bordered :column="backupInfo?.dbType === 'postgres' ? 2 : 1" size="small">
+          <a-descriptions class="db-backup-descriptions" bordered :column="1" size="small">
             <a-descriptions-item :label="t('certd.sys.settings.dbBackup.currentDatabase')">{{ formatDbType(backupInfo?.dbType) }}</a-descriptions-item>
-            <a-descriptions-item v-if="backupInfo?.dbType === 'postgres'" :label="t('certd.sys.settings.dbBackup.pgDumpStatus')">
-              {{ backupInfo?.pgDumpAvailable ? t("certd.sys.settings.dbBackup.pgDumpDetected") : t("certd.sys.settings.dbBackup.pgDumpNotFound") }}
-            </a-descriptions-item>
           </a-descriptions>
           <a-alert class="mt-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.manualBackupUsesSettings', { dir: resolvedDir || backupDir })" />
         </a-spin>
@@ -179,7 +176,16 @@
       </div>
     </a-modal>
 
-    <a-modal v-model:open="restoreModalOpen" :title="t('certd.sys.settings.dbBackup.restoreTitle', { name: restoreFile?.name || '' })" width="860px" :footer="null" :mask-closable="false" @cancel="closeRestoreModal">
+    <a-modal
+      v-model:open="restoreModalOpen"
+      :title="t('certd.sys.settings.dbBackup.restoreTitle', { name: restoreFile?.name || '' })"
+      width="860px"
+      :footer="null"
+      :mask-closable="false"
+      :closable="!restoreRunning"
+      :keyboard="!restoreRunning"
+      @cancel="closeRestoreModal"
+    >
       <div class="sys-settings-db-backup">
         <a-spin :spinning="restoreLoading">
           <template v-if="restorePreview && restorePreview.needCredential">
@@ -245,7 +251,7 @@
             </div>
             <a-alert class="mt-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.preRestoreBackupTip')" />
             <div class="db-backup-restore-actions">
-              <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
+              <a-button :disabled="restoreRunning" @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
               <a-button type="primary" danger :loading="restoreRunning" :disabled="restoreDisabled" @click="confirmRestore">
                 {{ t("certd.sys.settings.dbBackup.confirmRestore") }}
               </a-button>
@@ -266,6 +272,8 @@
 
 <script setup lang="tsx">
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { useRouter } from "vue-router";
+import { databaseRestoring, refreshDatabaseRestoreStatus, RESTORE_STATUS_PATH, RESTORE_TASK_STORAGE_KEY, restoreSubmitting } from "/@/router/restore-status";
 import { Alert, Descriptions, Modal, notification } from "ant-design-vue";
 import { useFs } from "@fast-crud/fast-crud";
 import { useI18n } from "/src/locales";
@@ -284,6 +292,7 @@ defineOptions({
 });
 
 const { t } = useI18n();
+const router = useRouter();
 const { openStepUp } = useStepUp();
 const { openFormDialog } = useFormDialog();
 
@@ -440,6 +449,7 @@ const scheduleLoading = ref(false);
 const scheduleForm = reactive({
   backupDir: "certd_backup",
   resolvedDir: "",
+  scheduleEnabled: false,
   cron: "",
   filePrefix: "Certd_db_backup",
   withUpload: true,
@@ -448,9 +458,9 @@ const scheduleForm = reactive({
   backupPassword: "",
   hasBackupPassword: false,
   backupPasswordInvalid: false,
-  pgDumpPath: "",
   retainDays: 0,
   maxBackupCount: 0,
+  remote: null as api.DbBackupRemote | null,
 });
 
 function secureRandomInt(max: number) {
@@ -542,6 +552,7 @@ async function loadBackupSettings() {
   scheduleForm.backupDir = backupDir.value;
   scheduleForm.resolvedDir = resolvedDir.value;
   scheduleForm.cron = res.cron || "";
+  scheduleForm.scheduleEnabled = Boolean(scheduleForm.cron.trim());
   scheduleForm.filePrefix = res.filePrefix || "Certd_db_backup";
   scheduleForm.withUpload = res.withUpload !== false;
   scheduleForm.encryption = res.encryption;
@@ -549,9 +560,9 @@ async function loadBackupSettings() {
   scheduleForm.backupPassword = "";
   scheduleForm.hasBackupPassword = res.hasBackupPassword === true;
   scheduleForm.backupPasswordInvalid = res.backupPasswordInvalid === true;
-  scheduleForm.pgDumpPath = res.pgDumpPath || "";
   scheduleForm.retainDays = Number(res.retainDays || 0);
   scheduleForm.maxBackupCount = Number(res.maxBackupCount || 0);
+  scheduleForm.remote = res.remote ?? null;
 }
 
 async function openScheduleDialog() {
@@ -580,7 +591,6 @@ async function openScheduleDialog() {
       body: () => (
         <BackupSettingsForm
           modelValue={scheduleForm}
-          pgDumpPathRequired={backupInfo.value?.pgDumpPathRequired}
           keyGenerating={keyGenerating.value}
           schedulePasswordStrength={schedulePasswordStrength.value}
           strengthLabel={passwordStrengthLabel(schedulePasswordStrength.value)}
@@ -598,7 +608,16 @@ async function openScheduleDialog() {
 }
 
 async function submitSchedule() {
-  const { encryption } = scheduleForm;
+  const { encryption, remote } = scheduleForm;
+  const cron = scheduleForm.scheduleEnabled ? scheduleForm.cron.trim() : "";
+  if (scheduleForm.scheduleEnabled && !cron) {
+    notification.warning({ message: t("certd.sys.settings.dbBackup.scheduleCronRequired") });
+    return false;
+  }
+  if (remote && (!remote.accessId || !remote.dir.trim())) {
+    notification.warning({ message: t("certd.sys.settings.dbBackup.remoteRequired") });
+    return false;
+  }
   const backupKey = scheduleForm.backupKey.trim();
   const canKeepPassword = scheduleForm.hasBackupPassword && !scheduleForm.backupPasswordInvalid;
   if (encryption === "key" && !backupKey) {
@@ -609,23 +628,19 @@ async function submitSchedule() {
     notification.warning({ message: t("certd.sys.settings.dbBackup.encryptionPasswordRequired") });
     return false;
   }
-  if (backupInfo.value?.pgDumpPathRequired && !scheduleForm.pgDumpPath.trim()) {
-    notification.warning({ message: t("certd.sys.settings.dbBackup.pgDumpNotFound") });
-    return false;
-  }
   return await openStepUp(t("certd.sys.settings.dbBackup.scheduleStepUpTitle"), t("certd.sys.settings.dbBackup.scheduleStepUpDesc"), async () => {
     const verifyToken = getSecretAccessToken();
     const res = await api.SaveDbBackupSchedule({
       backupDir: scheduleForm.backupDir.trim(),
-      cron: scheduleForm.cron || "",
+      cron,
       filePrefix: scheduleForm.filePrefix,
       withUpload: scheduleForm.withUpload,
       encryption,
       backupKey: encryption === "key" ? backupKey : undefined,
       backupPassword: encryption === "password" ? scheduleForm.backupPassword || undefined : undefined,
-      pgDumpPath: scheduleForm.pgDumpPath.trim(),
       retainDays: Number(scheduleForm.retainDays || 0),
       maxBackupCount: Number(scheduleForm.maxBackupCount || 0),
+      remote,
       verifyToken,
     });
     backupDir.value = res.backupDir || scheduleForm.backupDir;
@@ -980,12 +995,13 @@ async function openRestoreDialog(file: api.DbBackupFileItem) {
 }
 
 async function confirmRestore() {
-  if (!restoreFile.value || !restorePreview.value || restoreDisabled.value) {
+  if (!restoreFile.value || !restorePreview.value || restoreDisabled.value || restoreRunning.value) {
     return;
   }
   const filename = restoreFile.value.name;
   const doRestore = async () => {
     restoreRunning.value = true;
+    restoreSubmitting.value = true;
     try {
       const verifyToken = getSecretAccessToken();
       const res = await api.RestoreDbBackup({
@@ -998,22 +1014,21 @@ async function confirmRestore() {
         acceptInstanceMismatchRisk: acceptInstanceMismatchRisk.value,
         verifyToken,
       });
+      databaseRestoring.value = true;
+      sessionStorage.setItem(RESTORE_TASK_STORAGE_KEY, res.taskId);
       closeRestoreModal();
-      Modal.success({
-        title: t("certd.sys.settings.dbBackup.restoreSuccessTitle"),
-        width: 640,
-        okText: t("certd.sys.settings.dbBackup.restoreRestartConfirm"),
-        content: () => (
-          <div class="sys-settings-db-backup">
-            <Alert class="mb-4" type="warning" show-icon message={res?.message || t("certd.sys.settings.dbBackup.restoreSuccess")} description={t("certd.sys.settings.dbBackup.restoreRestartTip")} />
-          </div>
-        ),
-      });
-      await loadFiles();
+      await router.replace(RESTORE_STATUS_PATH);
     } catch (e: any) {
+      const running = await refreshDatabaseRestoreStatus().catch(() => databaseRestoring.value);
+      if (running) {
+        closeRestoreModal();
+        await router.replace(RESTORE_STATUS_PATH);
+        return;
+      }
       notification.error({ message: e?.message || t("certd.sys.settings.dbBackup.restoreFailed") });
     } finally {
       restoreRunning.value = false;
+      restoreSubmitting.value = false;
     }
   };
   const stepUpDesc = restoreInstanceCheck.value?.requiresConfirmation ? t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc") : t("certd.sys.settings.dbBackup.restoreStepUpDesc");
@@ -1114,12 +1129,6 @@ onUnmounted(() => clearInterval(listRefreshTimer));
 .page-sys-backup {
   display: flex;
   min-height: 0;
-
-  .fs-page-content {
-    display: flex;
-    flex: 1;
-    min-height: 0;
-  }
 
   .sys-settings-db-backup {
     display: flex;

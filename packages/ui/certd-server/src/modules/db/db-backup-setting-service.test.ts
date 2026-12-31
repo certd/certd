@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import Database from "better-sqlite3";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,10 +7,39 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { execFileSync } from "node:child_process";
 import { Encryptor, EncryptService } from "@certd/lib-server";
-import { DbBackupSettingService } from "./db-backup-setting-service.js";
+import { DbBackupSettingService, isDatabaseRestoreRunning } from "./db-backup-setting-service.js";
 import { DbBackupSigningService, createBackupArchive, createBackupSigningKey, encryptBackupFile, runLocalDatabaseBackup, verifyBackupManifestSignature } from "./backup/index.js";
+import { DbBackupUserError } from "./backup/common.js";
+import { ossClientFactory } from "../../plugins/plugin-lib/oss/index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
+
+describe("数据库恢复后台任务", () => {
+  it("立即返回任务，恢复结束前拒绝并发提交，任务结果只对发起者可见", async () => {
+    const service = new DbBackupSettingService();
+    const failure = new Error("恢复失败测试");
+    let finish!: () => void;
+    const restore = new Promise<never>((_resolve, reject) => {
+      finish = () => reject(failure);
+    });
+    service.restoreBackup = () => restore;
+
+    const task = service.startRestore({ filename: "backup.zip" }, { userId: 7 });
+    try {
+      assert.equal(task.status, "running");
+      assert.equal(isDatabaseRestoreRunning(), true);
+      assert.equal(service.getRestoreTask(task.taskId, 8), undefined);
+      assert.throws(() => service.startRestore({ filename: "other.zip" }, { userId: 8 }), /正在恢复/);
+    } finally {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      finish();
+      await restore.catch(() => undefined);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.equal(isDatabaseRestoreRunning(), false);
+    assert.equal(service.getRestoreTask(task.taskId, 7)?.status, "failed");
+  });
+});
 
 function hasSqlite3Cli() {
   try {
@@ -68,6 +98,95 @@ function createServiceFixture(tempDir: string) {
 }
 
 describe("DbBackupSettingService 系统备份管理", () => {
+  it("远端上传失败仍清理本地，上传成功后只清理同目录同前缀的旧备份", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-remote-retention-"));
+    const originalFactory = ossClientFactory.createOssClientByType;
+    try {
+      const { service, dbConfig } = createServiceFixture(tempDir);
+      dbConfig.database = path.join(tempDir, "database.sqlite");
+      new Database(dbConfig.database).close();
+      const backupDir = path.join(tempDir, "backups");
+      const removed: string[] = [];
+      let uploadedPath = "";
+      let uploadFails = true;
+      const oldRemote = "backups/certd_manual_20250101_000000_000_abcd1234_v1.48.0_SQLite.zip";
+      const unrelated = [
+        oldRemote.replace("backups/", "backups-other/"),
+        oldRemote.replace("certd_manual", "other_manual"),
+        oldRemote.replace("_manual_", "_prerestore_"),
+        oldRemote.replace("backups/", "backups/nested/"),
+        "backups/certd_manual_notes.zip",
+      ];
+      Object.assign(service, {
+        accessService: {
+          async getSimpleInfo(id: number) { return { id, userId: 0, type: "s3", projectId: null }; },
+          async getById() { return {}; },
+        },
+      });
+      ossClientFactory.createOssClientByType = async () => ({
+        async upload(remotePath: string) {
+          if (uploadFails) {
+            throw new Error("远端不可用");
+          }
+          uploadedPath = remotePath;
+        },
+        async listDir() {
+          return [oldRemote, ...unrelated, uploadedPath].map(filePath => ({ path: filePath, size: 1, lastModified: 0 }));
+        },
+        async remove(remotePath: string, options: { joinRootDir: boolean }) {
+          assert.equal(options.joinRootDir, false);
+          removed.push(remotePath);
+        },
+      });
+      await service.saveBackupSchedule({
+        backupDir, filePrefix: "certd", maxBackupCount: 1,
+        remote: { type: "s3", accessId: 12, dir: "backups", maxBackupCount: 1 },
+      });
+      const oldLocal = path.join(backupDir, "certd_timer_old.zip");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await fs.promises.writeFile(oldLocal, "old");
+      await fs.promises.utimes(oldLocal, new Date(0), new Date(0));
+
+      await assert.rejects(() => service.runScheduledBackup(), /远端备份上传失败，本地备份已保存/);
+      assert.equal(fs.existsSync(oldLocal), false);
+      assert.equal((await fs.promises.readdir(backupDir)).length, 1);
+      assert.deepEqual(removed, []);
+
+      uploadFails = false;
+      const result = await service.runBackup({});
+      assert.equal(uploadedPath, `backups/${result.filename}`);
+      assert.deepEqual(removed, [oldRemote]);
+    } finally {
+      ossClientFactory.createOssClientByType = originalFactory;
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("仅接受类型匹配的系统授权作为远端目标，并允许关闭上传", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-remote-setting-"));
+    try {
+      const { service } = createServiceFixture(tempDir);
+      let userId = 7;
+      let type = "sftp";
+      Object.assign(service, {
+        accessService: { async getSimpleInfo(id: number) { return { id, userId, type, projectId: null }; } },
+      });
+      const remote = { type: "sftp", accessId: 12, dir: "/backups/certd", maxBackupCount: 3 } as const;
+      const request = { backupDir: path.join(tempDir, "backups"), remote };
+      await assert.rejects(() => service.saveBackupSchedule(request), /系统授权/);
+      userId = 0;
+      type = "s3";
+      await assert.rejects(() => service.saveBackupSchedule(request), /系统授权/);
+      type = "sftp";
+      await assert.rejects(() => service.saveBackupSchedule({ ...request, remote: { ...remote, maxBackupCount: -1 } }), /非负整数/);
+      assert.deepEqual((await service.saveBackupSchedule(request)).remote, remote);
+      assert.deepEqual((await service.saveBackupSchedule({ backupDir: request.backupDir })).remote, remote);
+      assert.equal((await service.saveBackupSchedule({ ...request, remote: null })).remote, null);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("校验备份目录，拒绝系统根目录、公开静态目录和上传目录", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-dir-"));
     try {
@@ -250,8 +369,20 @@ describe("DbBackupSettingService 系统备份管理", () => {
       };
       const failing = await service.startBackup();
       assert.equal(failing.status, "running");
+
+      const connectionFailureMessage = "PostgreSQL数据库连接失败：connect ECONNREFUSED 127.0.0.1:5432";
+      service.runBackup = async () => {
+        throw new DbBackupUserError(connectionFailureMessage);
+      };
+      const connectionFailureTask = await service.startBackup();
+
       const failedFiles = await service.listFiles();
-      assert.equal(failedFiles.files.find(file => file.taskId === failing.taskId)?.status, "failed");
+      const internalFailure = failedFiles.files.find(file => file.taskId === failing.taskId);
+      assert.equal(internalFailure?.status, "failed");
+      assert.equal(internalFailure?.error, "数据库备份失败，请查看服务日志");
+      const connectionFailure = failedFiles.files.find(file => file.taskId === connectionFailureTask.taskId);
+      assert.equal(connectionFailure?.status, "failed");
+      assert.equal(connectionFailure?.error, connectionFailureMessage);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -265,14 +396,12 @@ describe("DbBackupSettingService 系统备份管理", () => {
         cron: "* * 3 * * *",
         filePrefix: "MyBackup",
         withUpload: false,
-        pgDumpPath: "/usr/bin/pg_dump",
         retainDays: 7,
         maxBackupCount: 3,
       });
       assert.equal(saved.cron, "0 0 3 * * *");
       assert.equal(saved.filePrefix, "MyBackup");
       assert.equal(saved.withUpload, false);
-      assert.equal(saved.pgDumpPath, "/usr/bin/pg_dump");
       assert.equal(saved.retainDays, 7);
       assert.equal(saved.maxBackupCount, 3);
       assert.equal(cronTasks.get("databaseBackup")?.cron, "0 0 3 * * *");
@@ -338,14 +467,21 @@ describe("DbBackupSettingService 系统备份管理", () => {
 
   const sqliteIt = hasSqlite3Cli() ? it : it.skip;
 
-  sqliteIt("恢复数据库前自动生成prerestore备份，恢复成功后数据库与上传文件备份可预览", async () => {
+  it("恢复数据库前自动生成prerestore备份，恢复成功后数据库与上传文件备份可预览", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-restore-"));
     try {
       const { service, signingService, dbConfig } = createServiceFixture(tempDir);
       const currentDb = path.join(tempDir, "current.sqlite");
       const targetDb = path.join(tempDir, "target.sqlite");
-      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'before-restore');"]);
-      execFileSync("sqlite3", [targetDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'target-backup');"]);
+      const current = new Database(currentDb);
+      const target = new Database(targetDb);
+      try {
+        current.exec("CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'before-restore');");
+        target.exec("CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'target-backup');");
+      } finally {
+        current.close();
+        target.close();
+      }
       dbConfig.database = currentDb;
       const backupDir = path.join(tempDir, "backups");
       await service.saveBackupDir(backupDir);
@@ -362,7 +498,14 @@ describe("DbBackupSettingService 系统备份管理", () => {
         logger,
       });
 
-      const result = await service.restoreBackup({ filename: targetBackup.filename });
+      const { taskId } = service.startRestore({ filename: targetBackup.filename }, { userId: 7 });
+      const deadline = Date.now() + 5000;
+      while (isDatabaseRestoreRunning() && Date.now() < deadline) {
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
+      }
+      const task = service.getRestoreTask(taskId, 7);
+      assert.equal(task?.status, "completed");
+      const result = task.result;
       assert.equal(result.manifest.database_type, "sqlite");
       assert.equal(result.signature.status, "valid");
       assert.equal(result.instanceCheck.status, "same");
@@ -371,8 +514,12 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(result.preRestoreBackup.recoverableAfterRestore, true);
       assert.equal(result.preRestoreBackup.warning, undefined);
       assert.equal(fs.existsSync(result.preRestoreBackup.path), true);
-      const restoredValue = execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim();
-      assert.equal(restoredValue, "target-backup");
+      const restored = new Database(currentDb, { readonly: true });
+      try {
+        assert.equal(restored.prepare("SELECT val FROM sample WHERE id=1").get()?.val, "target-backup");
+      } finally {
+        restored.close();
+      }
 
       const listed = await service.listFiles();
       const preItem = listed.files.find(file => file.name === result.preRestoreBackup!.filename);
@@ -383,7 +530,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(preview.manifest.backup_source, "prerestore");
       assert.equal(preview.signature.status, "valid");
       assert.equal(preview.signatureSource, "local");
-      assert.deepEqual(preview.manifest.files.map((file: any) => file.name), ["database.sqlite"]);
+      assert.deepEqual(preview.manifest.files.map(file => file.name), ["current.sqlite"]);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }

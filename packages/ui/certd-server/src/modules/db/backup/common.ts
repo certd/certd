@@ -8,6 +8,9 @@ import type { ILogger } from "@certd/basic";
 
 export type DbBackupType = "sqlite" | "mysql" | "mariadb" | "postgres";
 
+// 仅用于可以在管理页面展示的备份错误。错误消息不得包含凭据或原始命令输出。
+export class DbBackupUserError extends Error {}
+
 export type DbBackupConfig = {
   type: DbBackupType;
   database: string;
@@ -27,7 +30,6 @@ export type DbBackupDumpOptions = {
   timeoutMs?: number;
   signal?: AbortSignal;
   allowMysqlEngineCheckFailure?: boolean;
-  pgDumpPath?: string;
 };
 
 export function getDbBackupFileKind(type: DbBackupType) {
@@ -129,31 +131,6 @@ export async function writeMysqlCredentialsFile(dir: string, password: string | 
   let content = "[client]\n";
   if (password !== undefined && password !== null) {
     content += `password="${escapeMysqlOptionValue(String(password))}"\n`;
-  }
-  await fs.promises.writeFile(filePath, content, { mode: 0o600 });
-  await fs.promises.chmod(filePath, 0o600);
-  return filePath;
-}
-
-function escapePgpassField(value: string, fieldName: string) {
-  if (value.includes("\n") || value.includes("\r")) {
-    throw new Error(`数据库凭据字段包含不支持的换行符：${fieldName}`);
-  }
-  return value.replaceAll("\\", "\\\\").replaceAll(":", "\\:");
-}
-
-export async function writePgCredentialsFile(dir: string, config: DbBackupConfig): Promise<string> {
-  const filePath = path.join(dir, ".pgpass");
-  let content = "";
-  if (config.password !== undefined && config.password !== null) {
-    const host = config.host || "localhost";
-    const port = String(config.port || 5432);
-    const database = config.database;
-    const username = config.username || os.userInfo().username;
-    const fields = [host, port, database, username, String(config.password)].map((value, index) =>
-      escapePgpassField(value, ["host", "port", "database", "username", "password"][index])
-    );
-    content = `${fields.join(":")}\n`;
   }
   await fs.promises.writeFile(filePath, content, { mode: 0o600 });
   await fs.promises.chmod(filePath, 0o600);

@@ -252,6 +252,21 @@ describe("S3OssClientImpl 对象Key一致性", () => {
     ]);
   });
 
+  it("列出全部分页，兼容以本页最后一个对象作为分页标记", async () => {
+    const { client, commands } = createKeyClient("", async command => {
+      if (!command.input.Marker) {
+        return { IsTruncated: true, Contents: [{ Key: "certs/a.zip", Size: 1 }] };
+      }
+      return { IsTruncated: false, Contents: [{ Key: "certs/b.zip", Size: 2 }] };
+    });
+    const files = await client.listDir("certs/");
+    assert.deepEqual(files.map(file => file.path), ["certs/a.zip", "certs/b.zip"]);
+    assert.deepEqual(commands, [
+      { Bucket: "cert-bucket", Prefix: "certs/" },
+      { Bucket: "cert-bucket", Prefix: "certs/", Marker: "certs/a.zip" },
+    ]);
+  });
+
   it("removeBy按listDir返回的真实Key精确删除，避免二次拼接或误删前导/对象", async () => {
     const oldTime = dayjs().subtract(10, "day").toDate();
     const newTime = dayjs().subtract(1, "day").toDate();

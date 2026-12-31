@@ -1,7 +1,14 @@
 import LayoutOutside from "/src/layout/layout-outside.vue";
 import Error404 from "/src/views/framework/error/404.vue";
+import { RESTORE_STATUS_PATH } from "../restore-status";
 const errorPage = [{ path: "/:pathMatch(.*)*", name: "not-found", component: Error404 }];
 export const outsideResource = [
+  {
+    path: RESTORE_STATUS_PATH,
+    name: "DatabaseRestoreStatus",
+    component: "/sys/backup/restore-status.vue",
+    meta: { title: "certd.sys.settings.dbBackup.restoreProgressTitle", isMenu: false },
+  },
   {
     meta: {
       title: "certd.navigation.home",

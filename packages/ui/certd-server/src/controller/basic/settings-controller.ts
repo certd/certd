@@ -1,4 +1,4 @@
-import { Config, Controller, Get, Inject, Provide, Query, RequestIP } from "@midwayjs/core";
+import { Config, Controller, Get, Inject, Post, Provide, Query, RequestIP } from "@midwayjs/core";
 import { BaseController, Constants, SysHeaderMenus, SysInstallInfo, SysPublicSettings, SysSettingsService, SysSiteEnv, SysSiteInfo, SysSuiteSetting } from "@certd/lib-server";
 import { AppKey, getPlusInfo, isComm, isPlus } from "@certd/plus-core";
 import { SysInviteCommissionSetting } from "@certd/commercial-core";
@@ -6,6 +6,7 @@ import { cloneDeep } from "lodash-es";
 import { getVersion } from "../../utils/version.js";
 import { http, logger } from "@certd/basic";
 import { RegisterInviteService, resolveRegisterMode } from "../../modules/login/service/register-invite-service.js";
+import { isDatabaseRestoreRunning } from "../../modules/db/db-backup-setting-service.js";
 
 /**
  */
@@ -79,6 +80,11 @@ export class BasicSettingsController extends BaseController {
     const copy = cloneDeep(res);
     delete copy.secret;
     return copy;
+  }
+
+  @Post("/restoreStatus", { description: Constants.per.guest, summary: "查询数据库是否正在恢复" })
+  getRestoreStatus() {
+    return this.ok({ running: isDatabaseRestoreRunning() });
   }
 
   @Get("/productInfo", { description: Constants.per.guest })

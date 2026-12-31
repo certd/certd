@@ -211,10 +211,23 @@ export class QiniuClient {
 
   async listDir(bucket: string, path: string) {
     const bucketManager = await this.getBucketManager();
-    const res = await bucketManager.listPrefix(bucket, {
-      prefix: path,
-      limit: 1000,
-    });
-    return res.data;
+    const items: Array<{ key: string; fsize: number; putTime: number }> = [];
+    let marker: string | undefined;
+    do {
+      const res = await bucketManager.listPrefix(bucket, { prefix: path, limit: 1000, marker });
+      if (res.resp.statusCode !== 200) {
+        throw new Error(`七牛云列目录失败：${res.resp.statusCode}`);
+      }
+      items.push(...(res.data.items ?? []));
+      const nextMarker = res.data.marker;
+      if (!nextMarker) {
+        break;
+      }
+      if (nextMarker === marker) {
+        throw new Error("七牛云返回了重复的列表分页标记");
+      }
+      marker = nextMarker;
+    } while (true);
+    return { items };
   }
 }

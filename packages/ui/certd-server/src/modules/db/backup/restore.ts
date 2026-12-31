@@ -4,23 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import type { ILogger } from "@certd/basic";
 import type { DbBackupConfig, DbBackupType } from "./common.js";
-import {
-  buildIsolatedEnv,
-  isCommandNotFound,
-  resolveSslConfig,
-  runProcess,
-  withTempDir,
-  writeMysqlCredentialsFile,
-  writePgCredentialsFile,
-} from "./common.js";
-import {
-  buildMysqlRestoreArgs,
-  buildPgDumpEnv,
-  buildPgRestoreArgs,
-  detectMysqlClientFlavor,
-  resolvePsqlExecutable,
-  type MysqlClientFlavor,
-} from "./database.js";
+import { withTempDir } from "./common.js";
+import { getRestoreDialect } from "./dialect/index.js";
 import {
   decryptBackupFile,
   detectBackupEncryption,
@@ -270,8 +255,6 @@ export async function recoverInterruptedRestoreJournal(
   }
 }
 
-const SQLITE_FILE_MAGIC = Buffer.from("SQLite format 3\u0000", "ascii");
-
 export type BackupArchiveAccess = {
   zipPath: string;
   manifest: BackupManifest;
@@ -396,12 +379,19 @@ export function isUploadEntryName(name: string) {
 
 export function resolveDatabaseDumpFilename(manifest: BackupManifest, currentType: DbBackupType) {
   const files = (manifest.files || []).filter(file => file.name !== "manifest.json" && !isUploadEntryName(file.name));
-  const expectedExt = currentType === "sqlite" ? ".sqlite" : ".sql";
+  let expectedExt = ".sql";
+  if (currentType === "sqlite") {
+    expectedExt = ".sqlite";
+  } else if (currentType === "mysql" || currentType === "mariadb") {
+    expectedExt = ".mysql.jsonl";
+  } else if (currentType === "postgres") {
+    expectedExt = ".postgres.jsonl";
+  }
   const matched = files.find(file => file.name.toLowerCase().endsWith(expectedExt));
   if (matched) {
     return matched.name;
   }
-  if (files.length === 1) {
+  if (files.length === 1 && currentType !== "postgres") {
     return files[0].name;
   }
   return null;
@@ -598,614 +588,6 @@ async function publishExtractedUploadFile(tempPath: string, target: SafeUploadTa
   }
 }
 
-async function restoreSqliteDatabase(dumpPath: string, config: DbBackupConfig, logger: ILogger) {
-  const targetPath = config.database;
-  if (!targetPath || targetPath === ":memory:") {
-    throw new Error("SQLite数据库路径未配置或为内存数据库，无法恢复");
-  }
-  const headerHandle = await fs.promises.open(dumpPath, "r");
-  try {
-    const header = Buffer.alloc(SQLITE_FILE_MAGIC.length);
-    const { bytesRead } = await headerHandle.read(header, 0, header.length, 0);
-    if (bytesRead < header.length || !header.equals(SQLITE_FILE_MAGIC)) {
-      throw new Error("SQLite备份文件格式无效");
-    }
-  } finally {
-    await headerHandle.close();
-  }
-  let restored = false;
-  try {
-    const module = (await import("better-sqlite3")) as unknown as { default?: any };
-    if (module.default) {
-      const db = new module.default(dumpPath, { readonly: true, fileMustExist: true, timeout: 5000 });
-      try {
-        await db.backup(targetPath);
-        restored = true;
-      } finally {
-        try {
-          db.close();
-        } catch (e) {
-          // ignore close failure
-        }
-      }
-    }
-  } catch (e: any) {
-    const message = String(e?.message || e);
-    const nativeUnavailable =
-      e?.code === "ERR_DLOPEN_FAILED" ||
-      e?.code === "MODULE_NOT_FOUND" ||
-      message.includes("Could not locate the bindings file") ||
-      message.includes("Cannot find module 'better-sqlite3'");
-    if (!nativeUnavailable) {
-      throw e;
-    }
-    logger.warn("better-sqlite3不可用，尝试使用sqlite3命令行恢复数据库");
-  }
-  if (!restored) {
-    const escapedDumpPath = dumpPath.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-    try {
-      await runProcess({
-        cmd: "sqlite3",
-        args: [targetPath, `.restore "${escapedDumpPath}"`],
-        env: buildIsolatedEnv(),
-        logger,
-      });
-    } catch (e) {
-      if (isCommandNotFound(e)) {
-        throw new Error("SQLite恢复不可用：better-sqlite3加载失败且未找到sqlite3命令");
-      }
-      throw e;
-    }
-  }
-}
-
-async function restoreMysqlDatabase(opts: {
-  dumpPath: string;
-  config: DbBackupConfig;
-  tempDir: string;
-  timeoutMs?: number;
-  logger: ILogger;
-  signal?: AbortSignal;
-}) {
-  const { dumpPath, config, tempDir, logger, signal } = opts;
-  const candidates = config.type === "mariadb" ? ["mariadb", "mysql"] : ["mysql", "mariadb"];
-  const ssl = await resolveSslConfig(config.ssl, tempDir);
-  await withTempDir("certd_db_restore_cred_", async credentialsDir => {
-    const credentialsFile = await writeMysqlCredentialsFile(credentialsDir, config.password);
-    const env = buildIsolatedEnv();
-    for (const cmd of candidates) {
-      let flavor: MysqlClientFlavor;
-      try {
-        flavor = await detectMysqlClientFlavor(cmd, credentialsFile, env, {
-          config,
-          logger,
-          signal,
-        });
-      } catch (e) {
-        if (isCommandNotFound(e)) {
-          continue;
-        }
-        throw e;
-      }
-      const args = buildMysqlRestoreArgs({ config, credentialsFile, flavor, ssl });
-      await runProcess({
-        cmd,
-        args,
-        env,
-        logger,
-        stdinPath: dumpPath,
-        timeoutMs: opts.timeoutMs ?? 30 * 60 * 1000,
-        signal,
-        secrets: config.password ? [config.password] : [],
-      });
-      return;
-    }
-    throw new Error(`未找到可用的 MySQL 恢复命令（${candidates.join(" / ")}）`);
-  });
-}
-
-function parsePsqlVersion(versionText: string) {
-  const match = String(versionText || "").match(/psql\s*\(PostgreSQL\)\s+(\d+)(?:\.(\d+))?/i);
-  if (!match) {
-    return null;
-  }
-  return { major: Number(match[1]), minor: Number(match[2] || 0) };
-}
-
-type PgSqlToken = {
-  type: "word" | "ident" | "string" | "punct";
-  value: string;
-};
-
-type PgSqlLexState = {
-  inSingleQuote: boolean;
-  singleQuoteBackslash: boolean;
-  inDoubleQuote: boolean;
-  doubleQuoteBuffer: string;
-  blockCommentDepth: number;
-  dollarTag: string | null;
-  lineComment: boolean;
-};
-
-const DANGEROUS_PG_FUNCTIONS = new Set([
-  "lo_import",
-  "lo_export",
-  "lo_create",
-  "lo_from_bytecode",
-  "pg_read_file",
-  "pg_read_binary_file",
-  "pg_write_file",
-  "pg_ls_dir",
-  "pg_stat_file",
-  "pg_execute_server_program",
-  "pg_read_log",
-  "pg_write_log",
-]);
-
-const PG_CREATE_MODIFIERS = new Set(["or", "replace", "temp", "temporary", "unlogged", "unique", "trusted", "procedural", "global", "local"]);
-
-function createPgSqlLexState(): PgSqlLexState {
-  return {
-    inSingleQuote: false,
-    singleQuoteBackslash: false,
-    inDoubleQuote: false,
-    doubleQuoteBuffer: "",
-    blockCommentDepth: 0,
-    dollarTag: null,
-    lineComment: false,
-  };
-}
-
-function isPgLexPlainState(state: PgSqlLexState) {
-  return !state.inSingleQuote && !state.inDoubleQuote && !state.dollarTag && state.blockCommentDepth === 0 && !state.lineComment;
-}
-
-function isPgWordStart(ch: string) {
-  return /[A-Za-z_]/.test(ch);
-}
-
-function isPgWordChar(ch: string) {
-  return /[A-Za-z0-9_$]/.test(ch);
-}
-
-function isPgWordToken(token: PgSqlToken | undefined, value: string) {
-  return Boolean(token && token.type === "word" && token.value === value);
-}
-
-function throwUnsafePgSql(label: string): never {
-  throw new Error(`PostgreSQL备份文件包含不安全的SQL内容（${label}），已拒绝恢复`);
-}
-
-function analyzePostgresStatement(tokens: PgSqlToken[]): boolean {
-  if (!tokens.length) {
-    return false;
-  }
-  const firstWord = tokens[0].type === "word" ? tokens[0].value : "";
-  if (firstWord === "do") {
-    throwUnsafePgSql("DO匿名代码块");
-  }
-  if (firstWord === "load") {
-    throwUnsafePgSql("LOAD动态库");
-  }
-  if (["begin", "start", "commit", "end", "rollback", "abort", "savepoint", "release"].includes(firstWord)) {
-    throwUnsafePgSql("事务控制语句");
-  }
-  if (firstWord === "create") {
-    let index = 1;
-    while (index < tokens.length && tokens[index].type === "word" && PG_CREATE_MODIFIERS.has(tokens[index].value)) {
-      index++;
-    }
-    const target = tokens[index]?.type === "word" ? tokens[index].value : "";
-    if (target === "function" || target === "procedure" || target === "language" || target === "extension") {
-      throwUnsafePgSql("CREATE FUNCTION/PROCEDURE/LANGUAGE/EXTENSION");
-    }
-    if (target === "operator" || target === "aggregate" || target === "cast") {
-      throwUnsafePgSql("CREATE OPERATOR/AGGREGATE/CAST");
-    }
-    if (target === "server") {
-      throwUnsafePgSql("CREATE SERVER");
-    }
-    if (target === "foreign" && isPgWordToken(tokens[index + 1], "data") && isPgWordToken(tokens[index + 2], "wrapper")) {
-      throwUnsafePgSql("CREATE FOREIGN DATA WRAPPER");
-    }
-    if (target === "user" && isPgWordToken(tokens[index + 1], "mapping")) {
-      throwUnsafePgSql("CREATE USER MAPPING");
-    }
-  }
-  if (firstWord === "alter") {
-    const next = tokens[1]?.type === "word" ? tokens[1].value : "";
-    if (next === "system") {
-      throwUnsafePgSql("ALTER SYSTEM");
-    }
-    if (next === "function" || next === "procedure" || next === "language" || next === "operator" || next === "aggregate" || next === "cast") {
-      throwUnsafePgSql("ALTER FUNCTION/PROCEDURE/LANGUAGE/OPERATOR/AGGREGATE/CAST");
-    }
-  }
-  if (firstWord === "set") {
-    let index = 1;
-    if (isPgWordToken(tokens[index], "session") || isPgWordToken(tokens[index], "local")) {
-      index++;
-    }
-    const targetToken = tokens[index];
-    const target = targetToken?.type === "word" || targetToken?.type === "ident" ? targetToken.value : "";
-    if (target === "authorization") {
-      throwUnsafePgSql("SET AUTHORIZATION");
-    }
-    if (target === "role") {
-      throwUnsafePgSql("SET ROLE");
-    }
-    if (target === "standard_conforming_strings") {
-      const valueToken = tokens.slice(index + 1).find(token => token.type === "word" || token.type === "ident" || token.type === "string");
-      const value = valueToken?.type === "string" ? "" : valueToken?.value?.toLowerCase();
-      if (!["on", "true", "1", "yes", "y"].includes(value || "")) {
-        throwUnsafePgSql("SET standard_conforming_strings关闭");
-      }
-    }
-  }
-  if (firstWord === "reset") {
-    const targetToken = tokens.find((token, index) => index > 0 && (token.type === "word" || token.type === "ident"));
-    const target = targetToken?.value || "";
-    if (target === "all" || target === "standard_conforming_strings") {
-      throwUnsafePgSql("RESET standard_conforming_strings或ALL");
-    }
-  }
-
-  for (let index = 0; index < tokens.length; index++) {
-    const token = tokens[index];
-    if (token.type === "word" || token.type === "ident") {
-      if (DANGEROUS_PG_FUNCTIONS.has(token.value)) {
-        throwUnsafePgSql(`PostgreSQL服务端文件/命令函数 ${token.value}`);
-      }
-    }
-  }
-
-  if (firstWord === "copy") {
-    for (const token of tokens) {
-      if (token.type === "word" && token.value === "program") {
-        throwUnsafePgSql("COPY PROGRAM");
-      }
-    }
-    let copyFromStdin = false;
-    for (let index = 1; index < tokens.length; index++) {
-      const token = tokens[index];
-      if (token.type !== "word") {
-        continue;
-      }
-      if (token.value === "to") {
-        throwUnsafePgSql("COPY TO");
-      }
-      if (token.value === "from") {
-        const source = tokens[index + 1];
-        if (!isPgWordToken(source, "stdin")) {
-          throw new Error("PostgreSQL备份文件包含不支持的COPY来源，已拒绝恢复");
-        }
-        copyFromStdin = true;
-      }
-    }
-    if (!copyFromStdin) {
-      throw new Error("PostgreSQL备份文件包含不支持的COPY来源，已拒绝恢复");
-    }
-    return true;
-  }
-  return false;
-}
-
-function lexPostgresSqlLine(line: string, state: PgSqlLexState, tokens: PgSqlToken[], onToken: (token: PgSqlToken) => void, onStatement: () => void) {
-  let index = 0;
-  const length = line.length;
-  while (index < length) {
-    if (state.lineComment) {
-      if (line[index] === "\n" || line[index] === "\r") {
-        state.lineComment = false;
-      }
-      index++;
-      continue;
-    }
-    if (state.blockCommentDepth > 0) {
-      if (line.startsWith("/*", index)) {
-        state.blockCommentDepth++;
-        index += 2;
-        continue;
-      }
-      if (line.startsWith("*/", index)) {
-        state.blockCommentDepth--;
-        index += 2;
-        continue;
-      }
-      index++;
-      continue;
-    }
-    if (state.dollarTag) {
-      const closeIndex = line.indexOf(state.dollarTag, index);
-      if (closeIndex >= 0) {
-        index = closeIndex + state.dollarTag.length;
-        state.dollarTag = null;
-        onToken({ type: "string", value: "" });
-      } else {
-        index = length;
-      }
-      continue;
-    }
-    if (state.inSingleQuote) {
-      const ch = line[index];
-      if (state.singleQuoteBackslash && ch === "\\") {
-        index += 2;
-        continue;
-      }
-      if (ch === "'") {
-        if (line[index + 1] === "'") {
-          index += 2;
-          continue;
-        }
-        state.inSingleQuote = false;
-        state.singleQuoteBackslash = false;
-        onToken({ type: "string", value: "" });
-        index++;
-        continue;
-      }
-      index++;
-      continue;
-    }
-    if (state.inDoubleQuote) {
-      const ch = line[index];
-      if (ch === '"') {
-        if (line[index + 1] === '"') {
-          state.doubleQuoteBuffer += '"';
-          index += 2;
-          continue;
-        }
-        state.inDoubleQuote = false;
-        onToken({ type: "ident", value: state.doubleQuoteBuffer.toLowerCase() });
-        state.doubleQuoteBuffer = "";
-        index++;
-        continue;
-      }
-      state.doubleQuoteBuffer += ch;
-      index++;
-      continue;
-    }
-
-    const ch = line[index];
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f") {
-      index++;
-      continue;
-    }
-    if (line.startsWith("--", index)) {
-      state.lineComment = true;
-      index += 2;
-      continue;
-    }
-    if (line.startsWith("/*", index)) {
-      state.blockCommentDepth = 1;
-      index += 2;
-      continue;
-    }
-    if (ch === "'") {
-      state.inSingleQuote = true;
-      state.singleQuoteBackslash = false;
-      index++;
-      continue;
-    }
-    if (ch === '"') {
-      state.inDoubleQuote = true;
-      state.doubleQuoteBuffer = "";
-      index++;
-      continue;
-    }
-    if (ch === "$") {
-      const match = line.slice(index).match(/^\$([A-Za-z_][A-Za-z0-9_]*)?\$/);
-      if (match) {
-        state.dollarTag = match[0];
-        index += match[0].length;
-        continue;
-      }
-      index++;
-      continue;
-    }
-    if (ch === "\\") {
-      throw new Error(`PostgreSQL备份文件包含不安全的psql元命令，已拒绝恢复：${line.slice(index).trim().slice(0, 80)}`);
-    }
-    if (isPgWordStart(ch)) {
-      let end = index + 1;
-      while (end < length && isPgWordChar(line[end])) {
-        end++;
-      }
-      const word = line.slice(index, end);
-      const lowerWord = word.toLowerCase();
-      if (lowerWord === "u" && line[end] === "&") {
-        throwUnsafePgSql("Unicode转义标识符或字符串");
-      }
-      if (lowerWord === "uescape") {
-        throwUnsafePgSql("UESCAPE转义");
-      }
-      if (end < length && line[end] === "'" && (word === "E" || word === "e")) {
-        state.inSingleQuote = true;
-        state.singleQuoteBackslash = true;
-        index = end + 1;
-        continue;
-      }
-      onToken({ type: "word", value: lowerWord });
-      index = end;
-      continue;
-    }
-    if (ch === ";") {
-      onToken({ type: "punct", value: ";" });
-      onStatement();
-      index++;
-      continue;
-    }
-    if (ch === "(" || ch === ")" || ch === "," || ch === ".") {
-      onToken({ type: "punct", value: ch });
-      index++;
-      continue;
-    }
-    index++;
-  }
-}
-
-/**
- * 将数据库dump转换为受限的psql恢复脚本：
- * - 使用 psql 17.6+/18 的 \restrict 机制禁用所有psql反斜杠元命令（如 \! 执行系统命令）；
- * - 移除旧dump自带的 \restrict/\unrestrict 标记，由恢复流程统一包裹；
- * - 使用词法分析器跨行读取完整SQL语句（正确处理注释、字符串、美元引用和COPY数据），
- *   拒绝DO匿名块、CREATE/ALTER FUNCTION/LANGUAGE/EXTENSION、COPY PROGRAM、服务端文件函数等危险SQL；
- * - 仅允许 COPY ... FROM stdin 数据块，数据块内原样透传且必须以 \. 结束。
- */
-async function buildSafePostgresRestoreSql(dumpPath: string, restoreSqlPath: string, tempDir: string) {
-  const restrictKey = crypto.randomBytes(24).toString("hex");
-  const source = fs.createReadStream(dumpPath, { encoding: "utf8" });
-  const target = await fs.promises.open(restoreSqlPath, "wx", 0o600);
-  let pending = "";
-  let outputBuffer = "";
-  let inCopyData = false;
-  let copyPendingAtLineEnd = false;
-  let tokens: PgSqlToken[] = [];
-  const lexState = createPgSqlLexState();
-  const flushOutput = async () => {
-    if (!outputBuffer) {
-      return;
-    }
-    const chunk = outputBuffer;
-    outputBuffer = "";
-    await target.write(chunk);
-  };
-  const appendOutput = async (text: string) => {
-    outputBuffer += text;
-    if (outputBuffer.length >= 64 * 1024) {
-      await flushOutput();
-    }
-  };
-  const processLine = async (line: string) => {
-    if (inCopyData) {
-      if (line.trim() === "\\.") {
-        inCopyData = false;
-      }
-      await appendOutput(line);
-      return;
-    }
-    if (isPgLexPlainState(lexState)) {
-      const trimmed = line.replace(/^\uFEFF/, "").trim();
-      if (/^\\(?:un)?restrict\s+[A-Za-z0-9+/=_-]+\s*$/.test(trimmed)) {
-        return;
-      }
-    }
-    const onToken = (token: PgSqlToken) => {
-      if (copyPendingAtLineEnd) {
-        throw new Error("PostgreSQL备份文件中的COPY FROM stdin语句后不允许在同一行继续执行其他SQL");
-      }
-      tokens.push(token);
-    };
-    const onStatement = () => {
-      const copyFromStdin = analyzePostgresStatement(tokens);
-      tokens = [];
-      if (copyFromStdin) {
-        copyPendingAtLineEnd = true;
-      }
-    };
-    lexPostgresSqlLine(line, lexState, tokens, onToken, onStatement);
-    await appendOutput(line);
-    if (copyPendingAtLineEnd) {
-      copyPendingAtLineEnd = false;
-      inCopyData = true;
-    }
-  };
-  try {
-    await appendOutput(`\\restrict ${restrictKey}\n`);
-    await appendOutput("SET standard_conforming_strings = on;\n");
-    await appendOutput("DROP SCHEMA IF EXISTS public CASCADE;\nCREATE SCHEMA public;\n");
-    for await (const chunk of source) {
-      pending += chunk as string;
-      let lineEnd = pending.indexOf("\n");
-      while (lineEnd >= 0) {
-        const line = pending.slice(0, lineEnd + 1);
-        pending = pending.slice(lineEnd + 1);
-        await processLine(line);
-        lineEnd = pending.indexOf("\n");
-      }
-    }
-    if (pending) {
-      await processLine(pending.endsWith("\n") ? pending : `${pending}\n`);
-    }
-    if (inCopyData) {
-      throw new Error("PostgreSQL备份文件COPY数据未正确结束，已拒绝恢复");
-    }
-    if (tokens.length > 0) {
-      analyzePostgresStatement(tokens);
-      tokens = [];
-    }
-    if (lexState.blockCommentDepth > 0 || lexState.dollarTag || lexState.inSingleQuote || lexState.inDoubleQuote) {
-      throw new Error("PostgreSQL备份文件SQL内容不完整，已拒绝恢复");
-    }
-    await appendOutput(`\\unrestrict ${restrictKey}\n`);
-    await flushOutput();
-    await target.close();
-  } catch (e) {
-    source.destroy();
-    await target.close().catch(() => undefined);
-    await fs.promises.rm(restoreSqlPath, { force: true }).catch(() => undefined);
-    throw e;
-  }
-}
-async function restorePostgresDatabase(opts: {
-  dumpPath: string;
-  config: DbBackupConfig;
-  tempDir: string;
-  pgDumpPath?: string;
-  timeoutMs?: number;
-  logger: ILogger;
-  signal?: AbortSignal;
-}) {
-  const { dumpPath, config, tempDir, logger, signal } = opts;
-  const ssl = await resolveSslConfig(config.ssl, tempDir);
-  const cmd = await resolvePsqlExecutable(opts.pgDumpPath);
-  let versionResult: { stdout: string; stderr: string };
-  try {
-    versionResult = await runProcess({
-      cmd,
-      args: ["--version"],
-      env: buildIsolatedEnv(),
-      logger,
-      captureStdout: true,
-      timeoutMs: 15000,
-      signal,
-    });
-  } catch (e) {
-    if (isCommandNotFound(e)) {
-      throw new Error("未找到 psql 命令，请先安装 PostgreSQL 17.6+ 客户端后重试");
-    }
-    throw e;
-  }
-  const psqlVersion = parsePsqlVersion(`${versionResult.stdout}\n${versionResult.stderr}`);
-  if (!psqlVersion || psqlVersion.major < 17 || (psqlVersion.major === 17 && psqlVersion.minor < 6)) {
-    throw new Error("PostgreSQL恢复要求 psql 17.6 或更高版本（支持 \\restrict 元命令安全限制），请升级客户端后重试");
-  }
-  // 兼容旧版不含DROP语句的pg_dump输出：在同一事务中先重建public schema，失败时整体回滚；
-  // 同时对dump进行psql元命令与危险SQL校验，并用\restrict包裹整个恢复脚本
-  const restoreSqlPath = path.join(tempDir, "pg_restore_with_schema_reset.sql");
-  await buildSafePostgresRestoreSql(dumpPath, restoreSqlPath, tempDir);
-  await withTempDir("certd_db_restore_cred_", async credentialsDir => {
-    const credentialsFile = await writePgCredentialsFile(credentialsDir, config);
-    const env = buildPgDumpEnv({ config, ssl, credentialsFile });
-    const args = buildPgRestoreArgs({ config, dumpPath: restoreSqlPath });
-    try {
-      await runProcess({
-        cmd,
-        args,
-        env,
-        logger,
-        timeoutMs: opts.timeoutMs ?? 30 * 60 * 1000,
-        signal,
-        secrets: config.password ? [config.password] : [],
-      });
-    } catch (e) {
-      if (isCommandNotFound(e)) {
-        throw new Error("未找到 psql 命令，请先安装 PostgreSQL 17.6+ 客户端后重试");
-      }
-      throw e;
-    }
-  });
-}
-
 async function getLocalPathSize(targetPath: string): Promise<number> {
   let stat: fs.Stats;
   try {
@@ -1327,7 +709,6 @@ export async function restoreDatabaseFromBackup(opts: {
   password?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
-  pgDumpPath?: string;
   overwriteUploads?: boolean;
   dataDir?: string;
   backupDir?: string;
@@ -1398,6 +779,12 @@ export async function restoreDatabaseFromBackup(opts: {
     }
     const databaseFile = resolveDatabaseDumpFilename(opened.manifest, opts.config.type);
     if (!databaseFile) {
+      if (opts.config.type === "sqlite") {
+        throw new Error("备份包中未找到SQLite数据库副本");
+      }
+      if (opts.config.type === "postgres") {
+        throw new Error("PostgreSQL恢复需要包含 .postgres.jsonl 数据库导出文件的新格式备份");
+      }
       throw new Error("备份包中未找到数据库导出文件");
     }
     const manifestFile = opened.manifest.files.find(file => file.name === databaseFile);
@@ -1540,23 +927,15 @@ export async function restoreDatabaseFromBackup(opts: {
       }
       restoreJournal.dbRestoreStarted = true;
       await writeRestoreJournal(dataDir, restoreJournal);
-      if (opts.config.type === "sqlite") {
-        await restoreSqliteDatabase(dumpPath, opts.config, opts.logger);
-      } else if (opts.config.type === "mysql" || opts.config.type === "mariadb") {
-        await restoreMysqlDatabase({ dumpPath, config: opts.config, tempDir, timeoutMs: remainingTimeoutMs(), logger: opts.logger, signal: opts.signal });
-      } else if (opts.config.type === "postgres") {
-        await restorePostgresDatabase({
-          dumpPath,
-          config: opts.config,
-          tempDir,
-          pgDumpPath: opts.pgDumpPath,
-          timeoutMs: remainingTimeoutMs(),
-          logger: opts.logger,
-          signal: opts.signal,
-        });
-      } else {
-        throw new Error(`不支持的数据库类型：${(opts.config as any).type}`);
-      }
+      const dialect = await getRestoreDialect(opts.config.type);
+      await dialect.restore({
+        dumpPath,
+        config: opts.config,
+        tempDir,
+        timeoutMs: remainingTimeoutMs(),
+        logger: opts.logger,
+        signal: opts.signal,
+      });
       await updateRestoreJournalState(dataDir, restoreJournal, "DB_RESTORED");
 
       if (extractedUploads.length > 0) {

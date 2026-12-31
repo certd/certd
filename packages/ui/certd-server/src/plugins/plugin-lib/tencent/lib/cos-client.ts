@@ -101,22 +101,30 @@ export class TencentCosClient {
 
   async listDir(dirKey: string) {
     const cos = await this.getCosClient();
-    return safePromise((resolve, reject) => {
-      cos.getBucket(
-        {
-          Bucket: this.bucket,
-          Region: this.region,
-          Prefix: dirKey,
-          MaxKeys: 1000,
-        },
-        function (err, data) {
+    type Page = { Contents?: Array<{ Key: string; Size: number; LastModified: string }>; IsTruncated?: string | boolean; NextMarker?: string };
+    const files: NonNullable<Page["Contents"]> = [];
+    let marker: string | undefined;
+    do {
+      const page = await safePromise<Page>((resolve, reject) => {
+        cos.getBucket({ Bucket: this.bucket, Region: this.region, Prefix: dirKey, MaxKeys: 1000, Marker: marker }, (err, data) => {
           if (err) {
             reject(err);
             return;
           }
-          resolve(data.Contents);
-        }
-      );
-    });
+          resolve(data);
+        });
+      });
+      const contents = page.Contents ?? [];
+      files.push(...contents);
+      if (page.IsTruncated !== "true" && page.IsTruncated !== true) {
+        break;
+      }
+      const nextMarker = page.NextMarker ?? contents.at(-1)?.Key;
+      if (!nextMarker || nextMarker === marker) {
+        throw new Error("腾讯云 COS 未返回有效的列表分页标记");
+      }
+      marker = nextMarker;
+    } while (true);
+    return files;
   }
 }

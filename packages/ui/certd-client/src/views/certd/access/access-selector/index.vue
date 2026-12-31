@@ -13,7 +13,7 @@
     <a-form-item-rest v-if="chooseForm.show">
       <a-modal v-model:open="chooseForm.show" :title="t('certd.access.selectProvider')" width="900px" @ok="chooseForm.ok">
         <div style="height: 400px; position: relative">
-          <cert-access-modal v-model="selectedId" :type="type" :multiple="multiple" :subtype="subtype" :from="from"></cert-access-modal>
+          <cert-access-modal v-model="selectedId" :type="type" :multiple="multiple" :subtype="subtype" :from="accessFrom"></cert-access-modal>
         </div>
       </a-modal>
     </a-form-item-rest>
@@ -63,7 +63,6 @@ export default defineComponent({
     },
     from: {
       type: String, //user | sys
-      default: "user",
     },
     disabled: {
       type: Boolean,
@@ -77,7 +76,9 @@ export default defineComponent({
   emits: ["update:modelValue", "change", "selectedChange"],
   setup(props, ctx) {
     const { t } = useI18n();
-    const api = createAccessApi(props.from);
+    const inheritedFrom = inject<string>("getFromType", "user");
+    const accessFrom = props.from ?? inheritedFrom;
+    const api = createAccessApi(accessFrom);
 
     const target = ref<AccessInfo | null>(null);
     const selectedId = ref<AccessValue>(null);
@@ -233,6 +234,7 @@ export default defineComponent({
 
     return {
       t,
+      accessFrom,
       clear,
       target,
       targetNames,

@@ -21,6 +21,16 @@ Certd® 是一个免费的全自动证书管理系统，让你的网站证书永
 | [Gitee](https://gitee.com/certd/certd)     | ![](https://gitee.com/certd/certd/badge/star.svg?theme=dark)     |
 | [AtomGit](https://atomgit.com/certd/certd) | ![](https://atomgit.com/certd/certd/star/badge.svg)              |
 
+
+## 插播一条广告
+> [WireGPT｜稳定型 AI API 中转站](https://console-wiregpt.originraft.com/register?aff=2GM9GLNN3SDL)
+> 一个 Key，打通全球高端模型。
+> 稳定不掉线 · 快速低延迟 · 国内专属优化 · 价格更友好
+> GPT 低至 0.05 倍率；Gemini 95缓低至 0.75 倍率；Claude 现签低至 1 倍率
+> [立即注册 →](https://console-wiregpt.originraft.com/register?aff=2GM9GLNN3SDL)
+>-----------------------------------------------
+
+
 ## 一、特性
 
 本项目不仅支持证书申请过程自动化，还可以自动化部署更新证书，让你的证书永不过期。

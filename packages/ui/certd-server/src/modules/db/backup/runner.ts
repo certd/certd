@@ -28,7 +28,6 @@ export type PrepareDatabaseBackupOptions = {
   filePrefix?: string;
   withUpload?: boolean;
   allowMysqlEngineCheckFailure?: boolean;
-  pgDumpPath?: string;
   uniqueTag?: string;
   certdVersion?: string;
   backupSource?: BackupSource;
@@ -181,8 +180,16 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   } else if (backupPassword) {
     encryption = "password";
   }
-  const dbTmpFilename = config.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
-  const databaseFilename = config.type === "sqlite" ? path.basename(config.database) : `${String(config.database).replaceAll(/[^A-Za-z0-9._-]/g, "_")}.sql`;
+  let dbExtension = ".sql";
+  if (config.type === "sqlite") {
+    dbExtension = ".sqlite";
+  } else if (config.type === "mysql" || config.type === "mariadb") {
+    dbExtension = ".mysql.jsonl";
+  } else if (config.type === "postgres") {
+    dbExtension = ".postgres.jsonl";
+  }
+  const dbTmpFilename = `${backupBaseName}${dbExtension}`;
+  const databaseFilename = config.type === "sqlite" ? path.basename(config.database) : `${String(config.database).replaceAll(/[^A-Za-z0-9._-]/g, "_")}${dbExtension}`;
   const archiveBaseName = encryption === "none" ? backupBaseName : `${backupBaseName}-encrypt`;
   const archiveFilename = encryption === "key" ? `${archiveBaseName}.zip.enc` : `${archiveBaseName}.zip`;
   const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
@@ -197,7 +204,6 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     logger,
     signal,
     allowMysqlEngineCheckFailure: opts.allowMysqlEngineCheckFailure,
-    pgDumpPath: opts.pgDumpPath,
   });
 
   const databaseSummary = await collectDatabaseSummary({
@@ -206,7 +212,6 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     tempDir,
     logger,
     signal,
-    pgDumpPath: opts.pgDumpPath,
   });
   logger.info(`数据库备份摘要：${formatDatabaseBackupSummary(databaseSummary)}`);
 

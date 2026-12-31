@@ -5,18 +5,22 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import parser from "cron-parser";
 import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
-import { cache, logger } from "@certd/basic";
-import { BaseSettings, EncryptService, SysSettingsService } from "@certd/lib-server";
+import { cache, logger, utils } from "@certd/basic";
+import { AccessGetter, AccessService, BaseSettings, EncryptService, SysSettingsService } from "@certd/lib-server";
+import { isPlus } from "@certd/plus-core";
+import { ossClientFactory, type IOssClient } from "../../plugins/plugin-lib/oss/index.js";
 import { DbAdapter } from "./index.js";
 import { Cron } from "../cron/cron.js";
+import { AuditType } from "../sys/enterprise/service/audit-constants.js";
+import { AuditService } from "../sys/enterprise/service/audit-service.js";
 import {
   DEFAULT_BACKUP_DIR,
   DEFAULT_FILE_PREFIX,
   DbBackupSigningService,
+  DbBackupUserError,
   assertBackupArchiveEntry,
   checkBackupInstanceIdentity,
   detectBackupEncryption,
-  detectPgDumpAvailable,
   inferBackupSourceFromFilename,
   isStandardBackupFileName,
   listLocalBackupFiles,
@@ -60,6 +64,15 @@ function pruneManualBackupTasks() {
   }
 }
 
+const remoteBackupTypes = ["alioss", "s3", "qiniuoss", "tencentcos", "sftp"] as const;
+
+export type DbBackupRemote = {
+  type: (typeof remoteBackupTypes)[number];
+  accessId: number;
+  dir: string;
+  maxBackupCount?: number | null;
+};
+
 export class DbBackupSetting extends BaseSettings {
   static __key__ = "sys.db.backup";
   static __title__ = "数据库备份设置";
@@ -68,10 +81,10 @@ export class DbBackupSetting extends BaseSettings {
   backupWithUpload = true;
   backupKey = "";
   backupPasswordEncrypted = "";
-  backupPgDumpPath = "";
   scheduleCron = "";
   scheduleRetainDays = 0;
   scheduleMaxBackupCount = 0;
+  remote: DbBackupRemote | null = null;
 }
 
 export type DbBackupRunRequest = {
@@ -80,7 +93,6 @@ export type DbBackupRunRequest = {
   withUpload?: boolean;
   backupPassword?: string;
   backupKey?: string;
-  pgDumpPath?: string;
 };
 
 export type DbBackupPreviewRequest = {
@@ -97,10 +109,23 @@ export type DbBackupRestoreRequest = {
   password?: string;
   privateKey?: string;
   privateKeyPassphrase?: string;
-  pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
 };
+
+type RestoreResult = Awaited<ReturnType<DbBackupSettingService["restoreBackup"]>>;
+type RestoreActor = { userId: number; username?: string; ipAddress?: string };
+type RestoreTask = { taskId: string } & (
+  | { status: "running" }
+  | { status: "completed"; result: RestoreResult }
+  | { status: "failed"; error: string }
+);
+
+let latestRestore: { userId: number; task: RestoreTask } | undefined;
+
+export function isDatabaseRestoreRunning() {
+  return latestRestore?.task.status === "running";
+}
 
 export type DbBackupScheduleRequest = {
   backupDir?: string;
@@ -111,9 +136,9 @@ export type DbBackupScheduleRequest = {
   backupPassword?: string;
   clearBackupPassword?: boolean;
   backupKey?: string;
-  pgDumpPath?: string;
   retainDays?: number;
   maxBackupCount?: number;
+  remote?: DbBackupRemote | null;
 };
 
 @Provide()
@@ -133,6 +158,12 @@ export class DbBackupSettingService {
 
   @Inject()
   cron: Cron;
+
+  @Inject()
+  auditService: AuditService;
+
+  @Inject()
+  accessService: AccessService;
 
   @Config("staticFile")
   staticFileConfig: any;
@@ -283,14 +314,8 @@ export class DbBackupSettingService {
 
   async getBackupInfo() {
     const config = this.getDbBackupConfig();
-    let pgDumpAvailable = true;
-    if (config.type === "postgres") {
-      pgDumpAvailable = await detectPgDumpAvailable();
-    }
     return {
       dbType: config.type,
-      pgDumpAvailable,
-      pgDumpPathRequired: config.type === "postgres" && !pgDumpAvailable,
     };
   }
 
@@ -391,7 +416,11 @@ export class DbBackupSettingService {
       })
       .catch(error => {
         trackedTask.status = "failed";
-        trackedTask.error = "数据库备份失败，请查看服务日志";
+        if (error instanceof DbBackupUserError) {
+          trackedTask.error = error.message;
+        } else {
+          trackedTask.error = "数据库备份失败，请查看服务日志";
+        }
         trackedTask.mtime = new Date().toISOString();
         logger.error(`[db-backup] 手动数据库备份失败 taskId=${taskId}:`, error);
         pruneManualBackupTasks();
@@ -404,27 +433,36 @@ export class DbBackupSettingService {
     const config = this.getDbBackupConfig();
     const backupDir = await this.resolveRequestBackupDir(req.dir);
     const setting = await this.getDbBackupSetting();
+    const filePrefix = normalizeBackupFilePrefix(req.filePrefix ?? setting.backupFilePrefix);
     const backupKey = req.backupKey === undefined ? setting.backupKey || "" : String(req.backupKey || "").trim();
     const backupPassword = req.backupPassword === undefined && !backupKey ? await this.resolveBackupPassword(setting) : req.backupPassword;
-    return await runLocalDatabaseBackup({
+    const result = await runLocalDatabaseBackup({
       config,
       backupDir,
-      filePrefix: req.filePrefix ?? setting.backupFilePrefix,
+      filePrefix,
       withUpload: req.withUpload ?? setting.backupWithUpload,
       backupPassword: backupPassword || undefined,
       backupKey: backupKey || undefined,
       retainDays: 0,
-      pgDumpPath: req.pgDumpPath ?? setting.backupPgDumpPath,
       allowMysqlEngineCheckFailure: false,
       backupSource: "manual",
       signManifest: manifest => this.signingService.signManifest(manifest),
       logger,
     });
+    await this.uploadRemoteBackup(setting.remote, result, filePrefix);
+    return result;
   }
 
   private resolveDatabaseFile(manifest: BackupManifest) {
     const files = (manifest.files || []).filter(file => file.name !== "manifest.json" && !/^upload(?:-\d{8})?\//.test(file.name));
-    const expectedExt = manifest.database_type === "sqlite" ? ".sqlite" : ".sql";
+    let expectedExt = ".sql";
+    if (manifest.database_type === "sqlite") {
+      expectedExt = ".sqlite";
+    } else if (manifest.database_type === "postgres") {
+      expectedExt = ".postgres.jsonl";
+    } else if (manifest.database_type === "mysql" || manifest.database_type === "mariadb") {
+      expectedExt = ".mysql.jsonl";
+    }
     return files.find(file => file.name.toLowerCase().endsWith(expectedExt))?.name || files[0]?.name || null;
   }
 
@@ -586,6 +624,53 @@ export class DbBackupSettingService {
     }
   }
 
+  getRestoreTask(taskId: string, userId: number) {
+    if (!latestRestore || latestRestore.task.taskId !== taskId || latestRestore.userId !== userId) {
+      return undefined;
+    }
+    return latestRestore.task;
+  }
+
+  startRestore(req: DbBackupRestoreRequest, actor: RestoreActor): RestoreTask {
+    if (isDatabaseRestoreRunning()) {
+      throw new DbBackupUserError("数据库正在恢复，请等待当前任务结束");
+    }
+    const taskId = crypto.randomUUID();
+    const task: RestoreTask = { taskId, status: "running" };
+    const entry: { userId: number; task: RestoreTask } = { userId: actor.userId, task };
+    latestRestore = entry;
+    const request = { ...req };
+    setImmediate(async () => {
+      try {
+        const result = await this.restoreBackup(request);
+        logger.info(`[db-backup] 数据库恢复完成 taskId=${taskId}`);
+        if (isPlus()) {
+          const preRestoreFilename = result.preRestoreBackup?.filename || "无";
+          await this.auditService.log({
+            ...actor,
+            type: AuditType.settings.value,
+            scope: "system",
+            action: "恢复数据库备份",
+            content: `从备份恢复数据库：${request.filename}（任务：${taskId}，类型：${result.manifest.database_type}，加密：${result.encryption || "none"}，签名：${result.signature?.status || "unknown"}，实例身份：${result.instanceCheck?.status || "unknown"}，恢复前备份：${preRestoreFilename}）`,
+          }).catch(error => logger.error("写入数据库恢复审计日志失败", error));
+        }
+        entry.task = { taskId, status: "completed", result };
+      } catch (error) {
+        logger.error(`[db-backup] 数据库恢复失败 taskId=${taskId}:`, error);
+        let message = "数据库恢复失败，请查看服务日志";
+        if (error instanceof Error) {
+          message = error.message;
+        }
+        entry.task = { taskId, status: "failed", error: message };
+      } finally {
+        delete request.password;
+        delete request.privateKey;
+        delete request.privateKeyPassphrase;
+      }
+    });
+    return task;
+  }
+
   async restoreBackup(req: DbBackupRestoreRequest) {
     const config = this.getDbBackupConfig();
     const backupDir = await this.resolveRequestBackupDir(req.dir);
@@ -602,7 +687,6 @@ export class DbBackupSettingService {
         password: req.password,
         privateKey: req.privateKey,
         privateKeyPassphrase: req.privateKeyPassphrase,
-        pgDumpPath: req.pgDumpPath,
         overwriteUploads: req.overwriteUploads === true,
         dataDir: this.dataDir,
         backupDir,
@@ -810,19 +894,26 @@ export class DbBackupSettingService {
       backupKey,
       hasBackupPassword: Boolean(setting.backupPasswordEncrypted),
       backupPasswordInvalid,
-      pgDumpPath: setting.backupPgDumpPath || "",
       retainDays: Number(setting.scheduleRetainDays || 0),
       maxBackupCount: Number(setting.scheduleMaxBackupCount || 0),
+      remote: setting.remote ?? null,
     };
   }
 
   async saveBackupSchedule(req: DbBackupScheduleRequest) {
     const setting = await this.getDbBackupSetting();
+    let remote = setting.remote ?? null;
+    if (req.remote !== undefined) {
+      if (req.remote === null) {
+        remote = null;
+      } else {
+        remote = await this.validateRemoteBackup(req.remote);
+      }
+    }
     const backupDir = String(req.backupDir ?? setting.backupDir ?? DEFAULT_BACKUP_DIR).trim() || DEFAULT_BACKUP_DIR;
     await this.validateBackupDir(backupDir);
     const cron = this.normalizeScheduleCron(req.cron);
     const filePrefix = normalizeBackupFilePrefix(req.filePrefix);
-    const pgDumpPath = String(req.pgDumpPath || "").trim();
     const retainDays = normalizeRetainDays(req.retainDays);
     const maxBackupCount = this.normalizeScheduleMaxBackupCount(req.maxBackupCount);
     const encryption = req.encryption;
@@ -859,10 +950,10 @@ export class DbBackupSettingService {
     setting.backupWithUpload = req.withUpload !== false;
     setting.backupKey = backupKey;
     setting.backupPasswordEncrypted = backupPasswordEncrypted;
-    setting.backupPgDumpPath = pgDumpPath;
     setting.scheduleCron = cron;
     setting.scheduleRetainDays = retainDays;
     setting.scheduleMaxBackupCount = maxBackupCount;
+    setting.remote = remote;
     if (this.sysSettingsService) {
       await this.sysSettingsService.saveSetting(setting);
     }
@@ -931,6 +1022,83 @@ export class DbBackupSettingService {
     }
   }
 
+  private async validateRemoteBackup(remote: DbBackupRemote): Promise<DbBackupRemote> {
+    if (!remoteBackupTypes.includes(remote.type) || !Number.isSafeInteger(remote.accessId) || remote.accessId <= 0 || typeof remote.dir !== "string") {
+      throw new DbBackupUserError("远端备份目标配置无效");
+    }
+    const dir = remote.dir.trim().replace(/\/+$/, "");
+    // SFTP 客户端需要通过 SSH 创建目录，此处仅接受可用于远端路径的字符。
+    const validDir = /^\/?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(dir);
+    const invalidSegment = dir.split("/").some(part => part === "." || part === ".." || part.startsWith("-"));
+    if (!validDir || invalidSegment) {
+      throw new DbBackupUserError("远端备份目录格式无效");
+    }
+    const access = await this.accessService.getSimpleInfo(remote.accessId);
+    if (access.userId !== 0 || access.projectId != null || access.type !== remote.type) {
+      throw new DbBackupUserError("请选择与远端备份类型匹配的系统授权");
+    }
+    const maxBackupCount = remote.maxBackupCount ?? 0;
+    if (!Number.isSafeInteger(maxBackupCount) || maxBackupCount < 0) {
+      throw new DbBackupUserError("远端最多保留备份数量必须是非负整数");
+    }
+    return { type: remote.type, accessId: remote.accessId, dir, maxBackupCount };
+  }
+
+  private async uploadRemoteBackup(remote: DbBackupRemote | null, backup: { filename: string; path: string }, filePrefix: string) {
+    if (!remote) {
+      return;
+    }
+    let uploaded = false;
+    try {
+      const { accessId, type, dir, maxBackupCount } = await this.validateRemoteBackup(remote);
+      const accessGetter = new AccessGetter(0, null, this.accessService.getById.bind(this.accessService));
+      const access = await accessGetter.getById(accessId);
+      const client: IOssClient = await ossClientFactory.createOssClientByType(type, {
+        access,
+        ctx: { accessService: accessGetter, logger, utils },
+      });
+      const remotePath = path.posix.join(dir, backup.filename);
+      await client.upload(remotePath, backup.path);
+      uploaded = true;
+      logger.info(`[db-backup] 远端备份上传完成：${backup.filename}`);
+      if (maxBackupCount > 0) {
+        const remoteDir = type === "s3" ? dir.replace(/^\//, "") : dir;
+        await this.pruneRemoteBackupFiles(client, { dir: remoteDir, filePrefix, maxBackupCount });
+      }
+    } catch (error) {
+      const errorCode = (error as NodeJS.ErrnoException)?.code;
+      if (uploaded) {
+        logger.error(`[db-backup] 远端备份清理失败：${backup.filename}，类型：${remote.type}，错误代码：${errorCode || "unknown"}`);
+        throw new DbBackupUserError(`远端备份已上传，但清理旧备份失败：${backup.filename}`);
+      }
+      logger.error(`[db-backup] 远端备份上传失败：${backup.filename}，类型：${remote.type}，错误代码：${errorCode || "unknown"}`);
+      throw new DbBackupUserError(`远端备份上传失败，本地备份已保存：${backup.filename}`);
+    }
+  }
+
+  private async pruneRemoteBackupFiles(client: IOssClient, opts: { dir: string; filePrefix: string; maxBackupCount: number }) {
+    const files = await client.listDir(opts.dir);
+    const directoryPrefix = opts.dir + "/";
+    const backupName = /^(?:manual|timer)_(\d{8}_\d{6}(?:_\d{3})?)_[A-Za-z0-9]{8}_v[\w.+-]+_(?:SQLite|MySQL|MariaDB|PostgreSQL)(?:-encrypt)?\.zip(?:\.enc)?$/;
+    const candidates = new Map<string, string>();
+    for (const file of files) {
+      if (!file.path.startsWith(directoryPrefix + opts.filePrefix + "_")) {
+        continue;
+      }
+      const suffix = file.path.slice(directoryPrefix.length + opts.filePrefix.length + 1);
+      const match = backupName.exec(suffix);
+      if (match) {
+        candidates.set(file.path, match[1]);
+      }
+    }
+    const ordered = Array.from(candidates).sort(([leftPath, leftTime], [rightPath, rightTime]) => {
+      return rightTime.localeCompare(leftTime) || rightPath.localeCompare(leftPath);
+    });
+    for (const [remotePath] of ordered.slice(opts.maxBackupCount)) {
+      await client.remove(remotePath, { joinRootDir: false });
+    }
+  }
+
   async runScheduledBackup() {
     const setting = await this.getDbBackupSetting();
     const config = this.getDbBackupConfig();
@@ -948,13 +1116,18 @@ export class DbBackupSettingService {
       backupPassword: backupPassword || undefined,
       backupKey: backupKey || undefined,
       retainDays,
-      pgDumpPath: setting.backupPgDumpPath || undefined,
       allowMysqlEngineCheckFailure: false,
       backupSource: "timer",
       signManifest: manifest => this.signingService.signManifest(manifest),
       logger,
     });
-    await this.pruneScheduledBackupFiles(backupDir, filePrefix, maxBackupCount);
+    try {
+      await this.uploadRemoteBackup(setting.remote, result, filePrefix);
+    } finally {
+      await this.pruneScheduledBackupFiles(backupDir, filePrefix, maxBackupCount).catch(error => {
+        logger.warn("[db-backup] 清理本地定时备份失败", error);
+      });
+    }
     return result;
   }
 }

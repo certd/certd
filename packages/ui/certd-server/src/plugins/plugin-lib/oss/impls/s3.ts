@@ -94,17 +94,25 @@ export default class S3OssClientImpl extends BaseOssClient<S3Access> {
       Bucket: this.access.bucket, // The name of the bucket. For example, 'sample_bucket_101'.
       Prefix: dirKey, // The name of the object. For example, 'sample_upload.txt'.
     };
-    const res = await this.client.send(new ListObjectsCommand({ ...params }));
-    if (!res.Contents) {
-      return [];
-    }
-    return res.Contents.map(item => {
-      return {
-        path: item.Key,
-        size: item.Size,
-        lastModified: dayjs(item.LastModified).valueOf(),
-      };
-    });
+    const files: OssFileItem[] = [];
+    let marker: string | undefined;
+    do {
+      const pageParams = marker ? { ...params, Marker: marker } : params;
+      const res = await this.client.send(new ListObjectsCommand(pageParams));
+      const contents = res.Contents ?? [];
+      for (const item of contents) {
+        files.push({ path: item.Key, size: item.Size, lastModified: dayjs(item.LastModified).valueOf() });
+      }
+      if (!res.IsTruncated) {
+        break;
+      }
+      const nextMarker = res.NextMarker ?? contents.at(-1)?.Key;
+      if (!nextMarker || nextMarker === marker) {
+        throw new Error("S3 未返回有效的列表分页标记");
+      }
+      marker = nextMarker;
+    } while (true);
+    return files;
   }
   async upload(filePath: string, fileContent: Buffer | string) {
     // @ts-ignore

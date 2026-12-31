@@ -73,15 +73,19 @@ export class AliossClient {
 
   async listDir(dirKey: string) {
     await this.init();
-    const res = await this.client.listV2({
-      prefix: dirKey,
-      // max-keys: 100,
-      // continuation-token: "token",
-      // delimiter: "/",
-      // marker: "marker",
-      // encoding-type: "url",
-    });
-
-    return res.objects;
+    const objects: Array<{ name: string; size: number; lastModified: string }> = [];
+    let token: string | undefined;
+    do {
+      const res = await this.client.listV2({ prefix: dirKey, "continuation-token": token });
+      objects.push(...(res.objects ?? []));
+      if (!res.isTruncated) {
+        break;
+      }
+      if (!res.nextContinuationToken || res.nextContinuationToken === token) {
+        throw new Error("阿里云 OSS 未返回有效的列表分页标记");
+      }
+      token = res.nextContinuationToken;
+    } while (true);
+    return objects;
   }
 }

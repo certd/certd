@@ -10,6 +10,7 @@ import { usePermissionStore } from "/@/plugin/permission/store.permission";
 import util from "/@/plugin/permission/util.permission";
 import { useUserStore } from "/@/store/user";
 import { useProjectStore } from "../store/project";
+import { RESTORE_STATUS_PATH, setupRestoreGuard } from "./restore-status";
 export const PROJECT_PATH_PREFIX = "/cert/project";
 export const SYS_PATH_PREFIX = "/sys";
 
@@ -49,6 +50,9 @@ export function setupCommonGuard(router: Router) {
   const loadedPaths = new Set<string>();
 
   router.beforeEach(async to => {
+    if (to.path === RESTORE_STATUS_PATH) {
+      return true;
+    }
     // 旧版 /certd 地址兼容：自动跳转到 /cert 对应路径（保留 query/hash）
     if (to.path === LEGACY_CERTD_PATH_PREFIX || to.path.startsWith(LEGACY_CERTD_PATH_PREFIX + "/")) {
       const targetPath = "/cert" + to.path.slice(LEGACY_CERTD_PATH_PREFIX.length) || "/cert/pipeline";
@@ -97,6 +101,9 @@ export function setupCommonGuard(router: Router) {
  */
 function setupAccessGuard(router: Router) {
   router.beforeEach(async (to, from) => {
+    if (to.path === RESTORE_STATUS_PATH) {
+      return true;
+    }
     if (to.matched && to.matched.length > 2) {
       to.matched.splice(1, to.matched.length - 2);
     }
@@ -173,6 +180,7 @@ function setupAccessGuard(router: Router) {
  * @param router
  */
 function createRouterGuard(router: Router) {
+  setupRestoreGuard(router);
   /** 通用 */
   setupCommonGuard(router);
   /** 权限访问 */

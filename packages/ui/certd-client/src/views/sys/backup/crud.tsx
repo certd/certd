@@ -1,5 +1,5 @@
 import { CreateCrudOptionsProps, CreateCrudOptionsRet, compute, dict, UserPageQuery, UserPageRes } from "@fast-crud/fast-crud";
-import { Tag } from "ant-design-vue";
+import { Tag, Tooltip } from "ant-design-vue";
 import { useI18n } from "/src/locales";
 import type { DbBackupFileItem } from "./api";
 import { formatSize, formatTime, getBackupSourceColor, getBackupSourceLabel, getSignatureSourceColor, getSignatureSourceLabel } from "./display";
@@ -49,7 +49,7 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
     crudOptions: {
       settings: { plugins: { rowSelection: { enabled: false } } },
       request: { pageRequest },
-      toolbar: { show: false },
+      toolbar: { show: true },
       actionbar: {
         buttons: {
           add: { show: false },
@@ -211,10 +211,16 @@ export default function ({ context }: CreateCrudOptionsProps): CreateCrudOptions
                 return <Tag color="processing">{t("certd.sys.settings.dbBackup.backupStatusRunning")}</Tag>;
               }
               if (row.status === "failed") {
+                const label = t("certd.sys.settings.dbBackup.backupStatusFailed");
+                if (!row.error) {
+                  return <Tag color="error">{label}</Tag>;
+                }
                 return (
-                  <Tag color="error" title={row.error}>
-                    {t("certd.sys.settings.dbBackup.backupStatusFailed")}
-                  </Tag>
+                  <Tooltip title={row.error} trigger={["hover", "focus"]}>
+                    <Tag color="error" tabindex={0}>
+                      {label}
+                    </Tag>
+                  </Tooltip>
                 );
               }
               return <Tag color="success">{t("certd.sys.settings.dbBackup.backupStatusCompleted")}</Tag>;

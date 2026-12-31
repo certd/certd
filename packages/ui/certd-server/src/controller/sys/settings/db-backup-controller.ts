@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { ALL, Body, Controller, Get, Inject, Post, Provide, Query } from "@midwayjs/core";
 import { BaseController, PermissionException } from "@certd/lib-server";
 import { securityCache } from "@certd/basic";
-import { DbBackupSettingService } from "../../../modules/db/db-backup-setting-service.js";
+import { DbBackupSettingService, type DbBackupRestoreRequest } from "../../../modules/db/db-backup-setting-service.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 
 const PREVIEW_FAILURE_LIMIT = 5;
@@ -127,7 +127,6 @@ export class SysDbBackupController extends BaseController {
         dir: body?.dir,
         filePrefix: body?.filePrefix,
         withUpload: body?.withUpload,
-        pgDumpPath: body?.pgDumpPath,
       };
       if (body?.backupPassword !== undefined) {
         runReq.backupPassword = body.backupPassword;
@@ -184,15 +183,14 @@ export class SysDbBackupController extends BaseController {
     }
   }
 
-  @Post("/restore", { description: "sys:settings:edit", summary: "恢复数据库备份" })
+  @Post("/restore", { description: "sys:settings:edit", summary: "提交数据库恢复任务" })
   async restore(@Body(ALL) body: any) {
-    let restoreReq: any;
+    let restoreReq: DbBackupRestoreRequest | undefined;
     try {
       this.assertStepUp(body?.verifyToken, "恢复数据库备份");
       restoreReq = {
         dir: body?.dir,
         filename: body?.filename,
-        pgDumpPath: body?.pgDumpPath,
         overwriteUploads: body?.overwriteUploads === true,
         acceptInstanceMismatchRisk: body?.acceptInstanceMismatchRisk === true,
       };
@@ -205,12 +203,30 @@ export class SysDbBackupController extends BaseController {
       if (body?.privateKeyPassphrase !== undefined) {
         restoreReq.privateKeyPassphrase = body.privateKeyPassphrase;
       }
-      const res = await this.service.restoreBackup(restoreReq);
+      const task = this.service.startRestore(restoreReq, {
+        userId: this.getUserId(),
+        username: this.ctx?.user?.username,
+        ipAddress: this.ctx?.ip,
+      });
+      await this.auditLog({
+        content: `提交数据库恢复任务：${restoreReq.filename}（任务：${task.taskId}，实例风险确认：${restoreReq.acceptInstanceMismatchRisk === true ? "已确认" : "未确认"}）`,
+      });
+      return this.ok(task);
+    } finally {
+      this.clearSensitiveBody(body);
+      this.clearSensitiveBody(restoreReq);
+    }
+  }
+
+  @Post("/restore/task", { description: "sys:settings:view", summary: "查询数据库恢复任务" })
+  async getRestoreTask(@Body("taskId") taskId: string) {
+    const task = this.service.getRestoreTask(taskId, this.getUserId());
+    if (task?.status !== "completed") {
+      return this.ok(task ?? null);
+    }
+    const res = task.result;
     const preRestoreFilename = res.preRestoreBackup?.filename;
     const instanceStatus = res.instanceCheck?.status || "unknown";
-    await this.auditLog({
-      content: `从备份恢复数据库：${body?.filename}（类型:${res.manifest.database_type}，加密:${res.encryption || "none"}，签名:${res.signature?.status || "unknown"}，实例身份:${instanceStatus}，实例风险确认:${body?.acceptInstanceMismatchRisk === true ? "已确认" : "未确认"}${preRestoreFilename ? `，恢复前自动备份:${preRestoreFilename}` : ""}）`,
-    });
     const uploads = res.uploads;
     let uploadMessage = "";
     if (uploads) {
@@ -220,35 +236,18 @@ export class SysDbBackupController extends BaseController {
         uploadMessage = `上传文件已解压到 ${uploads.dir}（${uploads.fileCount}个文件），请手动复制覆盖需要的文件。`;
       }
     }
-    const credentialReleaseTip = body?.privateKey || body?.password ? "，同时减少本次请求中用于解密的凭据在进程内存中的驻留" : "";
-    let message = `数据库已恢复，请立即重启Certd服务以确保数据库连接和缓存生效${credentialReleaseTip}。`;
+    let message = "数据库已恢复，请立即重启Certd服务以确保数据库连接和缓存生效。";
     if (preRestoreFilename) {
-      message = `数据库已恢复；恢复前已自动生成备份：${preRestoreFilename}。请立即重启Certd服务以确保数据库连接和缓存生效${credentialReleaseTip}。`;
+      message = `数据库已恢复；恢复前已自动生成备份：${preRestoreFilename}。请立即重启Certd服务以确保数据库连接和缓存生效。`;
       if (res.preRestoreBackup?.recoverableAfterRestore === false) {
-        message = `数据库已恢复；恢复前已自动生成备份：${preRestoreFilename}，但备份实例身份与当前实例不一致（${instanceStatus}），当前实例原有的系统加密密钥和签名密钥可能已被源实例数据库覆盖。如未来需要回退，请使用原实例密钥材料，并导入原实例签名公钥后手动恢复恢复前备份。请立即重启Certd服务${credentialReleaseTip}。`;
+        message = `数据库已恢复；恢复前已自动生成备份：${preRestoreFilename}，但备份实例身份与当前实例不一致（${instanceStatus}），当前实例原有的系统加密密钥和签名密钥可能已被源实例数据库覆盖。如未来需要回退，请使用原实例密钥材料，并导入原实例签名公钥后手动恢复恢复前备份。请立即重启Certd服务。`;
       }
     }
     if (res.runtimeReloadWarning) {
       message += res.runtimeReloadWarning;
     }
     message += uploadMessage;
-    return this.ok({
-      filename: body?.filename,
-      databaseType: res.manifest.database_type,
-      encryption: res.encryption,
-      instanceCheck: res.instanceCheck,
-      preRestoreBackupFilename: preRestoreFilename,
-      preRestoreBackup: res.preRestoreBackup,
-      preRestoreBackupRecoverable: res.preRestoreBackup?.recoverableAfterRestore ?? true,
-      preRestoreBackupWarning: res.preRestoreBackup?.warning,
-      runtimeReloadWarning: res.runtimeReloadWarning,
-      uploads,
-      message,
-    });
-    } finally {
-      this.clearSensitiveBody(body);
-      this.clearSensitiveBody(restoreReq);
-    }
+    return this.ok({ taskId, status: task.status, message });
   }
 
   @Post("/delete", { description: "sys:settings:edit", summary: "删除数据库备份文件" })
@@ -274,10 +273,12 @@ export class SysDbBackupController extends BaseController {
         cron: body?.cron,
         filePrefix: body?.filePrefix,
         withUpload: body?.withUpload,
-        pgDumpPath: body?.pgDumpPath,
         retainDays: body?.retainDays,
         maxBackupCount: body?.maxBackupCount,
       };
+      if (body?.remote !== undefined) {
+        scheduleReq.remote = body.remote;
+      }
       if (body?.backupPassword !== undefined) {
         scheduleReq.backupPassword = body.backupPassword;
       }

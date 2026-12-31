@@ -81,6 +81,7 @@ Certd 是可私有化部署的 SSL/TLS 证书自动化管理平台。核心模�
 
 - `src/controller/sys` 下 HTTP Controller 方法：查询使用 `sys:settings:view`，新增、修改、删除及其他副作用操作使用 `sys:settings:edit`；不得使用 `authOnly` 或普通用户权限。**`src/controller/sys/authority` 是例外，保持原有权限字符串，不统一替换。**
 - 表结构变更必须配套 `db/migration/*.sql`，不依赖 TypeORM 自动同步（`synchronize: false`）。
+- 编写或生成 `db/migration-mysql/*.sql` 时，每条 `CREATE TABLE` 都必须显式指定 `ENGINE = InnoDB`，不依赖数据库的默认存储引擎。已有表需要转换引擎时，新增迁移执行 `ALTER TABLE ... ENGINE = InnoDB`，不修改已发布的迁移脚本。
 - `/basic/file/upload` 返回临时 key；业务保存前调用 `FileService.saveFile(userId, key, "public" | "private")` 转为永久 key，不能直接保存 `tmpfile_key_...`。
 - 参数超过 3 个时，优先改为对象参数。只有需要事务传播时才定义 `ctx`，事务方法统一 `method(ctx, req)`：`ctx` 在前，复用 `BaseService` 导出的 `ServiceContext`（含 `manager?: EntityManager`），业务参数放 `req`。普通查询、纯函数、简单私有方法继续使用明确参数。
 - 事务 Repository 用 `BaseService.getRepo(ctx, EntityClass)`；需要“有事务复用、无事务开启”时，用 `BaseService.transactionWithCtx(ctx, callback)`。

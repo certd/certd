@@ -10,7 +10,9 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, provide, Ref, ref } from "vue";
+import { computed, onMounted, onUnmounted, provide, Ref, ref } from "vue";
+import { useRouter } from "vue-router";
+import { refreshDatabaseRestoreStatus, RESTORE_STATUS_PATH, restoreSubmitting } from "/@/router/restore-status";
 import { preferences, usePreferences } from "/@/vben/preferences";
 import { useAntdDesignTokens } from "/@/vben/hooks";
 import { Modal, theme, notification, message } from "ant-design-vue";
@@ -23,6 +25,21 @@ import { mitter } from "./utils/util.mitt";
 defineOptions({
   name: "App",
 });
+
+const router = useRouter();
+let restoreStatusTimer: ReturnType<typeof setInterval> | undefined;
+onMounted(() => {
+  restoreStatusTimer = setInterval(async () => {
+    if (router.currentRoute.value.path === RESTORE_STATUS_PATH || restoreSubmitting.value) {
+      return;
+    }
+    const running = await refreshDatabaseRestoreStatus().catch(() => false);
+    if (running && !restoreSubmitting.value && router.currentRoute.value.path !== RESTORE_STATUS_PATH) {
+      await router.replace(RESTORE_STATUS_PATH).catch(() => undefined);
+    }
+  }, 3000);
+});
+onUnmounted(() => clearInterval(restoreStatusTimer));
 
 const [modal, contextHolder] = Modal.useModal();
 provide("modal", modal);
