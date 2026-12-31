@@ -17,6 +17,8 @@ import { InviteService, RiskRecordService } from "@certd/commercial-core";
 import { EntityManager } from "typeorm";
 import { normalizeMappedIp, resolveClientIp } from "../../acme-server/protocol/acme-access.js";
 import { isIP } from "node:net";
+import { IMidwayKoaContext } from "@midwayjs/koa";
+import { AdminNotificationService } from "../../pipeline/service/admin-notification-service.js";
 
 const PASSWORD_LOGIN_GRACE_PERIOD_SECONDS = 10 * 60;
 const PASSWORD_BRUTE_FORCE_WINDOW_MS = 15 * 60 * 1000;
@@ -33,6 +35,9 @@ const PASSKEY_CHALLENGE_WINDOW_MS = 5 * 60 * 1000;
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
 export class LoginService {
+  @Inject()
+  ctx: IMidwayKoaContext;
+
   @Inject()
   userService: UserService;
   @Inject()
@@ -64,6 +69,9 @@ export class LoginService {
 
   @Inject("notificationService")
   notificationService: any;
+
+  @Inject()
+  adminNotificationService: AdminNotificationService;
 
   @Inject()
   inviteService: InviteService;
@@ -138,6 +146,7 @@ export class LoginService {
 
   async register(type: string, user: UserEntity, inviteCode?: string, withTx?: (tx: EntityManager) => Promise<void>) {
     const newUser = await this.userService.register(type, user, withTx);
+    await this.recordUsernameRisk(newUser, "register");
     if (!inviteCode) {
       return newUser;
     }
@@ -247,32 +256,57 @@ export class LoginService {
     }
 
     try {
-      const admins = await this.userService.getAdmins();
-      if (admins.length === 0) {
-        return;
-      }
       const url = await this.notificationService.getBindUrl("#/sys/security/monitor");
-      await Promise.all(
-        admins.map(admin =>
-          this.notificationService.send(
-            {
-              useDefault: true,
-              useEmail: true,
-              emailAddress: admin.email,
-              logger,
-              body: {
-                title: "检测到密码爆破尝试",
-                content: `同一来源 IP 在 15 分钟内累计 ${attemptCount} 次登录密码错误。\n来源 IP：${normalizedIp}\n请在安全监控中心核查风险记录，并决定是否封禁该 IP。`,
-                url,
-                notificationType: "password-brute-force",
-              },
-            },
-            admin.id
-          )
-        )
-      );
+      await this.adminNotificationService.send({
+        logger,
+        body: {
+          title: "检测到密码爆破尝试",
+          content: `同一来源 IP 在 15 分钟内累计 ${attemptCount} 次登录密码错误。\n来源 IP：${normalizedIp}\n请在安全监控中心核查风险记录，并决定是否封禁该 IP。`,
+          url,
+          notificationType: "password-brute-force",
+        },
+      });
     } catch (error) {
       logger.error("发送密码爆破安全提醒失败", error);
+    }
+  }
+
+  private async recordUsernameRisk(user: UserEntity, action: "register" | "login") {
+    // 注册和登录共用用户名特征规则，覆盖短信、OAuth 和多重认证登录入口。
+    if (!user.username?.toLowerCase().includes("probe")) {
+      return;
+    }
+    const actionName = action === "register" ? "注册" : "登录";
+    const type = `suspicious-${action}`;
+    const ip = this.resolveRequestIp(this.ctx) || "unknown";
+    const detail = `用户「${user.username}」${actionName}，用户名包含风险特征 probe，请核实。`;
+    try {
+      await this.riskRecordService.add({
+        type,
+        level: "medium",
+        userId: user.id,
+        ip,
+        path: this.ctx?.path,
+        status: "alerted",
+        detail,
+      });
+    } catch (error) {
+      logger.error("保存用户名风险记录失败", error);
+    }
+
+    try {
+      const url = await this.notificationService.getBindUrl("#/sys/security/monitor");
+      await this.adminNotificationService.send({
+        logger,
+        body: {
+          title: `检测到可疑用户${actionName}`,
+          content: `${detail}\n风险等级：中风险\n用户ID：${user.id}\n来源IP：${ip}`,
+          url,
+          notificationType: type,
+        },
+      });
+    } catch (error) {
+      logger.error("发送用户名风险提醒失败", error);
     }
   }
 
@@ -415,6 +449,8 @@ export class LoginService {
     const token = jwt.sign(tokenInfo, jwtSecret, {
       expiresIn: expire,
     });
+
+    await this.recordUsernameRisk(user, "login");
 
     return {
       token,

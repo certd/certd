@@ -30,6 +30,11 @@ export default function ({ crudExpose }: CreateCrudOptionsProps): CreateCrudOpti
   const userValidTimeEnabled = computed(() => {
     return settingStore.sysPublic.userValidTimeEnabled === true;
   });
+  const roleDict = dict({
+    url: "/basic/user/getSimpleRoles",
+    value: "id",
+    label: "name",
+  });
   return {
     crudOptions: {
       request: {
@@ -61,6 +66,10 @@ export default function ({ crudExpose }: CreateCrudOptionsProps): CreateCrudOpti
           },
         },
       },
+      tabs: {
+        show: true,
+        name: "roleId",
+      },
       table: {
         scroll: {
           //使用固定列时需要设置此值，并且大于等于列宽度之和的值
@@ -68,6 +77,17 @@ export default function ({ crudExpose }: CreateCrudOptionsProps): CreateCrudOpti
         },
       },
       columns: {
+        roleId: {
+          title: t("certd.sys.authority.roles"),
+          type: "dict-select",
+          dict: roleDict,
+          column: { show: false },
+          form: { show: false },
+          search: {
+            show: false,
+            component: { allowClear: true },
+          },
+        },
         id: {
           title: "id",
           type: "text",
@@ -269,14 +289,11 @@ export default function ({ crudExpose }: CreateCrudOptionsProps): CreateCrudOpti
         roles: {
           title: t("certd.sys.authority.roles"),
           type: "dict-select",
-          dict: dict({
-            url: "/basic/user/getSimpleRoles",
-            value: "id",
-            label: "name",
-          }), // 数据字典
+          dict: roleDict,
           form: {
             component: { mode: "multiple" },
           },
+          search: { show: false }, // 开启查询
           column: {
             width: 250,
             sortable: true,

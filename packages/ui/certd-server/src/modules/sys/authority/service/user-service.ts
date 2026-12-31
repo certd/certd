@@ -4,6 +4,7 @@ import { EntityManager, In, MoreThan, Not, Repository } from "typeorm";
 import { UserEntity } from "../entity/user.js";
 import * as _ from "lodash-es";
 import { BaseService, CommonException, Constants, FileService, SysInstallInfo, SysSettingsService } from "@certd/lib-server";
+import type { PageReq } from "@certd/lib-server";
 import { RoleService } from "./role-service.js";
 import { PermissionService } from "./permission-service.js";
 import { UserRoleService } from "./user-role-service.js";
@@ -57,6 +58,31 @@ export class UserService extends BaseService<UserEntity> {
   //@ts-ignore
   getRepository() {
     return this.repository;
+  }
+
+  async page(pageReq: PageReq<UserEntity> & { query?: { roleId?: number } }) {
+    const { roleId, ...query } = pageReq.query ?? {};
+    if (roleId == null) {
+      return super.page(pageReq);
+    }
+    if (!Number.isSafeInteger(roleId) || roleId <= 0) {
+      throw new CommonException("角色 ID 必须为正整数");
+    }
+
+    return super.page({
+      ...pageReq,
+      query,
+      buildQuery: qb => {
+        pageReq.buildQuery?.(qb);
+        const userRole = qb
+          .subQuery()
+          .select("1")
+          .from(UserRoleEntity, "userRole")
+          .where("userRole.userId = main.id")
+          .andWhere("userRole.roleId = :roleId");
+        qb.andWhere(`EXISTS ${userRole.getQuery()}`, { roleId });
+      },
+    });
   }
 
   /**

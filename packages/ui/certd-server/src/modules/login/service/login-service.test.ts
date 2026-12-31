@@ -3,6 +3,7 @@ import jwt from "jsonwebtoken";
 import esmock from "esmock";
 import { LoginService } from "./login-service.js";
 import { cache, securityCache } from "@certd/basic";
+import { AdminNotificationService } from "../../pipeline/service/admin-notification-service.js";
 
 function createLoginService() {
   const service = new LoginService();
@@ -77,6 +78,82 @@ describe("LoginService.register", () => {
     assert.equal(calls.withTx.length, 1);
     assert.equal(calls.withTx[0], txManager);
     assert.equal(calls.bindInvitee.length, 0);
+  });
+});
+
+describe("用户名风险识别", () => {
+  function createRiskService(username = "test_ProBe_user") {
+    const service = createPasswordLoginService(false);
+    const user = { id: 1001, username, status: 1 };
+    const records: Record<string, unknown>[] = [];
+    const notifications: { options: any; userId: number }[] = [];
+    Object.assign(service, { ctx: { ip: "192.0.2.81", path: "/api/register" } });
+    service.userService = {
+      register: async () => user,
+      getAdmins: async () => [{ id: 1, email: "admin@example.invalid" }],
+    } as any;
+    service.riskRecordService = { add: async (record: Record<string, unknown>) => records.push(record) } as any;
+    service.notificationService = {
+      getBindUrl: async () => "https://example.invalid/#/sys/security/monitor",
+      send: async (options: any, userId: number) => notifications.push({ options, userId }),
+    };
+    service.adminNotificationService = Object.assign(new AdminNotificationService(), {
+      userService: service.userService,
+      notificationService: service.notificationService,
+    });
+    return { service, user, records, notifications };
+  }
+
+  it("包含 probe 的用户名注册后记录中风险并通知管理员", async () => {
+    const { service, user, records, notifications } = createRiskService();
+    assert.equal(await service.register("username", user as any), user);
+    assert.equal(records.length, 1);
+    assert.equal(records[0].type, "suspicious-register");
+    assert.equal(records[0].level, "medium");
+    assert.equal(records[0].userId, user.id);
+    assert.equal(records[0].ip, "192.0.2.81");
+    assert.match(String(records[0].detail), /test_ProBe_user/);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].userId, 1);
+    assert.equal(notifications[0].options.useDefault, true);
+    assert.match(notifications[0].options.body.content, /中风险/);
+  });
+
+  it("包含 probe 的用户登录签发 token 时记录并通知", async () => {
+    const { service, user, records, notifications } = createRiskService("probe");
+    const result = await service.generateToken(user as any);
+    assert.equal(result.userId, user.id);
+    assert.equal(records[0].type, "suspicious-login");
+    assert.equal(records[0].level, "medium");
+    assert.equal(notifications.length, 1);
+  });
+
+  it("普通用户名注册和登录保持正常", async () => {
+    const { service, user, records, notifications } = createRiskService("alice");
+    await service.register("username", user as any);
+    await service.generateToken(user as any);
+    assert.equal(records.length, 0);
+    assert.equal(notifications.length, 0);
+  });
+
+  it("注册失败或禁用用户登录时不记录成功事件", async () => {
+    const { service, user, records } = createRiskService();
+    service.userService.register = async () => {
+      throw new Error("注册失败");
+    };
+    await assert.rejects(() => service.register("username", user as any), /注册失败/);
+    await assert.rejects(() => service.generateToken({ ...user, status: 0 } as any), /禁用/);
+    assert.equal(records.length, 0);
+  });
+
+  it("通知发送失败仍完成注册和登录并保留风险记录", async () => {
+    const { service, user, records } = createRiskService();
+    service.notificationService.send = async () => {
+      throw new Error("通知不可用");
+    };
+    await service.register("username", user as any);
+    await service.generateToken(user as any);
+    assert.equal(records.length, 2);
   });
 });
 
@@ -213,6 +290,10 @@ describe("LoginService password brute-force risk detection", () => {
       getBindUrl: async (path: string) => `https://example.invalid/${path}`,
       send: async (request: any, userId: number) => notifications.push({ request, userId }),
     } as any;
+    service.adminNotificationService = Object.assign(new AdminNotificationService(), {
+      userService: service.userService,
+      notificationService: service.notificationService,
+    });
     (service as any).trustProxyCidrs = ["127.0.0.0/8", "::1/128"];
     return { service, risks, notifications };
   }
