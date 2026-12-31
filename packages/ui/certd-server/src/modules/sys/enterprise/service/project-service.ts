@@ -1,15 +1,9 @@
 import { BaseService, Constants, SysSettingsService } from "@certd/lib-server";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
-import { LRUCache } from "lru-cache";
 import { Repository } from "typeorm";
 import { ProjectEntity, ProjectMemberItem } from "../entity/project.js";
 import { ProjectMemberService } from "./project-member-service.js";
-
-const projectCache = new LRUCache<string, any>({
-  max: 1000,
-  ttl: 1000 * 60 * 10,
-});
 
 const ENTERPRISE_USER_ID = Constants.enterpriseUserId; //企业模式下 企业userId 固定为-1
 
@@ -45,15 +39,7 @@ export class ProjectService extends BaseService<ProjectEntity> {
       throw new Error("项目名称已存在");
     }
     bean.disabled = false;
-    const res = await super.add(bean);
-    projectCache.clear();
-    return res;
-  }
-
-  async update(bean: ProjectEntity) {
-    const res = await super.update(bean);
-    projectCache.clear();
-    return res;
+    return await super.add(bean);
   }
 
   async setDisabled(id: number, disabled: boolean) {
@@ -187,35 +173,31 @@ export class ProjectService extends BaseService<ProjectEntity> {
       return true;
     }
 
-    const cacheKey = `projectPermission:${projectId}:${userId}`;
-    let savedPermission = projectCache.get(cacheKey);
-
-    if (!savedPermission) {
-      const project = await this.findOne({
-        select: ["id", "userId", "adminId", "disabled"],
-        where: {
-          id: projectId,
-        },
-      });
-      if (!project) {
-        throw new Error("项目不存在");
-      }
-      if (project.adminId === userId) {
-        //创建者拥有管理权限
-        savedPermission = "admin";
-      } else {
-        if (project.disabled) {
-          throw new Error("项目已禁用");
-        }
-        const member = await this.projectMemberService.getMember(projectId, userId);
-        if (!member || member.status !== "approved") {
-          throw new Error(`用户${userId}还不是项目${projectId}的成员`);
-        }
-        savedPermission = member.permission;
-      }
+    // 每次鉴权读取最新状态，确保成员撤权和项目禁用在各实例及时生效。
+    let currentPermission: string;
+    const project = await this.findOne({
+      select: ["id", "userId", "adminId", "disabled"],
+      where: {
+        id: projectId,
+      },
+    });
+    if (!project) {
+      throw new Error("项目不存在");
     }
-    projectCache.set(cacheKey, savedPermission, { ttl: 3 * 60 * 1000 });
-    if (!savedPermission) {
+    if (project.adminId === userId) {
+      //创建者拥有管理权限
+      currentPermission = "admin";
+    } else {
+      if (project.disabled) {
+        throw new Error("项目已禁用");
+      }
+      const member = await this.projectMemberService.getMember(projectId, userId);
+      if (!member || member.status !== "approved") {
+        throw new Error(`用户${userId}还不是项目${projectId}的成员`);
+      }
+      currentPermission = member.permission;
+    }
+    if (!currentPermission) {
       throw new Error(`权限不足，需要${permission}权限`);
     }
 
@@ -223,13 +205,13 @@ export class ProjectService extends BaseService<ProjectEntity> {
       return true;
     }
     if (permission === "write") {
-      if (savedPermission === "admin" || savedPermission === "write") {
+      if (currentPermission === "admin" || currentPermission === "write") {
         return true;
       } else {
         throw new Error(`权限不足，需要${permission}权限`);
       }
     }
-    if (savedPermission !== permission) {
+    if (currentPermission !== permission) {
       throw new Error(`权限不足，需要${permission}权限`);
     }
     return true;
