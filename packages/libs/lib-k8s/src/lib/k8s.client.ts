@@ -12,6 +12,39 @@ export type K8sClientOpts = {
   skipTLSVerify?: boolean;
   debug?: boolean;
 };
+
+type KubeConfigEntries = {
+  users?: { user?: Record<string, unknown> }[];
+  clusters?: { cluster?: Record<string, unknown> }[];
+};
+
+function checkInlineCredentials(config: string) {
+  // SDK 在 loadFromString 时就可能读取 token 文件，必须先检查原始配置。
+  const entries = loadYaml<KubeConfigEntries>(config);
+  if (Array.isArray(entries?.users)) {
+    const forbiddenFields = ["exec", "auth-provider", "token-file", "tokenFile", "client-certificate", "client-key"];
+    for (const entry of entries.users) {
+      const user = entry?.user;
+      if (user == null) {
+        continue;
+      }
+      for (const field of forbiddenFields) {
+        if (Object.hasOwn(user, field)) {
+          throw new Error(`kubeconfig 不支持字段 ${field}，请使用内联凭据`);
+        }
+      }
+    }
+  }
+  if (Array.isArray(entries?.clusters)) {
+    for (const entry of entries.clusters) {
+      const cluster = entry?.cluster;
+      if (cluster != null && Object.hasOwn(cluster, "certificate-authority")) {
+        throw new Error("kubeconfig 不支持字段 certificate-authority，请使用内联凭据");
+      }
+    }
+  }
+}
+
 export class K8sClient {
   kubeconfig!: KubeConfig;
   kubeConfigStr: string;
@@ -35,6 +68,7 @@ export class K8sClient {
   }
 
   getKubeConfig() {
+    checkInlineCredentials(this.kubeConfigStr);
     const kubeconfig = new KubeConfig();
     kubeconfig.loadFromString(this.kubeConfigStr);
     this.kubeconfig = kubeconfig;

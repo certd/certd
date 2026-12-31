@@ -4,5 +4,6 @@
     "sourceMap": false,
     "inlineSourceMap": false,
     "declarationMap": true
-  }
+  },
+  "exclude": ["*.js", "*.ts", "dist", "node_modules", "src/test", "src/**/*.test.ts"]
 }
