@@ -452,6 +452,35 @@ async function openSafeOutputRoot(outputDir: string, useDirFd: boolean): Promise
   }
   const relative = resolved.slice(fsRoot.length);
   const segments = relative.split(path.sep).filter(Boolean);
+  if (useDirFd) {
+    let current: SafeDirectory | null = null;
+    try {
+      const rootHandle = await fs.promises.open(fsRoot, SAFE_DIR_OPEN_FLAGS);
+      current = {
+        handle: rootHandle,
+        displayPath: fsRoot,
+        refPath: `/proc/self/fd/${rootHandle.fd}`,
+      };
+      const rootStat = await rootHandle.stat();
+      if (!rootStat.isDirectory()) {
+        throw new CliError(`文件系统根路径不是目录：${fsRoot}`, 1);
+      }
+      for (const segment of segments) {
+        const next = await openOrCreateSafeChildDirectory(current, segment, true);
+        await current.handle.close().catch(() => undefined);
+        current = next;
+      }
+      return current;
+    } catch (e) {
+      if (current) {
+        await current.handle.close().catch(() => undefined);
+      }
+      if (e instanceof CliError) {
+        throw e;
+      }
+      throw new CliError(`无法安全打开输出目录：${resolved}（${(e as any)?.message || e}）`, 1);
+    }
+  }
   let currentPath = fsRoot;
   for (const segment of segments) {
     currentPath = path.join(currentPath, segment);
@@ -489,7 +518,7 @@ async function openSafeOutputRoot(outputDir: string, useDirFd: boolean): Promise
     return {
       handle,
       displayPath: resolved,
-      refPath: useDirFd ? `/proc/self/fd/${handle.fd}` : resolved,
+      refPath: resolved,
     };
   } catch (e) {
     await handle.close().catch(() => undefined);

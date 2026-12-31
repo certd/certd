@@ -390,4 +390,36 @@ describe("离线备份校验 CLI", () => {
       await fs.promises.rm(path.join(root, "direct-output-link"), { force: true });
     }
   });
+
+  it("打开输出根目录期间父目录被替换为符号链接时不会切换到外部目录", async () => {
+    const baseDir = path.join(root, "root-toctou");
+    const parentDir = path.join(baseDir, "race-parent");
+    const originalParentDir = path.join(baseDir, "race-parent-original");
+    const outsideParentDir = path.join(baseDir, "outside-parent");
+    const outputDir = path.join(parentDir, "output");
+    const outsideOutputDir = path.join(outsideParentDir, "output");
+    await fs.promises.mkdir(outputDir, { recursive: true });
+    await fs.promises.mkdir(outsideOutputDir, { recursive: true });
+    const originalOpen = fs.promises.open;
+    let swapped = false;
+    try {
+      (fs.promises as any).open = async (target: any, ...args: any[]) => {
+        if (!swapped && String(target).endsWith(`${path.sep}output`)) {
+          swapped = true;
+          await fs.promises.rename(parentDir, originalParentDir);
+          await fs.promises.symlink(outsideParentDir, parentDir, "dir");
+        }
+        return await originalOpen(target, ...args);
+      };
+      const result = await captureCli(["extract", fixtures.plainEnvelope, "--public-key", fixtures.trustedKeyFile, "--output", outputDir, "--json"]);
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.equal(swapped, true);
+      assert.deepEqual(await fs.promises.readdir(outsideOutputDir), []);
+      assert.equal(await fs.promises.readFile(path.join(originalParentDir, "output", "database.sqlite"), "utf8"), fixtures.dumpContent);
+      assert.equal(await fs.promises.readFile(path.join(originalParentDir, "output", "upload", "config.json"), "utf8"), '{"env":"prod"}');
+    } finally {
+      (fs.promises as any).open = originalOpen;
+      await fs.promises.rm(baseDir, { recursive: true, force: true });
+    }
+  });
 });
