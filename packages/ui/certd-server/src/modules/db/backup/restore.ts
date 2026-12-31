@@ -31,7 +31,8 @@ import {
   type BackupManifest,
   type BackupZipLimits,
 } from "./archive.js";
-import { checkBackupInstanceIdentity, verifyBackupManifestSignature, type BackupInstanceCheck, type BackupSignatureState } from "./signing.js";
+import { checkBackupInstanceIdentity, getSigningPublicKeyId, verifyBackupManifestSignature, type BackupInstanceCheck, type BackupSignatureState } from "./signing.js";
+import { isBackupEnvelope, verifyBackupEnvelope, type BackupEnvelopeVerification } from "./envelope.js";
 
 export type RestoreJournalState = "PREPARING" | "DB_RESTORED" | "UPLOAD_COMMITTED" | "COMPLETED" | "CRITICAL";
 
@@ -343,16 +344,38 @@ async function openBackupArchiveZip(opts: {
 }
 
 export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise<BackupArchiveAccess> {
-  const encryption = await detectBackupEncryption(opts.filePath);
+  let sourcePath = opts.filePath;
+  let sourceEncryption: BackupEncryption | undefined;
   let tempDir = opts.tempDir;
   let createdTempDir = false;
-  if (encryption === "key" && !tempDir) {
-    tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "certd_db_open_"));
-    createdTempDir = true;
-  }
+  const ensureTempDir = async () => {
+    if (!tempDir) {
+      tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "certd_db_open_"));
+      createdTempDir = true;
+    }
+    return tempDir;
+  };
   try {
+    if (await isBackupEnvelope(sourcePath)) {
+      const envelopeTempDir = await ensureTempDir();
+      const payloadPath = path.join(envelopeTempDir, "envelope_payload.backup");
+      const envelopeVerification = await verifyBackupEnvelope(sourcePath, { extractToPath: payloadPath });
+      if (!envelopeVerification.valid || !envelopeVerification.info) {
+        throw new Error(`备份外层签名校验失败（${envelopeVerification.reason || "签名不匹配"}）`);
+      }
+      const actualEncryption = await detectBackupEncryption(payloadPath);
+      if (actualEncryption === "unknown" || actualEncryption !== envelopeVerification.info.encryptionMode) {
+        throw new Error("备份Envelope声明的加密模式与Payload实际格式不一致");
+      }
+      sourcePath = payloadPath;
+      sourceEncryption = actualEncryption;
+    }
+    const encryption = sourceEncryption ?? (await detectBackupEncryption(sourcePath));
+    if (encryption === "key") {
+      await ensureTempDir();
+    }
     const opened = await openBackupArchiveZip({
-      filePath: opts.filePath,
+      filePath: sourcePath,
       tempDir: tempDir || "",
       encryption,
       password: opts.password,
@@ -1340,7 +1363,16 @@ export async function restoreDatabaseFromBackup(opts: {
   beforeRestore?: (manifest: BackupManifest) => Promise<void>;
   logger: ILogger;
   signal?: AbortSignal;
-}): Promise<{ manifest: BackupManifest; databaseFile: string; encryption: BackupEncryption; signature: BackupSignatureState; instanceCheck: BackupInstanceCheck; uploads?: UploadRestoreResult }> {
+}): Promise<{
+  manifest: BackupManifest;
+  databaseFile: string;
+  encryption: BackupEncryption;
+  signature: BackupSignatureState;
+  instanceCheck: BackupInstanceCheck;
+  format: "legacy" | "envelope";
+  envelopeVerification?: BackupEnvelopeVerification;
+  uploads?: UploadRestoreResult;
+}> {
   const restoreTimeoutMs = opts.timeoutMs ?? 30 * 60 * 1000;
   const restoreDeadline = Date.now() + restoreTimeoutMs;
   const remainingTimeoutMs = () => {
@@ -1359,9 +1391,53 @@ export async function restoreDatabaseFromBackup(opts: {
     if (opts.backupDir) {
       await probeWritableDirectory(path.resolve(opts.backupDir), "备份目录");
     }
+    let sourceFilePath = opts.filePath;
+    let sourceEncryption: BackupEncryption | undefined;
+    let envelopeVerification: BackupEnvelopeVerification | undefined;
+    const envelopeFormat = await isBackupEnvelope(opts.filePath);
+    if (envelopeFormat) {
+      const payloadPath = path.join(tempDir, "envelope_payload.backup");
+      envelopeVerification = await verifyBackupEnvelope(opts.filePath, { extractToPath: payloadPath });
+      if (!envelopeVerification.valid || !envelopeVerification.info) {
+        throw new Error(`备份外层签名校验失败（${envelopeVerification.reason || "签名不匹配"}），内容可能已被篡改，禁止恢复`);
+      }
+      const envelopeInfo = envelopeVerification.info;
+      const trustedPublicKeys = opts.trustedSigningPublicKeys || [];
+      const signerTrusted =
+        envelopeInfo.keyId === opts.currentSigningKeyId ||
+        trustedPublicKeys.some(publicKeyPem => {
+          try {
+            return getSigningPublicKeyId(publicKeyPem) === envelopeInfo.keyId;
+          } catch (e) {
+            return false;
+          }
+        });
+      if (!signerTrusted) {
+        throw new Error(`备份外层签名公钥不受信任（指纹: ${envelopeInfo.keyId}），请先在系统设置->备份与恢复->签名公钥管理中导入源实例的签名公钥`);
+      }
+      const envelopeInstanceCheck = checkBackupInstanceIdentity({
+        current: opts.currentSigningInstanceId && opts.currentSigningKeyId ? { instanceId: opts.currentSigningInstanceId, keyId: opts.currentSigningKeyId } : null,
+        signature: { instance_id: envelopeInfo.instanceId, key_id: envelopeInfo.keyId },
+      });
+      if (envelopeInstanceCheck.requiresConfirmation && opts.acceptInstanceMismatchRisk !== true) {
+        const statusLabel: Record<string, string> = {
+          different: "备份来自其他实例",
+          key_changed: "同实例但签名密钥已变化",
+          unknown: "无法确认备份来源或当前实例身份",
+        };
+        throw new Error(`备份外层实例身份检查未通过（${statusLabel[envelopeInstanceCheck.status] || envelopeInstanceCheck.status}），如确认知晓风险，请显式确认后重试`);
+      }
+      const actualPayloadEncryption = await detectBackupEncryption(payloadPath);
+      if (actualPayloadEncryption === "unknown" || actualPayloadEncryption !== envelopeInfo.encryptionMode) {
+        throw new Error("备份Envelope声明的加密模式与Payload实际格式不一致，禁止恢复");
+      }
+      sourceFilePath = payloadPath;
+      sourceEncryption = envelopeInfo.encryptionMode;
+    }
     const opened = await openBackupArchiveZip({
-      filePath: opts.filePath,
+      filePath: sourceFilePath,
       tempDir,
+      encryption: sourceEncryption,
       password: opts.password,
       privateKey: opts.privateKey,
       privateKeyPassphrase: opts.privateKeyPassphrase,
@@ -1613,6 +1689,8 @@ export async function restoreDatabaseFromBackup(opts: {
         encryption: opened.encryption,
         signature,
         instanceCheck,
+        format: envelopeFormat ? "envelope" : "legacy",
+        envelopeVerification,
         uploads,
       };
     } catch (e: any) {

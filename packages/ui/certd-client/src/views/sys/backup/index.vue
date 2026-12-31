@@ -5,7 +5,14 @@
     </template>
     <fs-crud ref="crudRef" v-bind="crudBinding">
       <template #actionbar-left>
-        <input ref="backupImportInput" style="display: none" class="db-backup-import-input" type="file" accept=".zip,.zip.enc,application/zip,application/octet-stream" @change="onBackupImportChange" />
+        <input
+          ref="backupImportInput"
+          style="display: none"
+          class="db-backup-import-input"
+          type="file"
+          accept=".zip,.zip.enc,.zip.cdbk,.enc.cdbk,application/zip,application/octet-stream"
+          @change="onBackupImportChange"
+        />
       </template>
     </fs-crud>
     <a-modal
@@ -128,6 +135,20 @@
         <a-spin :spinning="previewLoading">
           <template v-if="previewResult && previewResult.needCredential">
             <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.encryptedBackupTitle')" :description="t('certd.sys.settings.dbBackup.encryptedBackupDesc')" />
+            <a-alert
+              v-if="previewResult.envelope"
+              class="mb-4"
+              type="success"
+              show-icon
+              :message="t('certd.sys.settings.dbBackup.outerSignatureVerified')"
+              :description="
+                t('certd.sys.settings.dbBackup.outerSignatureVerifiedDesc', {
+                  source: getSignatureSourceLabel(t, previewResult.envelope.signerTrust),
+                  instanceId: previewResult.envelope.instanceId,
+                  keyId: previewResult.envelope.keyId,
+                })
+              "
+            />
             <BackupCredentialForm v-model:credential="previewCredential" :encryption="previewResult.encryption" />
             <div class="db-backup-restore-actions">
               <a-button @click="closePreviewModal">{{ t("certd.common.cancel") }}</a-button>
@@ -135,6 +156,21 @@
             </div>
           </template>
           <template v-else-if="previewResult">
+            <a-alert
+              v-if="previewResult.envelope"
+              class="mb-4"
+              type="success"
+              show-icon
+              :message="t('certd.sys.settings.dbBackup.outerSignatureVerified')"
+              :description="
+                t('certd.sys.settings.dbBackup.outerSignatureVerifiedDesc', {
+                  source: getSignatureSourceLabel(t, previewResult.envelope.signerTrust),
+                  instanceId: previewResult.envelope.instanceId,
+                  keyId: previewResult.envelope.keyId,
+                })
+              "
+            />
+            <a-alert v-else-if="previewResult.format === 'legacy'" class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.legacyBackupNoOuterSignature')" />
             <a-alert v-if="previewSignatureAlert" class="mb-4" type="warning" show-icon :message="previewSignatureAlert" :description="previewResult.signature?.reason" />
             <div class="db-backup-preview-header">
               <a-tag :color="getSignatureSourceColor(previewResult.signatureSource)">{{ getSignatureSourceLabel(t, previewResult.signatureSource) }}</a-tag>
@@ -184,6 +220,20 @@
         <a-spin :spinning="restoreLoading">
           <template v-if="restorePreview && restorePreview.needCredential">
             <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.encryptedBackupTitle')" :description="t('certd.sys.settings.dbBackup.encryptedBackupDesc')" />
+            <a-alert
+              v-if="restorePreview.envelope"
+              class="mb-4"
+              type="success"
+              show-icon
+              :message="t('certd.sys.settings.dbBackup.outerSignatureVerified')"
+              :description="
+                t('certd.sys.settings.dbBackup.outerSignatureVerifiedDesc', {
+                  source: getSignatureSourceLabel(t, restorePreview.envelope.signerTrust),
+                  instanceId: restorePreview.envelope.instanceId,
+                  keyId: restorePreview.envelope.keyId,
+                })
+              "
+            />
             <BackupCredentialForm v-model:credential="restoreCredential" :encryption="restorePreview.encryption" />
             <div class="db-backup-restore-actions">
               <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
@@ -191,6 +241,21 @@
             </div>
           </template>
           <template v-else-if="restorePreview">
+            <a-alert
+              v-if="restorePreview.envelope"
+              class="mb-4"
+              type="success"
+              show-icon
+              :message="t('certd.sys.settings.dbBackup.outerSignatureVerified')"
+              :description="
+                t('certd.sys.settings.dbBackup.outerSignatureVerifiedDesc', {
+                  source: getSignatureSourceLabel(t, restorePreview.envelope.signerTrust),
+                  instanceId: restorePreview.envelope.instanceId,
+                  keyId: restorePreview.envelope.keyId,
+                })
+              "
+            />
+            <a-alert v-else-if="restorePreview.format === 'legacy'" class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.legacyBackupNoOuterSignature')" />
             <a-alert v-if="restoreInstanceAlert" class="mb-4" :type="restoreInstanceAlert.type" show-icon :message="restoreInstanceAlert.message" :description="restoreInstanceAlert.description" />
             <a-alert v-if="restoreSignatureAlert" class="mb-4" type="error" show-icon :message="restoreSignatureAlert.message" :description="restoreSignatureAlert.description" />
             <a-alert

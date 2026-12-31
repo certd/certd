@@ -160,6 +160,79 @@ describe("DbBackupSettingService 系统备份管理", () => {
     }
   });
 
+  (hasSqlite3Cli() ? it : it.skip)("Envelope备份无需解密验证外层签名，伪造Envelope拒绝回退旧格式", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-envelope-"));
+    try {
+      const { service, dbConfig } = createServiceFixture(tempDir);
+      const dbPath = path.join(tempDir, "source.sqlite");
+      execFileSync("sqlite3", [dbPath, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'ok');"]);
+      dbConfig.database = dbPath;
+      const backupDir = path.join(tempDir, "backups");
+      await service.saveBackupDir(backupDir);
+
+      const backup = await service.runBackup({ filePrefix: "EnvPlain", withUpload: false });
+      assert.match(backup.filename, /^EnvPlain_manual_.*\.zip\.cdbk$/);
+      const preview = await service.previewBackup({ filename: backup.filename });
+      assert.equal(preview.needCredential, false);
+      assert.equal(preview.format, "envelope");
+      assert.equal(preview.envelope?.signatureVerified, true);
+      assert.equal(preview.envelope?.payloadVerified, true);
+      assert.equal(preview.envelope?.innerManifestVerified, true);
+      assert.equal(preview.envelope?.signerTrust, "local");
+      assert.equal(preview.signature.status, "valid");
+      assert.equal(preview.signatureSource, "local");
+
+      const tamperedName = backup.filename.replace(".zip.cdbk", "-tampered.zip.cdbk");
+      const tamperedPath = path.join(backupDir, tamperedName);
+      const tampered = await fs.promises.readFile(backup.path);
+      tampered[20] ^= 0xff;
+      await fs.promises.writeFile(tamperedPath, tampered);
+      await assert.rejects(() => service.previewBackup({ filename: tamperedName }), /外层签名校验失败/);
+      await assert.rejects(() => service.restoreBackup({ filename: tamperedName }), /外层签名校验失败/);
+
+      const wrongExtPath = path.join(tempDir, "wrong-ext.enc.cdbk");
+      await fs.promises.copyFile(backup.path, wrongExtPath);
+      await assert.rejects(() => service.importBackupFile({ filename: "wrong-ext.enc.cdbk", source: fs.createReadStream(wrongExtPath) }), /扩展名与加密格式不匹配/);
+      const imported = await service.importBackupFile({ filename: "imported-envelope.zip.cdbk", source: fs.createReadStream(backup.path) });
+      assert.equal(imported.filename, "imported-envelope.zip.cdbk");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("旧ZIP格式继续使用旧验证并标记为legacy", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-legacy-"));
+    try {
+      const { service, signingService } = createServiceFixture(tempDir);
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await service.saveBackupDir(backupDir);
+      const dumpPath = path.join(tempDir, "database.sqlite");
+      await fs.promises.writeFile(dumpPath, "dummy");
+      const filename = "LegacyBackup_manual_20261221_120000_abcd1234_v1.48.0_SQLite.zip";
+      const zipPath = path.join(backupDir, filename);
+      const signingKey = await signingService.ensureSigningKey();
+      await createBackupArchive({
+        dumpPath,
+        dumpFilename: "database.sqlite",
+        dbType: "sqlite",
+        outputZipPath: zipPath,
+        withUpload: false,
+        backupSource: "manual",
+        signingKey,
+        logger,
+      });
+      const preview = await service.previewBackup({ filename });
+      assert.equal(preview.needCredential, false);
+      assert.equal(preview.format, "legacy");
+      assert.equal(preview.envelope, undefined);
+      assert.equal(preview.signature.status, "valid");
+      assert.equal(preview.signatureSource, "local");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("导入有效备份文件到配置目录并拒绝覆盖或无效文件", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-import-"));
     try {
@@ -234,7 +307,10 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(started.status, "running");
       assert.equal(capturedRequest.backupPassword, "one-time-password");
       const listed = await service.listFiles();
-      assert.equal(listed.files.some(file => file.taskId === started.taskId && file.status === "running"), true);
+      assert.equal(
+        listed.files.some(file => file.taskId === started.taskId && file.status === "running"),
+        true
+      );
 
       await fs.promises.mkdir(backupDir, { recursive: true });
       await fs.promises.writeFile(path.join(backupDir, "manual-result.zip"), "backup-content");
@@ -301,7 +377,6 @@ describe("DbBackupSettingService 系统备份管理", () => {
     }
   });
 
-
   it("按选择保存备份加密方式并校验凭据", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-encryption-"));
     try {
@@ -367,7 +442,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(result.signature.status, "valid");
       assert.equal(result.instanceCheck.status, "same");
       assert.ok(result.preRestoreBackup);
-      assert.match(result.preRestoreBackup.filename, /^Certd_db_backup_prerestore_.*_SQLite\.zip$/);
+      assert.match(result.preRestoreBackup.filename, /^Certd_db_backup_prerestore_.*_SQLite\.zip\.cdbk$/);
       assert.equal(result.preRestoreBackup.recoverableAfterRestore, true);
       assert.equal(result.preRestoreBackup.warning, undefined);
       assert.equal(fs.existsSync(result.preRestoreBackup.path), true);
@@ -383,12 +458,14 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(preview.manifest.backup_source, "prerestore");
       assert.equal(preview.signature.status, "valid");
       assert.equal(preview.signatureSource, "local");
-      assert.deepEqual(preview.manifest.files.map((file: any) => file.name), ["database.sqlite"]);
+      assert.deepEqual(
+        preview.manifest.files.map((file: any) => file.name),
+        ["current.sqlite"]
+      );
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
-
 
   sqliteIt("恢复包含上传文件的备份时默认解压到独立目录，不覆盖当前上传目录", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-upload-restore-"));
@@ -460,7 +537,10 @@ describe("DbBackupSettingService 系统备份管理", () => {
       const currentValue = execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim();
       assert.equal(currentValue, "original-data");
       const backupFiles = await fs.promises.readdir(backupDir);
-      assert.ok(backupFiles.some(name => /_prerestore_/.test(name)), "恢复失败后应保留恢复前自动备份");
+      assert.ok(
+        backupFiles.some(name => /_prerestore_/.test(name)),
+        "恢复失败后应保留恢复前自动备份"
+      );
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -503,7 +583,10 @@ describe("DbBackupSettingService 系统备份管理", () => {
 
       await assert.rejects(() => service.restoreBackup({ filename: badFilename }), /数字签名校验失败/);
       const backupFiles = await fs.promises.readdir(backupDir);
-      assert.equal(backupFiles.some(name => /_prerestore_/.test(name)), false);
+      assert.equal(
+        backupFiles.some(name => /_prerestore_/.test(name)),
+        false
+      );
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -520,7 +603,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       await service.saveBackupDir(backupDir);
 
       const manual = await service.runBackup({ filePrefix: "ManualBackup", withUpload: false });
-      assert.match(manual.filename, /^ManualBackup_manual_.*_SQLite\.zip$/);
+      assert.match(manual.filename, /^ManualBackup_manual_.*_SQLite\.zip\.cdbk$/);
       assert.equal(fs.existsSync(manual.path), true);
       const manualPreview = await service.previewBackup({ filename: manual.filename });
       assert.equal(manualPreview.signature.status, "valid");
@@ -536,7 +619,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
         maxBackupCount: 1,
       });
       const first = await service.runScheduledBackup();
-      assert.match(first.filename, /^ScheduledBackup_timer_.*_SQLite\.zip$/);
+      assert.match(first.filename, /^ScheduledBackup_timer_.*_SQLite\.zip\.cdbk$/);
       await fs.promises.utimes(first.path, new Date(Date.now() - 10000), new Date(Date.now() - 10000));
       const second = await service.runScheduledBackup();
       const scheduledFiles = (await fs.promises.readdir(backupDir)).filter(name => name.startsWith("ScheduledBackup_timer_"));
@@ -564,7 +647,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
 
       const backup = await service.runBackup({});
       assert.equal(path.dirname(backup.path), backupDir);
-      assert.match(backup.filename, /^SharedBackup_manual_.*_SQLite\.zip$/);
+      assert.match(backup.filename, /^SharedBackup_manual_.*_SQLite\.zip\.cdbk$/);
     } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
@@ -630,7 +713,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       dbConfig.database = targetDb;
       const backup = await service.runBackup({ filePrefix: "PwdBackup", withUpload: false, backupPassword: "secret-pass" });
       assert.equal(backup.encryption, "password");
-      assert.match(backup.filename, /^PwdBackup_manual_.*-encrypt\.zip$/);
+      assert.match(backup.filename, /^PwdBackup_manual_.*-encrypt\.zip\.cdbk$/);
       assert.equal(fs.existsSync(backup.path), true);
 
       const listed = await service.listFiles();
@@ -691,7 +774,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       dbConfig.database = targetDb;
       const backup = await service.runBackup({ filePrefix: "KeyBackup", withUpload: false, backupKey: keyPair.publicKey });
       assert.equal(backup.encryption, "key");
-      assert.match(backup.filename, /^KeyBackup_manual_.*-encrypt\.zip\.enc$/);
+      assert.match(backup.filename, /^KeyBackup_manual_.*-encrypt\.enc\.cdbk$/);
       const listed = await service.listFiles();
       const listedItem = listed.files.find(file => file.name === backup.filename);
       assert.ok(listedItem);
@@ -738,7 +821,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       });
       const first = await service.runScheduledBackup();
       assert.equal(first.encryption, "password");
-      assert.match(first.filename, /^CronEnc_timer_.*-encrypt\.zip$/);
+      assert.match(first.filename, /^CronEnc_timer_.*-encrypt\.zip\.cdbk$/);
       const needCredential = await service.previewBackup({ filename: first.filename });
       assert.equal(needCredential.needCredential, true);
       assert.equal(needCredential.encryption, "password");
@@ -755,7 +838,6 @@ describe("DbBackupSettingService 系统备份管理", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
-
 
   sqliteIt("系统加密密钥变化后定时备份密码解密失败，提示重新设置后可恢复", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-enc-schedule-key-changed-"));
@@ -785,7 +867,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(invalidSchedule.backupPasswordInvalid, true);
       await assert.rejects(
         () => service.runScheduledBackup(),
-        (error: any) => error?.message?.includes("定时备份密码无法解密") && !error.message.includes(storedCipher)
+        (error: any) => error?.message?.includes("备份密码无法解密") && !error.message.includes(storedCipher)
       );
       assert.deepEqual(await fs.promises.readdir(backupDir), []);
 
@@ -806,7 +888,6 @@ describe("DbBackupSettingService 系统备份管理", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
-
 
   sqliteIt("同时配置RSA公钥和ZIP密码时，旧密码无法解密不阻断定时备份", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-enc-schedule-key-priority-"));
@@ -839,7 +920,7 @@ describe("DbBackupSettingService 系统备份管理", () => {
 
       const result = await service.runScheduledBackup();
       assert.equal(result.encryption, "key");
-      assert.match(result.filename, /^RsaPriority_timer_.*-encrypt\.zip\.enc$/);
+      assert.match(result.filename, /^RsaPriority_timer_.*-encrypt\.enc\.cdbk$/);
       const preview = await service.previewBackup({ filename: result.filename, privateKey: keyPair.privateKey });
       assert.equal(preview.signature.status, "valid");
       assert.equal(preview.encryption, "key");
@@ -850,7 +931,6 @@ describe("DbBackupSettingService 系统备份管理", () => {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
-
 
   sqliteIt("加密备份解密后数据库恢复失败时清理临时文件并回滚", async () => {
     const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-enc-restore-fail-"));
@@ -877,16 +957,12 @@ describe("DbBackupSettingService 系统备份管理", () => {
         signingKey,
         logger,
       });
-      const beforeTmp = new Set(
-        (await fs.promises.readdir(os.tmpdir())).filter(name => name.startsWith("certd_db_restore_") || name.startsWith("certd_backup_decrypt_"))
-      );
+      const beforeTmp = new Set((await fs.promises.readdir(os.tmpdir())).filter(name => name.startsWith("certd_db_restore_") || name.startsWith("certd_backup_decrypt_")));
       await assert.rejects(() => service.restoreBackup({ filename: encryptedFilename, password: "restore-secret" }), /SQLite备份文件格式无效/);
       assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "original-before-encrypted-restore");
       const backupFiles = await fs.promises.readdir(backupDir);
       assert.ok(backupFiles.some(name => /_prerestore_/.test(name)));
-      const afterTmp = (await fs.promises.readdir(os.tmpdir())).filter(
-        name => (name.startsWith("certd_db_restore_") || name.startsWith("certd_backup_decrypt_")) && !beforeTmp.has(name)
-      );
+      const afterTmp = (await fs.promises.readdir(os.tmpdir())).filter(name => (name.startsWith("certd_db_restore_") || name.startsWith("certd_backup_decrypt_")) && !beforeTmp.has(name));
       assert.deepEqual(afterTmp, []);
       assert.equal(fs.existsSync(path.join(tempDir, "data", ".db-restore-journal.json")), false);
     } finally {
@@ -938,12 +1014,14 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(fs.existsSync(path.join(currentUploadDir, "restored.txt")), false);
       const dataDir = path.join(tempDir, "data");
       const entries = await fs.promises.readdir(dataDir);
-      assert.equal(entries.some(name => name.startsWith(".upload-restore-")), false);
+      assert.equal(
+        entries.some(name => name.startsWith(".upload-restore-")),
+        false
+      );
       assert.equal(fs.existsSync(path.join(dataDir, ".db-restore-journal.json")), false);
     } finally {
       (fs.promises as any).rename = originalRename;
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });
-
 });

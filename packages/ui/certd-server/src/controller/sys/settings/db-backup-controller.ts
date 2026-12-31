@@ -236,6 +236,8 @@ export class SysDbBackupController extends BaseController {
       filename: body?.filename,
       databaseType: res.manifest.database_type,
       encryption: res.encryption,
+      format: res.format,
+      envelopeVerification: res.envelopeVerification,
       instanceCheck: res.instanceCheck,
       preRestoreBackupFilename: preRestoreFilename,
       preRestoreBackup: res.preRestoreBackup,

@@ -18,6 +18,7 @@ import {
   type BackupSource,
 } from "./archive.js";
 import type { BackupSigningKey, BackupManifestSigner } from "./signing.js";
+import { createBackupEnvelope, type BackupEnvelopeSigner } from "./envelope.js";
 
 export const DEFAULT_BACKUP_DIR = "certd_backup";
 export const DEFAULT_FILE_PREFIX = "Certd_db_backup";
@@ -36,6 +37,7 @@ export type PrepareDatabaseBackupOptions = {
   backupKey?: string;
   signingKey?: BackupSigningKey;
   signManifest?: BackupManifestSigner;
+  signEnvelope?: BackupEnvelopeSigner;
   uploadDir?: string;
   logger: ILogger;
   signal?: AbortSignal;
@@ -106,7 +108,7 @@ export function resolveLocalBackupDir(backupDir?: string) {
 }
 
 function isBackupFileName(name: string) {
-  return name.endsWith(".dump") || name.endsWith(".zip") || name.endsWith(".zip.enc");
+  return name.endsWith(".dump") || name.endsWith(".zip") || name.endsWith(".zip.enc") || name.endsWith(".zip.cdbk") || name.endsWith(".enc.cdbk");
 }
 
 export async function listLocalBackupFiles(opts: { backupDir?: string } = {}) {
@@ -184,10 +186,12 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   const dbTmpFilename = config.type === "sqlite" ? `${backupBaseName}.sqlite` : `${backupBaseName}.sql`;
   const databaseFilename = config.type === "sqlite" ? path.basename(config.database) : `${String(config.database).replaceAll(/[^A-Za-z0-9._-]/g, "_")}.sql`;
   const archiveBaseName = encryption === "none" ? backupBaseName : `${backupBaseName}-encrypt`;
-  const archiveFilename = encryption === "key" ? `${archiveBaseName}.zip.enc` : `${archiveBaseName}.zip`;
+  const payloadFilename = encryption === "key" ? `${archiveBaseName}.zip.enc` : `${archiveBaseName}.zip`;
+  const archiveFilename = encryption === "key" ? `${archiveBaseName}.enc.cdbk` : `${archiveBaseName}.zip.cdbk`;
   const dbTmpPath = path.resolve(tempDir, dbTmpFilename);
-  const rawArchiveFilename = encryption === "key" ? `${backupBaseName}.zip` : archiveFilename;
+  const rawArchiveFilename = encryption === "key" ? `${backupBaseName}.zip` : payloadFilename;
   const rawArchivePath = path.resolve(tempDir, rawArchiveFilename);
+  const payloadPath = path.resolve(tempDir, payloadFilename);
   const finalArchivePath = path.resolve(tempDir, archiveFilename);
 
   await createDatabaseDump({
@@ -229,25 +233,58 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
   });
   logger.info(`数据库备份归档完成:${rawArchivePath}，sha256:${archive.zipSha256}`);
 
-  let finalSha256 = archive.zipSha256;
   if (encryption === "key") {
     try {
       const encrypted = await encryptBackupFile({
         inputPath: rawArchivePath,
-        outputPath: finalArchivePath,
+        outputPath: payloadPath,
         publicKey: backupKey,
       });
-      finalSha256 = encrypted.sha256;
-      logger.info(`数据库备份文件已使用RSA公钥加密:${finalArchivePath}，sha256:${finalSha256}`);
+      logger.info(`数据库备份文件已使用RSA公钥加密:${payloadPath}，sha256:${encrypted.sha256}`);
     } finally {
       // 无论RSA加密成功或失败，都立即删除临时明文ZIP，避免残留或误用
       await fs.promises.rm(rawArchivePath, { force: true }).catch(() => undefined);
     }
   }
 
+  const createdAt = now.toISOString();
+  let envelopeCreated = false;
+  let finalSha256: string;
+  try {
+    if (opts.signEnvelope) {
+      await opts.signEnvelope({
+        inputPath: payloadPath,
+        outputPath: finalArchivePath,
+        encryptionMode: encryption,
+        createdAt,
+      });
+    } else if (opts.signingKey) {
+      await createBackupEnvelope({
+        inputPath: payloadPath,
+        outputPath: finalArchivePath,
+        signingKey: opts.signingKey,
+        encryptionMode: encryption,
+        createdAt,
+      });
+    } else {
+      throw new Error("缺少备份外层签名者，无法生成备份文件");
+    }
+    envelopeCreated = true;
+    const finalHash = await hashFile(finalArchivePath);
+    finalSha256 = finalHash.sha256;
+  } catch (e) {
+    await fs.promises.rm(finalArchivePath, { force: true }).catch(() => undefined);
+    await fs.promises.rm(payloadPath, { force: true }).catch(() => undefined);
+    throw e;
+  } finally {
+    if (envelopeCreated) {
+      await fs.promises.rm(payloadPath, { force: true }).catch(() => undefined);
+    }
+  }
+
   const stat = await fs.promises.stat(finalArchivePath);
   if (!stat.isFile() || stat.size === 0) {
-    throw new Error("数据库备份压缩文件为空");
+    throw new Error("数据库备份文件为空");
   }
   return {
     filename: archiveFilename,
@@ -257,7 +294,7 @@ export async function prepareDatabaseBackup(opts: PrepareDatabaseBackupOptions):
     encryption,
     summary: databaseSummary,
     certdVersion: certdVersion !== "unknown" ? certdVersion : undefined,
-    createdAt: new Date().toISOString(),
+    createdAt,
   };
 }
 
