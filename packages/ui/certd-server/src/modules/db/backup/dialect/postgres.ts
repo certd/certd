@@ -8,7 +8,7 @@ import { buildDatabaseSummaryQuery, emptyDatabaseSummary, parseDatabaseSummaryCo
 import type { CollectDatabaseSummaryOptions, DatabaseBackupDialect, DatabaseRestoreDialect, DatabaseRestoreOptions } from "./types.js";
 
 const POSTGRES_DUMP_FORMAT = "certd-postgres-jsonl";
-const POSTGRES_DUMP_VERSION = 1;
+const POSTGRES_DUMP_VERSION = 2;
 const POSTGRES_FETCH_SIZE = 500;
 const POSTGRES_INSERT_BATCH_SIZE = 100;
 const DEFAULT_POSTGRES_TIMEOUT_MS = 30 * 60 * 1000;
@@ -59,7 +59,26 @@ type PostgresDumpRecord =
   | { type: "index"; schema: string; table: string; name: string; createSql: string }
   | { type: "row"; table: string; values: Array<string | null> };
 
-type PostgresSequenceState = { column: string; lastValue: string; isCalled: boolean };
+type PostgresSequenceOptions = {
+  start: string;
+  increment: string;
+  min: string;
+  max: string;
+  cache: string;
+  cycle: boolean;
+};
+
+type PostgresSerialSequence = PostgresSequenceOptions & {
+  name: string;
+  dataType: "smallint" | "integer" | "bigint";
+};
+
+type PostgresSequenceState = {
+  column: string;
+  lastValue: string;
+  isCalled: boolean;
+  serial?: PostgresSerialSequence;
+};
 
 type PostgresTable = {
   schema: string;
@@ -212,26 +231,35 @@ async function getPostgresConstraints(client: PgClient, tableOid: string, timeou
   return result.rows as Array<{ name: string; definition: string }>;
 }
 
-async function getPostgresIdentity(client: PgClient, table: string, column: string, remainingTimeout: () => number | undefined) {
+function postgresSequenceOptions(sequence: PostgresSequenceOptions) {
+  const cycle = sequence.cycle ? "CYCLE" : "NO CYCLE";
+  return `START WITH ${sequence.start} INCREMENT BY ${sequence.increment} MINVALUE ${sequence.min} MAXVALUE ${sequence.max} CACHE ${sequence.cache} ${cycle}`;
+}
+
+async function getPostgresColumnSequence(client: PgClient, table: string, column: string, remainingTimeout: () => number | undefined) {
   const result = await queryPostgres(
     client,
-    `SELECT n.nspname AS schema, c.relname AS name, s.seqstart AS start, s.seqincrement AS increment,
+    `SELECT n.nspname AS schema, c.relname AS name, format_type(s.seqtypid, NULL) AS "dataType", s.seqstart AS start, s.seqincrement AS increment,
         s.seqmin AS min, s.seqmax AS max, s.seqcache AS cache, s.seqcycle AS cycle
       FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE s.seqrelid = pg_get_serial_sequence($1, $2)::regclass`,
     [table, column],
     remainingTimeout()
   );
-  const [sequence] = result.rows as Array<{ schema: string; name: string; start: string; increment: string; min: string; max: string; cache: string; cycle: "t" | "f" }>;
+  type SequenceRow = Omit<PostgresSerialSequence, "cycle"> & { schema: string; cycle: "t" | "f" };
+  const [sequence] = result.rows as SequenceRow[];
   if (!sequence) {
-    throw new Error(`PostgreSQL标识列未找到序列：${table}.${column}`);
+    return undefined;
   }
-  const name = qualifiedTable(sequence.schema, sequence.name);
-  const cycle = sequence.cycle === "t" ? "CYCLE" : "NO CYCLE";
-  const options = `SEQUENCE NAME ${name} START WITH ${sequence.start} INCREMENT BY ${sequence.increment} MINVALUE ${sequence.min} MAXVALUE ${sequence.max} CACHE ${sequence.cache} ${cycle}`;
+  const { schema, cycle, ...definition } = sequence;
+  const name = qualifiedTable(schema, definition.name);
   const stateResult = await queryPostgres(client, `SELECT last_value, is_called FROM ${name}`, [], remainingTimeout());
   const [state] = stateResult.rows as Array<{ last_value: string; is_called: "t" | "f" }>;
-  return { options, state: { column, lastValue: state.last_value, isCalled: state.is_called === "t" } };
+  return {
+    name,
+    definition: { ...definition, cycle: cycle === "t" },
+    state: { column, lastValue: state.last_value, isCalled: state.is_called === "t" },
+  };
 }
 
 async function getPostgresIndexes(client: PgClient, tableOid: string, timeoutMs?: number) {
@@ -287,10 +315,22 @@ async function dumpPostgres(opts: DbBackupDumpOptions) {
       const sequences: PostgresSequenceState[] = [];
       const identityOptions = new Map<string, string>();
       for (const column of columns) {
+        if (column.generated || (!column.identity && !column.defaultExpr)) {
+          continue;
+        }
+        const sequence = await getPostgresColumnSequence(client, tableName, column.name, remainingTimeout);
+        if (!sequence) {
+          if (column.identity) {
+            throw new Error(`PostgreSQL标识列未找到序列：${tableName}.${column.name}`);
+          }
+          continue;
+        }
         if (column.identity) {
-          const identity = await getPostgresIdentity(client, tableName, column.name, remainingTimeout);
-          identityOptions.set(column.name, identity.options);
-          sequences.push(identity.state);
+          const options = postgresSequenceOptions(sequence.definition);
+          identityOptions.set(column.name, `SEQUENCE NAME ${sequence.name} ${options}`);
+          sequences.push(sequence.state);
+        } else {
+          sequences.push({ ...sequence.state, serial: sequence.definition });
         }
       }
       const createSql = createPostgresTableSql(table.schema, table.name, columns, identityOptions);
@@ -397,6 +437,17 @@ function isPostgresIdentifier(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !value.includes("\0") && Buffer.byteLength(value) <= 63;
 }
 
+function isPostgresSequenceNumber(value: unknown): value is string {
+  return typeof value === "string" && /^-?\d{1,19}$/.test(value);
+}
+
+function isPostgresSerialSequence(sequence: PostgresSerialSequence) {
+  return sequence && isPostgresIdentifier(sequence.name) &&
+    (sequence.dataType === "smallint" || sequence.dataType === "integer" || sequence.dataType === "bigint") &&
+    typeof sequence.cycle === "boolean" &&
+    [sequence.start, sequence.increment, sequence.min, sequence.max, sequence.cache].every(isPostgresSequenceNumber);
+}
+
 async function validatePostgresDump(opts: DatabaseRestoreOptions) {
   const tables = new Map<string, PostgresTable>();
   const structures: Array<Extract<PostgresDumpRecord, { type: "constraint" | "index" }>> = [];
@@ -417,7 +468,8 @@ async function validatePostgresDump(opts: DatabaseRestoreOptions) {
         !Array.isArray(record.columns) || !record.columns.every(isPostgresIdentifier) || new Set(record.columns).size !== record.columns.length ||
         !Array.isArray(record.sequences) ||
         !record.sequences.every(sequence => sequence && record.columns.includes(sequence.column) &&
-          typeof sequence.lastValue === "string" && /^-?\d{1,19}$/.test(sequence.lastValue) && typeof sequence.isCalled === "boolean") ||
+          isPostgresSequenceNumber(sequence.lastValue) && typeof sequence.isCalled === "boolean" &&
+          (sequence.serial === undefined || isPostgresSerialSequence(sequence.serial))) ||
         typeof record.createSql !== "string" || !record.createSql.startsWith(`CREATE TABLE ${qualifiedTable(record.schema, record.name)} (`)
       ) {
         throw new Error(`PostgreSQL备份第${lineNumber}行表结构无效`);
@@ -487,7 +539,7 @@ async function insertPostgresRows(client: PgClient, table: PostgresTable, rows: 
     return `(${row.map((_value, columnIndex) => `$${start + columnIndex}`).join(",")})`;
   });
   const columns = table.columns.map(quoteIdentifier).join(",");
-  const override = table.sequences.length > 0 ? " OVERRIDING SYSTEM VALUE" : "";
+  const override = table.sequences.some(sequence => !sequence.serial) ? " OVERRIDING SYSTEM VALUE" : "";
   const values = rows.flat();
   await queryPostgres(client, `INSERT INTO ${target} (${columns})${override} VALUES ${rowPlaceholders.join(",")}`, values, timeoutMs);
 }
@@ -512,8 +564,25 @@ async function restorePostgres(opts: DatabaseRestoreOptions) {
     for (const row of existingTables.rows as Array<{ tablename: string }>) {
       await queryPostgres(client, `DROP TABLE IF EXISTS ${qualifiedTable(schema, row.tablename)} CASCADE`, [], remainingTimeout());
     }
+    // SERIAL 的列默认值依赖独立序列，必须在创建任何表之前创建这些序列。
+    for (const table of tables.values()) {
+      for (const { serial } of table.sequences) {
+        if (serial) {
+          const name = qualifiedTable(schema, serial.name);
+          const options = postgresSequenceOptions(serial);
+          await queryPostgres(client, `CREATE SEQUENCE ${name} AS ${serial.dataType} ${options}`, [], remainingTimeout());
+        }
+      }
+    }
     for (const table of tables.values()) {
       await queryPostgres(client, table.createSql, [], remainingTimeout());
+      for (const { column, serial } of table.sequences) {
+        if (serial) {
+          const name = qualifiedTable(schema, serial.name);
+          const owner = `${qualifiedTable(schema, table.name)}.${quoteIdentifier(column)}`;
+          await queryPostgres(client, `ALTER SEQUENCE ${name} OWNED BY ${owner}`, [], remainingTimeout());
+        }
+      }
     }
     const addConstraint = async (record: Extract<PostgresDumpRecord, { type: "constraint" }>) => {
       const table = qualifiedTable(record.schema, record.table);
