@@ -1,0 +1,22 @@
+name: wxpusher
+title: WxPusher 极简推送
+desc: 将证书通知发送到个人 WxPusher 客户端
+i18n:
+  en-US:
+    title: WxPusher Simple Push
+    desc: Send certificate notifications to a personal WxPusher client.
+needPlus: false
+input:
+  spt:
+    title: SPT
+    component:
+      name: a-input-password
+      placeholder: SPT_...
+    helper: >-
+      [获取个人推送令牌](https://wxpusher.zjiecode.com/docs/?utm_source=certd#/?id=spt)，请妥善保管。通知标题、正文和详情链接会发送至
+      WxPusher。
+    required: true
+    encrypt: true
+pluginType: notification
+type: builtIn
+scriptFilePath: /plugins/plugin-notification/wxpusher/index.js

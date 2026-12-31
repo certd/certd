@@ -9,6 +9,7 @@ i18n:
 input:
   baseUrl:
     title: 系统地址
+    helper: Next Terminal 访问地址，例如 https://nt.example.com:8088（无需包含 /api）
     component:
       name: a-input
       allowClear: true
@@ -16,11 +17,11 @@ input:
     required: true
   apiToken:
     title: API 令牌
-    helper: 个人中心->授权令牌->创建令牌
+    helper: 需先在系统设置->安全->API Key接入开启“允许 API Key 接入”，再到个人中心->访问令牌创建类型为“API 令牌”的令牌
     component:
       name: a-input
       allowClear: true
-      placeholder: NT_xxxxx
+      placeholder: 请输入 API 令牌
     required: true
     encrypt: true
   testRequest:

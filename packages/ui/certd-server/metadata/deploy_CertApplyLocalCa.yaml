@@ -145,6 +145,12 @@ input:
   challengeType:
     title: 域名验证方式
     value: auto
+    mergeScript: |-
+      return {
+        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
+        required: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
+        value: "auto"
+      }
     component:
       name: a-select
       vModel: value
@@ -165,8 +171,8 @@ input:
     helper: >
       1. <b>DNS直接验证</b>：当域名dns解析已被本系统支持时（即下方DNS解析服务商选项中可选），推荐选择此方式
 
-      2.  <b>DNS持久验证</b>：需要先配置ACME账号和_validation-persist持久TXT记录，续期时不再增删DNS记录；当前仅
-      Google证书 可以申请
+      2.  <b>DNS持久验证</b>：需要先配置 ACME 账号和 _validation-persist 持久 TXT 记录，续期时不再增删
+      DNS 记录；当前仅 Google 证书可以申请
 
       3. 
       <b>CNAME代理验证</b>：支持任何注册商的域名，第一次需要手动添加[CNAME记录](#/certd/cname/record)（如果经常申请失败，建议将DNS服务器修改为阿里云/腾讯云的，然后使用DNS直接验证）
@@ -177,12 +183,6 @@ input:
 
       6.  <b>自动匹配</b>：默认需在[域名管理](#/certd/cert/domain)提前配置校验方式；本地CA开启EAB直签时自动跳过
     order: 0
-    mergeScript: |-
-      return {
-        show: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
-        required: ctx.compute(({ form }) => ["local-acme"].includes(form.mode)),
-        value: "auto"
-      }
   dnsProviderType:
     title: DNS解析服务商
     component:
@@ -234,7 +234,7 @@ input:
           if (form.challengeType === 'cname') return '请按照上面的提示，给要申请证书的域名添加CNAME记录，添加后，点击验证，验证成功后不要删除记录，申请和续期证书会一直用它';
           if (form.challengeType === 'http') return '请按照上面的提示，给每个域名设置文件上传配置，证书申请过程中会上传校验文件到网站根目录文件夹下，请确保该校验文件可以公网http访问到';
           if (form.challengeType === 'dnses') return '给每个域名单独配置dns提供商';
-          if (form.challengeType === 'dns-persist') return '请先创建并校验_validation-persist TXT持久记录，校验成功后才能提交流水线';
+          if (form.challengeType === 'dns-persist') return '请先创建并校验 _validation-persist TXT 持久记录，校验成功后才能提交流水线';
           return '';
         })
       }
@@ -354,10 +354,10 @@ input:
       vModel: checked
     maybeNeed: true
     helper: 跳过本地校验可以加快申请速度，同时也会增加失败概率。
-    order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
       ["local-acme"].includes(form.mode)) }
+    order: 0
   maxCheckRetryCount:
     title: 检查解析重试次数
     value: 6
@@ -378,10 +378,10 @@ input:
       vModel: value
     maybeNeed: true
     helper: 等待解析生效时长（秒），如果使用CNAME方式校验，本地验证失败，可以尝试延长此时间（比如5-10分钟）
-    order: 0
     mergeScript: >-
       return { show: ctx.compute(({ form }) =>
       ["local-acme"].includes(form.mode)) }
+    order: 0
   certApplyRetryCount:
     title: 证书申请失败重试次数
     value: 1

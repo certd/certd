@@ -7,7 +7,9 @@ title: 腾讯云-部署证书到任意云资源
 needPlus: false
 icon: svg:icon-tencentcloud
 group: tencent
-desc: 支持负载均衡、CDN、DDoS、直播、点播、Web应用防火墙、API网关、边缘安全加速平台 EO、全球应用加速GA2.0、容器服务、对象存储、轻应用服务器、云原生微服务、云开发
+desc: >-
+  支持负载均衡、CDN、DDoS、直播、点播、Web应用防火墙、API网关、边缘安全加速平台
+  EO、全球应用加速GA2.0、容器服务、对象存储、轻应用服务器、云原生微服务、云开发
 i18n:
   en-US:
     title: Tencent-Deploy Certificate to Any Cloud Resource
@@ -46,6 +48,7 @@ input:
                     }),
                 }
               }
+              
     template: false
     required: false
     order: 0
@@ -86,7 +89,9 @@ input:
           label: 云原生微服务
         - value: tcb
           label: 云开发
-    helper: 'CLB：lb-xxx|lbl-xxx；ALB：alb-xxx|lst-xxx；GA2.0：ga-xxx|lsr-xxx；边缘安全加速平台 EO：选择teo并填写加速域名'
+    helper: >-
+      CLB：lb-xxx|lbl-xxx；ALB：alb-xxx|lst-xxx；GA2.0：ga-xxx|lsr-xxx；边缘安全加速平台
+      EO：选择teo并填写加速域名
     required: true
     order: 0
   region:
@@ -101,11 +106,13 @@ input:
     order: 0
   zoneId:
     title: EO站点ID（可选）
-    helper: 仅边缘安全加速平台 EO（teo）生效：填写站点ID（zone-xxx）后使用官方最新 ModifyHostsCertificate 接口；不填则走SSL通用部署接口
     component:
       name: a-input
       vModel: value
       allowClear: true
+    helper: >-
+      仅边缘安全加速平台 EO（teo）生效：填写站点ID（zone-xxx）后使用官方最新 ModifyHostsCertificate
+      接口；不填则走SSL通用部署接口
     order: 0
   instanceIdList:
     title: 云资源实例Id列表
@@ -114,11 +121,13 @@ input:
       vModel: value
       open: false
       mode: tags
-    helper: 'CLB：lb-xxx|lbl-xxx（开启SNI可追加 |域名）；ALB：alb-xxx|lst-xxx；GA2.0：ga-xxx|lsr-xxx；边缘安全加速平台 EO：填写加速域名。[参考文档](https://cloud.tencent.com/document/product/400/91667)'
+    helper: >-
+      CLB：lb-xxx|lbl-xxx（开启SNI可追加
+      |域名）；ALB：alb-xxx|lst-xxx；GA2.0：ga-xxx|lsr-xxx；边缘安全加速平台
+      EO：填写加速域名。[参考文档](https://cloud.tencent.com/document/product/400/91667)
     order: 0
   deployType:
     title: 证书部署类型
-    helper: 'ALB/GA2.0 生效：ALB 默认证书替换监听器默认证书、扩展证书保留默认证书并追加绑定；GA2.0 扩展证书填写旧扩展证书ID时替换，否则新增扩展证书'
     value: default
     component:
       name: a-select
@@ -128,19 +137,23 @@ input:
           value: default
         - label: 扩展证书
           value: extension
+    helper: >-
+      ALB/GA2.0 生效：ALB 默认证书替换监听器默认证书、扩展证书保留默认证书并追加绑定；GA2.0
+      扩展证书填写旧扩展证书ID时替换，否则新增扩展证书
     required: true
     order: 0
   oldCertificateId:
     title: 旧扩展证书ID
     helper: 仅 GA2.0 扩展证书生效；填写后调用 ReplaceListenerAdditionalCert 替换旧扩展证书
+    required: false
     order: 0
   clearExpiredCert:
     title: 是否清理过期证书
-    helper: '仅 ALB 生效：部署前解绑监听器上已过期的扩展证书'
     value: true
     component:
       name: a-switch
       vModel: checked
+    helper: 仅 ALB 生效：部署前解绑监听器上已过期的扩展证书
     required: true
     order: 0
 output: {}

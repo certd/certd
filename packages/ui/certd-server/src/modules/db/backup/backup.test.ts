@@ -505,7 +505,7 @@ describe("系统备份：RSA加密失败清理", () => {
 describe("系统备份：ZIP混合加密拒绝", () => {
   async function writeZip(zipPath: string, entries: Array<{ name: string; content: Buffer; encrypted: boolean }>) {
     const outputStream = fs.createWriteStream(zipPath, { flags: "wx", mode: 0o600 });
-    const zipWriter = new ZipWriter(Writable.toWeb(outputStream), { useWebWorkers: false, bufferedWrite: false });
+    const zipWriter = new ZipWriter(Writable.toWeb(outputStream) as unknown as WritableStream, { useWebWorkers: false, bufferedWrite: false });
     for (const entry of entries) {
       const options: any = { uncompressedSize: entry.content.length };
       if (entry.encrypted) {

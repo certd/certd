@@ -13,11 +13,12 @@
 | 9.| **MeoW通知** | https://api.chuckfang.com/ | 
 | 10.| **OneBot V11 通知** | 通过动态拼接URL发送 OneBot V11 协议消息 | 
 | 11.| **企业微信通知** | 企业微信群聊机器人通知 | 
-| 12.| **Server酱ᵀ** | https://sct.ftqq.com/ | 
-| 13.| **Server酱³** | https://doc.sc3.ft07.com/serverchan3 | 
+| 12.| **Server酱ᵀ / Max** | https://sct.ftqq.com/ | https://doc.max.ft07.com/ | 
+| 13.| **Server酱³ / Max** | https://doc.sc3.ft07.com/serverchan3 | https://doc.max.ft07.com/ | 
 | 14.| **Slack通知** | Slack消息推送通知 | 
 | 15.| **Telegram通知** | Telegram Bot推送通知 | 
 | 16.| **VoceChat通知** | https://voce.chat | 
+| 17.| **WxPusher 极简推送** | 将证书通知发送到个人 WxPusher 客户端 | 
 
 <style module>
 table th:first-of-type {

@@ -14,10 +14,20 @@ i18n:
         title: Email
         helper: Enter a valid email address.
       directoryUrl:
-        title: ACME Directory URL
+        title: ACME Endpoint Directory URL
+        component:
+          placeholder: https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory
         helper: >-
-          For legacy custom ACME only. Manage custom ACME providers in Pipeline
-          Settings.
+          Required when generating an AWS ACM account. Copy the ACME endpoint's
+          EndpointUrl as is, in the format
+          https://acm-acme-enroll.{region}.api.aws/{endpoint-uuid}/directory.
+
+          [AWS ACM ACME
+          endpoints](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-endpoints.html)
+
+          Complete [domain
+          validation](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-domain-validation.html)
+          in AWS ACM before requesting a certificate.
       eabKid:
         title: EAB KID
         component:
@@ -36,6 +46,10 @@ i18n:
 
           litessl: Create an EAB on the [litessl EAB
           page](https://freessl.cn/automation/eab-manager).
+
+          AWS ACM: Create an external account binding for the ACME endpoint; see
+          [AWS ACM external account
+          bindings](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-eab.html).
 
           Local CA: ACME accounts are assigned by administrators in Local CA
           Management > EAB credentials. Users should not self-generate local CA
@@ -80,9 +94,10 @@ input:
               disabled: ctx.compute(({form})=> !!form.access?.account),
               on: {
                 "selected-change": (scope)=>{
-                  // 把选中颁发机构的 needEAB 同步到表单隐藏字段，用于控制 EAB 输入框显隐
+                  // 把选中颁发机构的 needEAB / needDirectoryUrl 同步到表单隐藏字段，用于控制 EAB 与 Directory URL 输入框显隐
                   let form = scope.form || {};
                   form.access._needEAB = scope.$event?.needEAB
+                  form.access._needDirectoryUrl = scope.$event?.needDirectoryUrl
                 }
               }
             },
@@ -105,15 +120,26 @@ input:
           }
           
   directoryUrl:
-    title: ACME Directory URL
+    title: ACME端点 Directory URL
     component:
-      placeholder: https://your-ca.example.com/directory
-    helper: 旧版自定义ACME使用，现已由系统「流水线设置」中的自定义ACME配置管理
+      placeholder: https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory
+    helper: >-
+      AWS ACM 生成账号时必须填写：原样复制 ACME 端点的 EndpointUrl，格式为
+      https://acm-acme-enroll.<区域>.api.aws/<端点UUID>/directory
+
+      [AWS ACM ACME
+      端点文档](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-endpoints.html)
+
+      申请证书前，请先在 AWS ACM
+      完成[域名预验证](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-domain-validation.html)。
     required: false
     mergeScript: |2-
 
           return {
-            show: false,
+            show: ctx.compute(({form})=> form.access?._needDirectoryUrl === true),
+            component: {
+              disabled: ctx.compute(({form})=> !!form.access?.account && !form.access?.editAccount)
+            }
           }
           
   eabKid:
@@ -131,6 +157,9 @@ input:
       Key
 
       litessl：[EAB管理页面](https://freessl.cn/automation/eab-manager)新增EAB
+
+      AWS ACM：为 ACME 端点创建外部账号绑定（EAB），[AWS ACM EAB
+      文档](https://docs.aws.amazon.com/acm/latest/userguide/acm-acme-eab.html)
     required: true
     encrypt: true
     mergeScript: |2-

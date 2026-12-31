@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import esmock from "esmock";
 import { AbstractTaskPlugin, ConcurrencyStrategy, Executor, pluginRegistry, ResultType, RunStrategy } from "@certd/pipeline";
 import { utils } from "@certd/basic";
-import { tmpdir } from "node:os";
 
 const pluginName = "TencentDeleteExpiringCert";
 const originalNow = Date.now;
@@ -145,7 +144,6 @@ async function runPipelineFixture() {
     urlService: { getPipelineDetailUrl: async () => "https://example.invalid/pipeline/1" } as any,
     user: { id: 1, role: "user" },
     serviceGetter: { get: async () => undefined } as any,
-    fileRootDir: tmpdir(),
   });
   const result = await executor.run(1, "manual");
   return { executor, result, sent, finished, writes };
