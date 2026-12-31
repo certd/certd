@@ -49,6 +49,7 @@ function toIntegerBigInt(value: number | bigint): bigint {
   return BigInt(value);
 }
 
+// RFC 8949 §4.2.1 Core Deterministic Encoding: map keys are ordered by bytewise lexicographic comparison of their deterministic encodings.
 function encodeMapKey(key: CborValue): { key: CborValue; encoded: Buffer } {
   if (typeof key !== "string" && typeof key !== "number" && typeof key !== "bigint") {
     throw new Error("CBOR map key类型不支持");
@@ -261,6 +262,7 @@ function decodeCborValue(state: DecodeState): CborValue {
         throw new Error("CBOR map key类型不支持");
       }
       const encodedKey = state.buffer.subarray(keyStart, state.offset);
+      // RFC 8949 §4.2.1 Core Deterministic Encoding key ordering check.
       if (previousKeyEncoding && Buffer.compare(previousKeyEncoding, encodedKey) >= 0) {
         throw new Error("CBOR map key未按确定性规则排序或存在重复");
       }

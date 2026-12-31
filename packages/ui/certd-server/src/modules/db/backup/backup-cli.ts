@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { withTempDir } from "./common.js";
 import { decryptBackupFile, detectBackupEncryption, extractBackupZipEntryToFile, listBackupZipEntries, readBackupZipManifest, verifyBackupZip, type BackupEncryption } from "./archive.js";
 import { inspectBackupEnvelope, isBackupEnvelope, verifyBackupEnvelope, type BackupEnvelopeInfo } from "./envelope.js";
@@ -54,6 +56,11 @@ function usage() {
   0 校验通过且来源受信任（或 inspect 成功）
   1 格式、签名或摘要校验失败
   2 签名有效但无法确认来源可信，或缺少必要凭据/参数
+
+工具边界：
+  本工具是 Certd 仓库内离线校验 CLI，依赖 Certd 仓库源码或构建产物以及 certd-server 的 Node 依赖；
+  无需启动 Certd 服务和连接数据库，但不是无需源码/依赖即可分发的独立发行版工具。
+  独立发行版 CLI 与公开的 CDBK 格式规范作为后续发布要求单列维护。
 
 示例：
   scripts/backup-verify.sh inspect backup.zip.cdbk
@@ -384,9 +391,9 @@ async function verifyLegacy(options: CliOptions, publicKeys: string[]) {
   });
 }
 
-function safeOutputPath(rootDir: string, entryName: string): string {
+export function safeOutputPath(rootDir: string, entryName: string): string {
   const normalized = String(entryName || "").replaceAll("\\", "/");
-  if (!normalized || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+  if (!normalized || normalized.includes("\0") || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
     throw new CliError(`ZIP条目路径不安全：${entryName}`, 1);
   }
   const segments = normalized.split("/");
@@ -394,117 +401,440 @@ function safeOutputPath(rootDir: string, entryName: string): string {
     throw new CliError(`ZIP条目路径不安全：${entryName}`, 1);
   }
   const target = path.resolve(rootDir, normalized);
-  if (target !== rootDir && !target.startsWith(rootDir + path.sep)) {
+  const resolvedRoot = path.resolve(rootDir);
+  if (target !== resolvedRoot && !target.startsWith(resolvedRoot + path.sep)) {
     throw new CliError(`ZIP条目路径越界：${entryName}`, 1);
   }
   return target;
 }
 
-async function extractArchiveToDirectory(opts: { zipPath: string; zipPassword?: string; outputDir: string; force: boolean }) {
-  const outputDir = path.resolve(opts.outputDir);
-  const existing = await fs.promises.stat(outputDir).catch(() => null);
-  if (existing && !existing.isDirectory()) {
-    throw new CliError(`输出路径不是目录：${outputDir}`, 1);
-  }
-  if (existing) {
-    const entries = await fs.promises.readdir(outputDir);
-    if (entries.length > 0 && !opts.force) {
-      throw new CliError(`输出目录非空：${outputDir}；请使用空目录或显式添加 --force`, 1);
-    }
-  } else {
-    await fs.promises.mkdir(outputDir, { recursive: true });
-  }
-  const entries = await listBackupZipEntries(opts.zipPath);
-  const extracted: Array<{ name: string; size: number }> = [];
-  for (const entry of entries) {
-    const target = safeOutputPath(outputDir, entry.name);
-    await fs.promises.mkdir(path.dirname(target), { recursive: true });
-    if (fs.existsSync(target)) {
-      if (!opts.force) {
-        throw new CliError(`目标文件已存在：${target}（使用 --force 覆盖）`, 1);
-      }
-      await fs.promises.rm(target, { force: true });
-    }
-    const result = await extractBackupZipEntryToFile(opts.zipPath, entry.name, target, { password: opts.zipPassword });
-    if (result.size !== entry.size) {
-      throw new CliError(`解压条目大小校验失败：${entry.name}`, 1);
-    }
-    extracted.push({ name: entry.name, size: result.size });
-  }
-  return extracted;
+const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const O_DIRECTORY = fs.constants.O_DIRECTORY ?? 0;
+const SAFE_DIR_OPEN_FLAGS = fs.constants.O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+const SAFE_FILE_CREATE_EXCL_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW;
+const SAFE_FILE_READ_FLAGS = fs.constants.O_RDONLY | O_NOFOLLOW;
+
+type SafeDirectory = {
+  handle: fs.promises.FileHandle;
+  displayPath: string;
+  refPath: string;
+};
+
+function supportsProcFdTraversal() {
+  return process.platform === "linux" && fs.existsSync("/proc/self/fd");
 }
 
-function printReport(report: any, options: CliOptions) {
-  if (options.json) {
-    console.log(JSON.stringify(report, null, 2));
+async function lstatIfExists(targetPath: string): Promise<fs.Stats | null> {
+  try {
+    return await fs.promises.lstat(targetPath);
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      return null;
+    }
+    throw e;
+  }
+}
+
+function assertSafeExistingDirectory(stat: fs.Stats, displayPath: string) {
+  if (stat.isSymbolicLink()) {
+    throw new CliError(`输出路径包含符号链接，拒绝解压：${displayPath}`, 1);
+  }
+  if (!stat.isDirectory()) {
+    throw new CliError(`输出路径不是目录：${displayPath}`, 1);
+  }
+}
+
+async function openSafeOutputRoot(outputDir: string, useDirFd: boolean): Promise<SafeDirectory> {
+  const resolved = path.resolve(outputDir);
+  const fsRoot = path.parse(resolved).root;
+  if (resolved === fsRoot) {
+    throw new CliError(`不允许直接解压到文件系统根目录：${resolved}`, 1);
+  }
+  const relative = resolved.slice(fsRoot.length);
+  const segments = relative.split(path.sep).filter(Boolean);
+  let currentPath = fsRoot;
+  for (const segment of segments) {
+    currentPath = path.join(currentPath, segment);
+    let stat = await lstatIfExists(currentPath);
+    if (!stat) {
+      try {
+        await fs.promises.mkdir(currentPath, { mode: 0o700 });
+      } catch (e: any) {
+        if (e?.code !== "EEXIST") {
+          throw new CliError(`创建输出目录失败：${currentPath}（${e?.message || e}）`, 1);
+        }
+      }
+      stat = await lstatIfExists(currentPath);
+      if (!stat) {
+        throw new CliError(`创建输出目录失败：${currentPath}`, 1);
+      }
+    }
+    assertSafeExistingDirectory(stat, currentPath);
+  }
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(resolved, SAFE_DIR_OPEN_FLAGS);
+  } catch (e: any) {
+    const stat = await lstatIfExists(resolved).catch(() => null);
+    if (stat?.isSymbolicLink()) {
+      throw new CliError(`输出路径包含符号链接，拒绝解压：${resolved}`, 1);
+    }
+    throw new CliError(`无法安全打开输出目录：${resolved}（${e?.message || e}）`, 1);
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isDirectory()) {
+      throw new CliError(`输出路径不是目录：${resolved}`, 1);
+    }
+    return {
+      handle,
+      displayPath: resolved,
+      refPath: useDirFd ? `/proc/self/fd/${handle.fd}` : resolved,
+    };
+  } catch (e) {
+    await handle.close().catch(() => undefined);
+    throw e;
+  }
+}
+
+async function openOrCreateSafeChildDirectory(parent: SafeDirectory, segment: string, useDirFd: boolean): Promise<SafeDirectory> {
+  const childDisplayPath = path.join(parent.displayPath, segment);
+  const childRefPath = path.join(parent.refPath, segment);
+  let stat = await lstatIfExists(childRefPath);
+  if (stat) {
+    assertSafeExistingDirectory(stat, childDisplayPath);
+  } else {
+    try {
+      await fs.promises.mkdir(childRefPath, { mode: 0o700 });
+    } catch (e: any) {
+      if (e?.code !== "EEXIST") {
+        throw new CliError(`创建输出子目录失败：${childDisplayPath}（${e?.message || e}）`, 1);
+      }
+    }
+    stat = await lstatIfExists(childRefPath);
+    if (!stat) {
+      throw new CliError(`创建输出子目录失败：${childDisplayPath}`, 1);
+    }
+    assertSafeExistingDirectory(stat, childDisplayPath);
+  }
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(childRefPath, SAFE_DIR_OPEN_FLAGS);
+  } catch (e: any) {
+    const latest = await lstatIfExists(childRefPath).catch(() => null);
+    if (latest?.isSymbolicLink()) {
+      throw new CliError(`输出目录包含符号链接，拒绝解压：${childDisplayPath}`, 1);
+    }
+    throw new CliError(`无法安全打开输出目录：${childDisplayPath}（${e?.message || e}）`, 1);
+  }
+  try {
+    const openedStat = await handle.stat();
+    if (!openedStat.isDirectory()) {
+      throw new CliError(`输出路径不是目录：${childDisplayPath}`, 1);
+    }
+    return {
+      handle,
+      displayPath: childDisplayPath,
+      refPath: useDirFd ? `/proc/self/fd/${handle.fd}` : childDisplayPath,
+    };
+  } catch (e) {
+    await handle.close().catch(() => undefined);
+    throw e;
+  }
+}
+
+async function withSafeParentDirectory<T>(root: SafeDirectory, segments: string[], useDirFd: boolean, callback: (parent: SafeDirectory, targetRefPath: string, targetDisplayPath: string) => Promise<T>): Promise<T> {
+  const openedDirs: SafeDirectory[] = [];
+  let current = root;
+  try {
+    for (let index = 0; index < segments.length - 1; index++) {
+      const child = await openOrCreateSafeChildDirectory(current, segments[index], useDirFd);
+      openedDirs.push(child);
+      current = child;
+    }
+    const fileName = segments[segments.length - 1];
+    const targetRefPath = path.join(current.refPath, fileName);
+    const targetDisplayPath = path.join(current.displayPath, fileName);
+    return await callback(current, targetRefPath, targetDisplayPath);
+  } finally {
+    for (const dir of openedDirs.reverse()) {
+      await dir.handle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function copyExclusiveNoFollow(sourceRefPath: string, targetRefPath: string, targetDisplayPath: string) {
+  let sourceHandle: fs.promises.FileHandle | null = null;
+  let targetHandle: fs.promises.FileHandle | null = null;
+  let targetCreated = false;
+  try {
+    sourceHandle = await fs.promises.open(sourceRefPath, SAFE_FILE_READ_FLAGS);
+    targetHandle = await fs.promises.open(targetRefPath, SAFE_FILE_CREATE_EXCL_FLAGS, 0o600);
+    targetCreated = true;
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const readResult = await sourceHandle.read(buffer, 0, buffer.length, null);
+      if (readResult.bytesRead <= 0) {
+        break;
+      }
+      let offset = 0;
+      while (offset < readResult.bytesRead) {
+        const writeResult = await targetHandle.write(buffer, offset, readResult.bytesRead - offset, null);
+        if (writeResult.bytesWritten <= 0) {
+          throw new Error("写入目标文件失败");
+        }
+        offset += writeResult.bytesWritten;
+      }
+    }
+    await targetHandle.close();
+    targetHandle = null;
+    await sourceHandle.close();
+    sourceHandle = null;
+  } catch (e: any) {
+    if (targetHandle) {
+      await targetHandle.close().catch(() => undefined);
+      targetHandle = null;
+    }
+    if (targetCreated) {
+      await fs.promises.unlink(targetRefPath).catch(() => undefined);
+    }
+    if (e?.code === "EEXIST") {
+      throw new CliError(`目标文件已存在：${targetDisplayPath}（使用 --force 覆盖）`, 1);
+    }
+    throw new CliError(`写入目标文件失败：${targetDisplayPath}（${e?.message || e}）`, 1);
+  } finally {
+    if (sourceHandle) {
+      await sourceHandle.close().catch(() => undefined);
+    }
+    if (targetHandle) {
+      await targetHandle.close().catch(() => undefined);
+    }
+  }
+}
+
+async function publishExtractedFile(opts: { tempRefPath: string; targetRefPath: string; targetDisplayPath: string; force: boolean }) {
+  const currentTarget = await lstatIfExists(opts.targetRefPath);
+  if (currentTarget) {
+    if (currentTarget.isSymbolicLink()) {
+      throw new CliError(`目标路径是符号链接，拒绝解压：${opts.targetDisplayPath}`, 1);
+    }
+    if (!currentTarget.isFile()) {
+      throw new CliError(`目标路径不是普通文件，拒绝解压：${opts.targetDisplayPath}`, 1);
+    }
+  }
+  if (!opts.force) {
+    if (currentTarget) {
+      throw new CliError(`目标文件已存在：${opts.targetDisplayPath}（使用 --force 覆盖）`, 1);
+    }
+    try {
+      await fs.promises.link(opts.tempRefPath, opts.targetRefPath);
+      return;
+    } catch (e: any) {
+      if (e?.code === "EEXIST") {
+        throw new CliError(`目标文件已存在：${opts.targetDisplayPath}（使用 --force 覆盖）`, 1);
+      }
+      if (!["EPERM", "ENOSYS", "EXDEV", "EOPNOTSUPP"].includes(String(e?.code || ""))) {
+        throw new CliError(`写入目标文件失败：${opts.targetDisplayPath}（${e?.message || e}）`, 1);
+      }
+      await copyExclusiveNoFollow(opts.tempRefPath, opts.targetRefPath, opts.targetDisplayPath);
+      return;
+    }
+  }
+  const latestTarget = await lstatIfExists(opts.targetRefPath);
+  if (latestTarget?.isSymbolicLink()) {
+    throw new CliError(`目标路径是符号链接，拒绝解压：${opts.targetDisplayPath}`, 1);
+  }
+  if (latestTarget && !latestTarget.isFile()) {
+    throw new CliError(`目标路径不是普通文件，拒绝解压：${opts.targetDisplayPath}`, 1);
+  }
+  try {
+    await fs.promises.rename(opts.tempRefPath, opts.targetRefPath);
+  } catch (e: any) {
+    if (process.platform === "win32" && ["EEXIST", "EPERM", "EACCES"].includes(String(e?.code || ""))) {
+      await fs.promises.unlink(opts.targetRefPath).catch(() => undefined);
+      await fs.promises.rename(opts.tempRefPath, opts.targetRefPath).catch((retryError: any) => {
+        throw new CliError(`覆盖目标文件失败：${opts.targetDisplayPath}（${retryError?.message || retryError}）`, 1);
+      });
+      return;
+    }
+    throw new CliError(`覆盖目标文件失败：${opts.targetDisplayPath}（${e?.message || e}）`, 1);
+  }
+}
+
+async function preflightEntryDestination(root: SafeDirectory, segments: string[], force: boolean) {
+  let currentRefPath = root.refPath;
+  let currentDisplayPath = root.displayPath;
+  for (let index = 0; index < segments.length - 1; index++) {
+    const segment = segments[index];
+    currentRefPath = path.join(currentRefPath, segment);
+    currentDisplayPath = path.join(currentDisplayPath, segment);
+    const stat = await lstatIfExists(currentRefPath);
+    if (!stat) {
+      return;
+    }
+    assertSafeExistingDirectory(stat, currentDisplayPath);
+  }
+  const targetRefPath = path.join(currentRefPath, segments[segments.length - 1]);
+  const targetDisplayPath = path.join(currentDisplayPath, segments[segments.length - 1]);
+  const targetStat = await lstatIfExists(targetRefPath);
+  if (!targetStat) {
     return;
   }
-  console.log(`格式: ${report.format}`);
+  if (targetStat.isSymbolicLink()) {
+    throw new CliError(`目标路径是符号链接，拒绝解压：${targetDisplayPath}`, 1);
+  }
+  if (!targetStat.isFile()) {
+    throw new CliError(`目标路径不是普通文件，拒绝解压：${targetDisplayPath}`, 1);
+  }
+  if (!force) {
+    throw new CliError(`目标文件已存在：${targetDisplayPath}（使用 --force 覆盖）`, 1);
+  }
+}
+
+export async function extractArchiveToDirectory(opts: { zipPath: string; zipPassword?: string; outputDir: string; force: boolean }) {
+  const useDirFd = supportsProcFdTraversal();
+  const root = await openSafeOutputRoot(opts.outputDir, useDirFd);
+  try {
+    const existingEntries = await fs.promises.readdir(root.refPath);
+    if (existingEntries.length > 0 && !opts.force) {
+      throw new CliError(`输出目录非空：${root.displayPath}；请使用空目录或显式添加 --force`, 1);
+    }
+    const entries = await listBackupZipEntries(opts.zipPath);
+    const normalizedEntries = entries.map(entry => {
+      const safeTargetPath = safeOutputPath(root.displayPath, entry.name);
+      const segments = safeTargetPath.slice(path.resolve(root.displayPath).length + 1).split(path.sep);
+      return { entry, segments };
+    });
+    for (const { segments } of normalizedEntries) {
+      await preflightEntryDestination(root, segments, opts.force);
+    }
+    const extracted: Array<{ name: string; size: number }> = [];
+    for (const { entry, segments: normalizedSegments } of normalizedEntries) {
+      await withSafeParentDirectory(root, normalizedSegments, useDirFd, async (parent, targetRefPath, targetDisplayPath) => {
+        const tempName = `.certd-extract-${crypto.randomBytes(12).toString("hex")}.tmp`;
+        const tempRefPath = path.join(parent.refPath, tempName);
+        try {
+          const result = await extractBackupZipEntryToFile(opts.zipPath, entry.name, tempRefPath, { password: opts.zipPassword });
+          if (result.size !== entry.size) {
+            throw new CliError(`解压条目大小校验失败：${entry.name}`, 1);
+          }
+          const tempStat = await lstatIfExists(tempRefPath);
+          if (!tempStat || tempStat.isSymbolicLink() || !tempStat.isFile()) {
+            throw new CliError(`解压临时文件状态异常：${entry.name}`, 1);
+          }
+          await publishExtractedFile({
+            tempRefPath,
+            targetRefPath,
+            targetDisplayPath,
+            force: opts.force,
+          });
+          extracted.push({ name: entry.name, size: result.size });
+        } finally {
+          await fs.promises.rm(tempRefPath, { force: true }).catch(() => undefined);
+        }
+      });
+    }
+    return extracted;
+  } finally {
+    await root.handle.close().catch(() => undefined);
+  }
+}
+
+function printReport(report: any, options: CliOptions, io: CliIO) {
+  if (options.json) {
+    io.stdout(JSON.stringify(report, null, 2));
+    return;
+  }
+  io.stdout(`格式: ${report.format}`);
   if (report.format === "envelope") {
-    console.log(`Envelope版本: ${report.formatVersion}`);
-    console.log(`签名算法: ${report.signatureAlgorithm}`);
-    console.log(`外层签名: ${report.signatureVerified ? "有效" : "未验证（inspect 不执行验签）"}`);
-    console.log(`Payload完整性: ${report.payloadVerified ? "已验证" : "未验证"}`);
-    console.log(`加密方式: ${report.encryptionMode}`);
-    console.log(`实例ID: ${report.instanceId}`);
-    console.log(`创建时间: ${report.createdAt}`);
-    console.log(`公钥指纹: ${report.keyId}`);
+    io.stdout(`Envelope版本: ${report.formatVersion}`);
+    io.stdout(`签名算法: ${report.signatureAlgorithm}`);
+    io.stdout(`外层签名: ${report.signatureVerified ? "有效" : "未验证（inspect 不执行验签）"}`);
+    io.stdout(`Payload完整性: ${report.payloadVerified ? "已验证" : "未验证"}`);
+    io.stdout(`加密方式: ${report.encryptionMode}`);
+    io.stdout(`实例ID: ${report.instanceId}`);
+    io.stdout(`创建时间: ${report.createdAt}`);
+    io.stdout(`公钥指纹: ${report.keyId}`);
     if (report.signatureVerified) {
-      console.log(`来源信任: ${report.trusted ? "已通过 --public-key 确认" : "未知（已使用 --allow-untrusted）"}`);
+      io.stdout(`来源信任: ${report.trusted ? "已通过 --public-key 确认" : "未知（已使用 --allow-untrusted）"}`);
     } else {
-      console.log(`来源信任: 未验证`);
+      io.stdout(`来源信任: 未验证`);
     }
     if (report.manifest) {
-      console.log(`Manifest签名: ${report.manifest.signatureStatus}${report.manifest.trusted ? "（已信任）" : "（未确认信任）"}`);
-      console.log(`数据库类型: ${report.manifest.databaseType}`);
-      console.log(`备份文件数: ${report.manifest.fileCount}`);
+      io.stdout(`Manifest签名: ${report.manifest.signatureStatus}${report.manifest.trusted ? "（已信任）" : "（未确认信任）"}`);
+      io.stdout(`数据库类型: ${report.manifest.databaseType}`);
+      io.stdout(`备份文件数: ${report.manifest.fileCount}`);
     }
   } else {
-    console.log(`旧格式: 是（无外层签名验证，已按旧流程校验）`);
-    console.log(`加密方式: ${report.encryption}`);
+    io.stdout(`旧格式: 是（无外层签名验证，已按旧流程校验）`);
+    io.stdout(`加密方式: ${report.encryption}`);
     if (report.manifest) {
-      console.log(`Manifest签名: ${report.manifest.signatureStatus}${report.manifest.trusted ? "（已信任）" : "（未确认信任）"}`);
-      console.log(`数据库类型: ${report.manifest.databaseType}`);
-      console.log(`备份文件数: ${report.manifest.fileCount}`);
+      io.stdout(`Manifest签名: ${report.manifest.signatureStatus}${report.manifest.trusted ? "（已信任）" : "（未确认信任）"}`);
+      io.stdout(`数据库类型: ${report.manifest.databaseType}`);
+      io.stdout(`备份文件数: ${report.manifest.fileCount}`);
     }
     if (report.warning) {
-      console.log(`警告: ${report.warning}`);
+      io.stdout(`警告: ${report.warning}`);
     }
   }
   if (report.extracted?.length) {
-    console.log(`已解压 ${report.extracted.length} 个条目到输出目录`);
+    io.stdout(`已解压 ${report.extracted.length} 个条目到输出目录`);
   }
 }
 
-async function run(argv: string[]) {
-  const options = parseArgs(argv);
-  const publicKeys = await loadTrustedPublicKeys(options);
-  let report: any;
-  if (options.command === "inspect") {
-    report = await inspectBackup(options, publicKeys);
-  } else if (options.command === "verify") {
-    if (await isBackupEnvelope(options.filePath)) {
-      report = await verifyEnvelopeOuter(options, publicKeys);
+export type CliIO = {
+  stdout: (line: string) => void;
+  stderr: (line: string) => void;
+};
+
+const defaultIO: CliIO = {
+  stdout: line => console.log(line),
+  stderr: line => console.error(line),
+};
+
+export async function runCli(argv: string[], io: CliIO = defaultIO): Promise<number> {
+  try {
+    const options = parseArgs(argv);
+    const publicKeys = await loadTrustedPublicKeys(options);
+    let report: any;
+    if (options.command === "inspect") {
+      report = await inspectBackup(options, publicKeys);
+    } else if (options.command === "verify") {
+      if (await isBackupEnvelope(options.filePath)) {
+        report = await verifyEnvelopeOuter(options, publicKeys);
+      } else {
+        report = await verifyLegacy(options, publicKeys);
+      }
     } else {
-      report = await verifyLegacy(options, publicKeys);
+      if (await isBackupEnvelope(options.filePath)) {
+        report = await verifyEnvelopeFull(options, publicKeys);
+      } else {
+        report = await verifyLegacy(options, publicKeys);
+      }
     }
-  } else {
-    if (await isBackupEnvelope(options.filePath)) {
-      report = await verifyEnvelopeFull(options, publicKeys);
-    } else {
-      report = await verifyLegacy(options, publicKeys);
+    printReport(report, options, io);
+    return 0;
+  } catch (e: any) {
+    const exitCode = e instanceof CliError ? e.exitCode : 1;
+    if (exitCode === 0) {
+      io.stdout(e.message);
+      return 0;
     }
+    io.stderr(`错误: ${e?.message || e}`);
+    return exitCode;
   }
-  printReport(report, options);
 }
 
-run(process.argv.slice(2)).catch(e => {
-  const exitCode = e instanceof CliError ? e.exitCode : 1;
-  if (exitCode === 0) {
-    console.log(e.message);
-    process.exitCode = 0;
-    return;
+const isDirectRun = (() => {
+  try {
+    return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch (e) {
+    return false;
   }
-  console.error(`错误: ${e?.message || e}`);
-  process.exitCode = exitCode;
-});
+})();
+
+if (isDirectRun) {
+  runCli(process.argv.slice(2)).then(exitCode => {
+    process.exitCode = exitCode;
+  });
+}

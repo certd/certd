@@ -131,6 +131,36 @@ describe("备份 Envelope 确定性 CBOR 与 COSE", () => {
     assert.throws(() => decodeCborDeterministic(Buffer.from("5f", "hex")), /不定长|保留/);
   });
 
+  it("遵循 RFC 8949 Core Deterministic Encoding 排序规则与标准测试向量", () => {
+    const canonical = encodeCborDeterministic(
+      new Map<any, any>([
+        ["a", 1],
+        ["b", [2, 3]],
+      ])
+    );
+    assert.equal(canonical.toString("hex"), "a26161016162820203");
+    const decodedCanonical = decodeCborDeterministic(canonical) as Map<any, any>;
+    assert.equal(decodedCanonical.get("a"), 1);
+    assert.deepEqual(decodedCanonical.get("b"), [2, 3]);
+
+    assert.equal(encodeCborDeterministic(0).toString("hex"), "00");
+    assert.equal(encodeCborDeterministic(23).toString("hex"), "17");
+    assert.equal(encodeCborDeterministic(24).toString("hex"), "1818");
+    assert.equal(encodeCborDeterministic(1000).toString("hex"), "1903e8");
+    assert.equal(encodeCborDeterministic(-1000).toString("hex"), "3903e7");
+
+    // Core deterministic ordering is bytewise lexicographic: key 1000 (0x1903e8) sorts before "a" (0x6161).
+    // RFC 8949 §4.2.3 length-first ordering would place the shorter key "a" first, so it must be rejected.
+    const coreOrdered = encodeCborDeterministic(
+      new Map<any, any>([
+        ["a", "text"],
+        [1000, "int"],
+      ])
+    );
+    assert.equal(coreOrdered.toString("hex"), "a21903e863696e7461616474657874");
+    assert.throws(() => decodeCborDeterministic(Buffer.from("a2616164746578741903e863696e74", "hex")), /排序/);
+  });
+
   it("创建、解析、流式验签并提取完整 Payload，无需解密凭据", async () => {
     await withTempDir(async tempDir => {
       const payload = crypto.randomBytes(150 * 1024);
