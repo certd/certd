@@ -42,11 +42,7 @@ export class WxOauthProvider extends BaseAddon implements IOauthProvider {
     const from = params.from || "web";
     const appId = this.appId;
     const redirect_uri = encodeURIComponent(params.redirectUri);
-    let state: any = {
-      forType: params.forType,
-      from,
-    };
-    state = this.ctx.utils.hash.base64(JSON.stringify(state));
+    const state = params.state;
     let scope = "snsapi_userinfo";
     let loginUrl = `https://open.weixin.qq.com/connect/oauth2/authorize?appid=${appId}&redirect_uri=${redirect_uri}&response_type=code&scope=${scope}&state=${state}#wechat_redirect`;
     if (from === "web") {

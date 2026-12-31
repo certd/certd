@@ -39,12 +39,30 @@ export async function AutoRegister(type: string, code: string, inviteCode?: stri
   });
 }
 
-export async function BindUser(code: string) {
+export async function GetBindInfo(validationCode: string): Promise<{ type: string; openId: string; nickName: string; replacing: boolean; username: string }> {
+  return await request({
+    url: apiPrefix + "/bindInfo",
+    method: "post",
+    data: { validationCode },
+  });
+}
+
+export async function GetBindPasskeyOptions(validationCode: string) {
+  return await request({
+    url: apiPrefix + "/bindPasskeyOptions",
+    method: "post",
+    data: { validationCode },
+  });
+}
+
+export async function BindUser(validationCode: string, proof: { password: string } | { passkey: { credential: { id: string }; challenge: string } }) {
   return await request({
     url: apiPrefix + `/bind`,
     method: "post",
     data: {
-      validationCode: code,
+      validationCode,
+      ...proof,
+      confirmed: true,
     },
   });
 }

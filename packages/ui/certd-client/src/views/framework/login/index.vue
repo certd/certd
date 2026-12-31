@@ -108,9 +108,8 @@ import { LanguageToggle } from "/@/vben/layouts";
 import CaptchaInput from "/@/components/captcha/captcha-input.vue";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
 import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import OauthFooter from "/@/views/framework/oauth/oauth-footer.vue";
-import * as oauthApi from "../oauth/api";
 import { notification } from "ant-design-vue";
 import { request } from "/src/api/service";
 import * as UserApi from "/src/store/user/api.user";
@@ -118,9 +117,11 @@ import { inviteUtils } from "/@/utils/util.invite";
 
 const { t } = useI18n();
 const route = useRoute();
+const router = useRouter();
 const userStore = useUserStore();
 
 const queryBindCode = ref(route.query.bindCode as string | undefined);
+const queryOauthType = route.query.oauthType as string | undefined;
 const queryOauthOnly = route.query.oauthOnly as string;
 const urlLoginType = route.query.loginType as string | undefined;
 const verifyCodeInputRef = ref();
@@ -194,15 +195,22 @@ const twoFactor = reactive({
   verifyCode: "",
 });
 
+async function continueOauthBinding() {
+  if (queryBindCode.value && queryOauthType) {
+    await router.replace({
+      name: "oauthCallback",
+      params: { type: queryOauthType },
+      query: { validationCode: queryBindCode.value, forType: "bind" },
+    });
+  }
+}
+
 const handleFinish = async () => {
   loading.value = true;
   try {
     const loginType = formState.loginType;
     await userStore.login(loginType, toRaw(formState));
-    if (queryBindCode.value) {
-      await oauthApi.BindUser(queryBindCode.value);
-      notification.success({ message: "绑定第三方账号成功" });
-    }
+    await continueOauthBinding();
   } catch (e: any) {
     if (e.code === 10020) {
       twoFactor.loginId = e.data;
@@ -241,10 +249,7 @@ const handleTwoFactorPasskeyLogin = async () => {
       credential: serializePasskeyAuthenticationCredential(credential),
       challenge: options.challenge,
     });
-    if (queryBindCode.value) {
-      await oauthApi.BindUser(queryBindCode.value);
-      notification.success({ message: "绑定第三方账号成功" });
-    }
+    await continueOauthBinding();
   } catch (e: any) {
     if (isPasskeyCancelledError(e)) {
       notification.info({ message: "已取消 Passkey 验证" });
@@ -258,10 +263,7 @@ const handleTwoFactorPasskeyLogin = async () => {
 
 const handleTwoFactorSubmit = async () => {
   await userStore.loginByTwoFactor(twoFactor);
-  if (queryBindCode.value) {
-    await oauthApi.BindUser(queryBindCode.value);
-    notification.success({ message: "绑定第三方账号成功" });
-  }
+  await continueOauthBinding();
 };
 
 // 输入法合成状态下，回车用于选择候选词，不能触发登录（keyCode 229 兼容部分浏览器）

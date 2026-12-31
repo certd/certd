@@ -76,10 +76,7 @@ export class OidcOauthProvider extends BaseAddon implements IOauthProvider {
      */
     const code_verifier = client.randomPKCECodeVerifier();
     const code_challenge = await client.calculatePKCECodeChallenge(code_verifier);
-    let state: any = {
-      forType: params.forType || "login",
-    };
-    state = this.ctx.utils.hash.base64(JSON.stringify(state));
+    const state = params.state;
 
     const parameters: any = {
       redirect_uri,

@@ -1,4 +1,4 @@
-import { logger, simpleNanoId, utils } from "@certd/basic";
+import { logger, securityCache, simpleNanoId } from "@certd/basic";
 import { addonRegistry, AddonService, BaseController, Constants, SysInstallInfo, SysSettingsService } from "@certd/lib-server";
 import { checkPlus } from "@certd/plus-core";
 import { ALL, Body, Controller, Get, Inject, Param, Post, Provide, Query } from "@midwayjs/core";
@@ -11,6 +11,8 @@ import { UserEntity } from "../../../modules/sys/authority/entity/user.js";
 import { AuditType } from "../../../modules/sys/enterprise/service/audit-constants.js";
 import { IOauthProvider } from "../../../plugins/plugin-oauth/api.js";
 import { RegisterInviteService, resolveRegisterMode } from "../../../modules/login/service/register-invite-service.js";
+import { TwoFactorService } from "../../../modules/mine/service/two-factor-service.js";
+import { PasskeyService } from "../../../modules/login/service/passkey-service.js";
 
 type OauthProviderSetting = {
   type: string;
@@ -53,6 +55,12 @@ export class ConnectController extends BaseController {
   @Inject()
   registerInviteService: RegisterInviteService;
 
+  @Inject()
+  twoFactorService: TwoFactorService;
+
+  @Inject()
+  passkeyService: PasskeyService;
+
   getAuditType(): string {
     return AuditType.login.value;
   }
@@ -77,7 +85,7 @@ export class ConnectController extends BaseController {
     };
   }
 
-  @Post("/login", { description: Constants.per.guest, summary: "第三方登录" })
+  @Post("/login", { description: Constants.per.guestOptionalAuth, summary: "第三方登录" })
   public async login(@Body(ALL) body: { type: string; subtype?: string; forType?: string; from?: string }) {
     const oauthProvider = await this.getOauthProvider(body.type);
     const installInfo = await this.sysSettingsService.getSetting<SysInstallInfo>(SysInstallInfo);
@@ -88,10 +96,17 @@ export class ConnectController extends BaseController {
       forType: body.forType || "login",
       nonce: simpleNanoId(32),
     };
-    const state = utils.hash.base64(JSON.stringify(stateObj));
+    if (stateObj.forType !== "login" && stateObj.forType !== "bind") {
+      throw new Error("不支持的OAuth授权用途");
+    }
+    let userId: number | undefined;
+    if (stateObj.forType === "bind") {
+      userId = this.getUserId();
+    }
+    const state = Buffer.from(JSON.stringify(stateObj)).toString("base64url");
     const { loginUrl, ticketValue } = await oauthProvider.addon.buildLoginUrl({
       redirectUri: redirectUrl,
-      forType: body.forType,
+      forType: stateObj.forType,
       from: body.from || "web",
       subtype: body.subtype,
       state,
@@ -100,12 +115,15 @@ export class ConnectController extends BaseController {
     const ticket = this.codeService.setValidationValue({
       ...ticketValue,
       state,
+      purpose: "oauthTransaction",
+      type: body.type,
+      forType: stateObj.forType,
+      userId,
+      browserKey: simpleNanoId(32),
       subtype: body.subtype,
     });
-    this.ctx.cookies.set("oauth_ticket", ticket, {
-      httpOnly: true,
-    });
-    return this.ok({ loginUrl, ticket });
+    this.ctx.cookies.set("oauth_ticket", ticket, { httpOnly: true, sameSite: "lax", maxAge: 5 * 60 * 1000 });
+    return this.ok({ loginUrl });
   }
 
   @Get("/callback/:type", { description: Constants.per.guest })
@@ -119,7 +137,9 @@ export class ConnectController extends BaseController {
     if (!ticket) {
       throw new Error("ticket已过期");
     }
-    const ticketValue = this.codeService.consumeValidationValue(ticket, value => !!query.state && value.state === query.state);
+    const ticketValue = this.codeService.consumeValidationValue(ticket, value => {
+      return value.purpose === "oauthTransaction" && value.type === type && !!query.state && value.state === query.state;
+    });
     if (!ticketValue) {
       throw new Error("登录ticket已过期或state校验失败");
     }
@@ -138,16 +158,17 @@ export class ConnectController extends BaseController {
       const userInfo = tokenRes.userInfo;
 
       const validationCode = await this.codeService.setValidationValue({
+        purpose: "oauthResult",
+        forType: ticketValue.forType,
+        userId: ticketValue.userId,
+        browserKey: ticketValue.browserKey,
         type: getOauthBoundType(type, ticketValue.subtype),
         userInfo,
       });
 
-      let state = { forType: "" };
-      if (query.state) {
-        state = JSON.parse(utils.hash.base64Decode(query.state));
-      }
+      this.ctx.cookies.set("oauth_result", ticketValue.browserKey, { httpOnly: true, sameSite: "lax", maxAge: 5 * 60 * 1000 });
 
-      const redirectUrl = `${bindUrl}#/oauth/callback/${type}?validationCode=${validationCode}&forType=${state.forType}`;
+      const redirectUrl = `${bindUrl}#/oauth/callback/${type}?validationCode=${validationCode}&forType=${ticketValue.forType}`;
       this.ctx.redirect(redirectUrl);
     } catch (err) {
       logger.error(err);
@@ -168,8 +189,8 @@ export class ConnectController extends BaseController {
   @Post("/token", { description: Constants.per.guest, summary: "第三方登录成功" })
   public async token(@Body(ALL) body: { validationCode: string; type: string }) {
     checkPlus();
-    const validationValue = await this.codeService.getValidationValue(body.validationCode);
-    if (!validationValue) {
+    const validationValue = this.getOauthResult(body.validationCode);
+    if (validationValue?.forType !== "login") {
       throw new Error("校验码错误");
     }
 
@@ -188,7 +209,7 @@ export class ConnectController extends BaseController {
       });
     }
 
-    const consumedValue = this.codeService.consumeValidationValue(body.validationCode, value => value.type === type && value.userInfo?.openId === openId);
+    const consumedValue = this.codeService.consumeValidationValue(body.validationCode, value => value === validationValue);
     if (!consumedValue) {
       throw new Error("校验码已使用");
     }
@@ -219,7 +240,10 @@ export class ConnectController extends BaseController {
         throw new Error("未开放注册");
       }
     }
-    const validationValue = this.codeService.consumeValidationValue(body.validationCode, value => value.type === body.type || value.type?.startsWith(`${body.type}:`));
+    const result = this.getOauthResult(body.validationCode);
+    const validationValue = this.codeService.consumeValidationValue(body.validationCode, value => {
+      return value === result && result?.forType === "login" && (value.type === body.type || value.type.startsWith(`${body.type}:`));
+    });
     if (!validationValue) {
       throw new Error("第三方认证授权已过期");
     }
@@ -259,17 +283,82 @@ export class ConnectController extends BaseController {
     return this.ok(loginRes);
   }
 
-  @Post("/bind", { description: Constants.per.loginOnly, summary: "绑定第三方账号" })
-  public async bind(@Body(ALL) body: any) {
+  private getOauthResult(validationCode: string) {
+    const result = this.codeService.getValidationValue(validationCode);
+    const browserKey = this.ctx.cookies.get("oauth_result");
+    if (browserKey && result?.purpose === "oauthResult" && result.browserKey === browserKey) {
+      return result;
+    }
+  }
+
+  private getBindingResult(code: string, userId: number) {
+    const result = this.getOauthResult(code);
+    if (!result || (result.forType !== "login" && (result.forType !== "bind" || result.userId !== userId))) {
+      throw new Error("第三方绑定授权无效或已过期");
+    }
+    return result;
+  }
+
+  @Post("/bindInfo", { description: Constants.per.loginOnly, summary: "查看待绑定的第三方账号" })
+  public async bindInfo(@Body(ALL) body: { validationCode: string }) {
     const userId = this.getUserId();
-    const validationValue = this.codeService.getValidationValue(body.validationCode);
-    if (!validationValue) {
-      throw new Error("校验码错误");
+    const result = this.getBindingResult(body.validationCode, userId);
+    const existing = await this.oauthBoundService.findOne({ where: { userId, type: result.type } });
+    return this.ok({
+      type: result.type,
+      openId: result.userInfo.openId,
+      nickName: result.userInfo.nickName,
+      replacing: !!existing && existing.openId !== String(result.userInfo.openId),
+      username: this.getLoginUser().username,
+    });
+  }
+
+  @Post("/bindPasskeyOptions", { description: Constants.per.loginOnly, summary: "获取第三方绑定的Passkey验证选项" })
+  public async bindPasskeyOptions(@Body(ALL) body: { validationCode: string }) {
+    const userId = this.getUserId();
+    this.getBindingResult(body.validationCode, userId);
+    const settings = await this.sysSettingsService.getPublicSettings();
+    if (settings.passkeyEnabled !== true) {
+      throw new Error("当前站点未启用Passkey");
+    }
+    const options = await this.passkeyService.generateAuthenticationOptions(this.ctx, {
+      userId,
+      purpose: `oauthBind:${body.validationCode}`,
+      userVerification: "required",
+    });
+    return this.ok(options);
+  }
+
+  @Post("/bind", { description: Constants.per.loginOnly, summary: "绑定第三方账号" })
+  public async bind(@Body(ALL) body: { validationCode: string; confirmed?: boolean; password?: string; passkey?: { credential: { id: string }; challenge: string } }) {
+    const userId = this.getUserId();
+    const validationValue = this.getBindingResult(body.validationCode, userId);
+    if (body.confirmed !== true) {
+      throw new Error("请确认绑定第三方账号");
+    }
+    if (body.passkey) {
+      const settings = await this.sysSettingsService.getPublicSettings();
+      if (settings.passkeyEnabled !== true) {
+        throw new Error("当前站点未启用Passkey");
+      }
+      await this.passkeyService.verifyAuthenticationResponse(body.passkey.credential, body.passkey.challenge, this.ctx, {
+        expectedUserId: userId,
+        purpose: `oauthBind:${body.validationCode}`,
+        requireUserVerification: true,
+      });
+    } else {
+      const attemptKey = `oauth:bind:password:${userId}`;
+      const attempts = securityCache.increment(attemptKey, { ttl: 5 * 60 * 1000 });
+      if (attempts > 5) {
+        throw new Error("身份验证尝试次数过多，请稍后重试");
+      }
+      await this.twoFactorService.verifyPassword(userId, body.password);
+      securityCache.delete(attemptKey);
     }
     const type = validationValue.type;
     const userInfo = validationValue.userInfo;
     const openId = userInfo.openId;
-    const consumedValue = this.codeService.consumeValidationValue(body.validationCode, value => value.type === type && value.userInfo?.openId === openId);
+    const consumedValue = this.codeService.consumeValidationValue(body.validationCode, value => value === validationValue);
     if (!consumedValue) {
       throw new Error("校验码已使用");
     }
@@ -278,7 +367,7 @@ export class ConnectController extends BaseController {
       type,
       openId,
     });
-    this.auditLog({ userId, content: `第三方账号绑定,类型: ${body.type}` });
+    this.auditLog({ userId, content: `第三方账号绑定,类型: ${type}` });
     return this.ok(1);
   }
 

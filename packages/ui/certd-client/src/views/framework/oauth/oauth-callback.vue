@@ -1,7 +1,15 @@
 ﻿<template>
   <div class="oauth-callback-page">
     <div class="oauth-callback-content">
-      <div v-if="!bindRequired" class="oauth-callback-title">
+      <div v-if="binding" class="oauth-callback-title">
+        <div>将 {{ binding.type }} 账号 {{ binding.nickName }}（{{ binding.openId }}）绑定到 Certd 账号 {{ binding.username }}。</div>
+        <div v-if="binding.replacing">确认后，原第三方账号将无法登录此 Certd 账号。</div>
+        <div v-else>如果此 Certd 账号已有同类型绑定，确认后会替换它。</div>
+        <a-button class="w-full mt-10" type="primary" @click="confirmBinding">{{ binding.replacing ? "确认更换绑定" : "确认绑定" }}</a-button>
+        <a-button v-if="canVerifyPasskey" class="w-full mt-10" :loading="verifyingPasskey" @click="confirmWithPasskey">用 Passkey 确认</a-button>
+        <router-link to="/cert/mine/user-profile">取消</router-link>
+      </div>
+      <div v-else-if="!bindRequired" class="oauth-callback-title">
         <span v-if="!error">登录中...</span>
         <span v-else>{{ error }}</span>
       </div>
@@ -30,6 +38,8 @@ import { useUserStore } from "/@/store/user";
 import { notification } from "ant-design-vue";
 import { useSettingStore } from "/@/store/settings";
 import { inviteUtils } from "/@/utils/util.invite";
+import { useFormDialog } from "/@/use/use-dialog";
+import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
 
 const route = useRoute();
 const router = useRouter();
@@ -39,6 +49,10 @@ const validationCode = route.query.validationCode as string;
 const forType = route.query.forType as string;
 const error = ref(route.query.error as string);
 const userStore = useUserStore();
+const { openFormDialog } = useFormDialog();
+const binding = ref<Awaited<ReturnType<typeof api.GetBindInfo>>>();
+const verifyingPasskey = ref(false);
+const canVerifyPasskey = settingStore.sysPublic.passkeyEnabled && "PublicKeyCredential" in window && "credentials" in navigator;
 const canCreateAccount = settingStore.sysPublic.registerEnabled || !!inviteUtils.getRegisterToken();
 
 const bindRequired = ref(false);
@@ -64,12 +78,53 @@ async function handleOauthToken() {
 }
 
 async function doBindCurrent() {
-  await api.BindUser(validationCode);
-  notification.success({
-    message: "绑定成功",
+  binding.value = await api.GetBindInfo(validationCode);
+}
+
+async function confirmBinding() {
+  await openFormDialog({
+    title: binding.value?.replacing ? "更换第三方账号绑定" : "绑定第三方账号",
+    columns: {
+      password: {
+        title: "当前密码",
+        type: "password",
+        form: {
+          col: { span: 24 },
+          component: { autocomplete: "current-password" },
+          rules: [{ required: true, message: "请输入当前登录密码" }],
+        },
+      },
+    },
+    async onSubmit(form: { password: string }) {
+      await finishBinding({ password: form.password });
+    },
   });
-  //跳转到首页
-  router.replace("/cert/mine/user-profile");
+}
+
+async function finishBinding(proof: Parameters<typeof api.BindUser>[1]) {
+  await api.BindUser(validationCode, proof);
+  notification.success({ message: "绑定成功" });
+  await router.replace("/cert/mine/user-profile");
+}
+
+async function confirmWithPasskey() {
+  verifyingPasskey.value = true;
+  try {
+    const options = await api.GetBindPasskeyOptions(validationCode);
+    const publicKey = buildPasskeyAuthenticationPublicKey(options);
+    const credential = await navigator.credentials.get({ publicKey });
+    if (credential) {
+      await finishBinding({ passkey: { credential: serializePasskeyAuthenticationCredential(credential), challenge: options.challenge } });
+    }
+  } catch (e) {
+    if (isPasskeyCancelledError(e)) {
+      notification.info({ message: "已取消 Passkey 验证" });
+    } else {
+      notification.error({ message: e instanceof Error ? e.message : "Passkey 验证失败" });
+    }
+  } finally {
+    verifyingPasskey.value = false;
+  }
 }
 
 onMounted(async () => {
@@ -77,13 +132,15 @@ onMounted(async () => {
     return;
   }
 
-  if (forType === "bind") {
-    //从用户中心页面，进行第三方账号的绑定
-    await doBindCurrent();
-    return;
+  try {
+    if (forType === "bind") {
+      await doBindCurrent();
+      return;
+    }
+    await handleOauthToken();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : "第三方授权处理失败，请重新发起授权";
   }
-
-  await handleOauthToken();
 });
 
 async function goBindUser() {
@@ -92,6 +149,7 @@ async function goBindUser() {
     path: "/login",
     query: {
       bindCode: bindCode.value,
+      oauthType,
     },
   });
 }
