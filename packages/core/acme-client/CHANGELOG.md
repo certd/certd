@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/publishlab/node-acme-client/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Bug Fixes
+
+* **acme:** follow HTTP-01 redirects per spec in precheck and local ACME server ([#892](https://github.com/publishlab/node-acme-client/issues/892)) ([babb668](https://github.com/publishlab/node-acme-client/commit/babb66827b3e166c51a6e1a8ffc95131078ed905))
+* **cert:** validate dns-persist-01 records per draft-01 and reuse parent records ([#890](https://github.com/publishlab/node-acme-client/issues/890)) ([7e0e775](https://github.com/publishlab/node-acme-client/commit/7e0e775719932ae9ff82fb71523e1a181a04fa03))
+
+### Features
+
+* **cert:** 支持通过 AWS ACM 的 ACME 端点申请证书 ([#885](https://github.com/publishlab/node-acme-client/issues/885)) ([26c3aef](https://github.com/publishlab/node-acme-client/commit/26c3aef24849eaeba9f87919b43732aa5fd7c872))
+
 # [1.48.0](https://github.com/publishlab/node-acme-client/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 ### Features

@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/certd/certd/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Bug Fixes
+
+* 删除文件存储相关逻辑，优化流水线执行流程和权限校验 ([1d87869](https://github.com/certd/certd/commit/1d87869326cff389c67d5c51dee895cfa9db84e1))
+
 # [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 ### Features

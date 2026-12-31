@@ -3,6 +3,38 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/certd/certd/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Bug Fixes
+
+* **2fa:** 重建 TOTP 2FA 安全加固 ([#866](https://github.com/certd/certd/issues/866)) ([2aeb147](https://github.com/certd/certd/commit/2aeb147c4a5c5d717c0f75422a36cfac705deb40))
+* 重构找回密码接口并添加参数校验 ([9d4fcce](https://github.com/certd/certd/commit/9d4fcce2095f16b256836077a67bb3401c946364))
+* **access:** 防止未验证2FA时复制脱敏密钥 ([#870](https://github.com/certd/certd/issues/870)) ([30e1060](https://github.com/certd/certd/commit/30e106061d23ba69e0ad67420e5decf24a0e82e3))
+* **acme:** follow HTTP-01 redirects per spec in precheck and local ACME server ([#892](https://github.com/certd/certd/issues/892)) ([babb668](https://github.com/certd/certd/commit/babb66827b3e166c51a6e1a8ffc95131078ed905))
+* **cert:** validate dns-persist-01 records per draft-01 and reuse parent records ([#890](https://github.com/certd/certd/issues/890)) ([7e0e775](https://github.com/certd/certd/commit/7e0e775719932ae9ff82fb71523e1a181a04fa03))
+* **local-ca:** local-ca 修复多个问题 ([#883](https://github.com/certd/certd/issues/883)) ([d345722](https://github.com/certd/certd/commit/d345722f2e6f8ec0099e95c7d80d1d66e216dc2b))
+* **plugin:** keep source tab filter after resetting plugin search ([#868](https://github.com/certd/certd/issues/868)) ([cf55b7c](https://github.com/certd/certd/commit/cf55b7cea38f27c50ffa313e68dfa1cae75b0830))
+
+### Features
+
+* 新增数据库恢复功能及相关优化 ([60c5cdb](https://github.com/certd/certd/commit/60c5cdbdd5e5c1b3f3ca6fcdc6e0fc1c16ea6cbe))
+
+### Performance Improvements
+
+* 拆分公开设置接口，优化登录流程与权限控制 ([475d64b](https://github.com/certd/certd/commit/475d64bd48cfbed1a94c67e635a407946788bb65))
+* 密码爆破通知 ([3d3b6ef](https://github.com/certd/certd/commit/3d3b6ef2f6021f3e685cf47b37ea1a7b9ac3dce6))
+* 完善双因子认证和项目权限管理逻辑，修复漏洞 ([1b9bb3b](https://github.com/certd/certd/commit/1b9bb3bbe1c83f432510ec5e935694123ea7fc04))
+* 新增可疑注册/登录风险识别及管理员通知功能 ([3a9e11e](https://github.com/certd/certd/commit/3a9e11ead9363c2f51fd747bd03f55ce5d2ccff3))
+* 新增用户授权管理模块，重构系统资源路由结构 ([8c97f14](https://github.com/certd/certd/commit/8c97f1449b9ac639fdfd1259fe68a761a6932097))
+* 优化邀请注册管理和数据库备份恢复功能 ([84125d4](https://github.com/certd/certd/commit/84125d4f28ea5e0d88d91bea1a99aa25847369ee))
+* 重构OAuth绑定流程，新增Passkey绑定支持 ([52ecfea](https://github.com/certd/certd/commit/52ecfea32c738f0425bb96b99510696648c7c984))
+* **certd-client:** 添加默认请求参数初始化逻辑 并新增对应测试用例 ([8ba5481](https://github.com/certd/certd/commit/8ba548108c18f2c5a3d77ea2f528a5eba1f466c3))
+* **db-backup:** 系统备份 ([#889](https://github.com/certd/certd/issues/889)) ([0a03a7c](https://github.com/certd/certd/commit/0a03a7cbf0dc44ec1a4974921d22374cae083a74))
+* **db-backup:** 支持备份加密与恢复解密 ([#891](https://github.com/certd/certd/issues/891)) ([bc7d78e](https://github.com/certd/certd/commit/bc7d78ee02da51df541c39fbacdb2f362a5f0209))
+* **local-ca:** 增加CA证书下载入口 ([#898](https://github.com/certd/certd/issues/898)) ([c485d7a](https://github.com/certd/certd/commit/c485d7ae9e2f3af194005b78d492e360f1c09c5b))
+* **pipeline:** 批量重跑支持仅失败流水线 ([#865](https://github.com/certd/certd/issues/865)) ([79b7768](https://github.com/certd/certd/commit/79b776865ca645829604d051263e6e4587db20ad))
+* **pipeline:** 增加剩余日期筛选 ([#874](https://github.com/certd/certd/issues/874)) ([14de77a](https://github.com/certd/certd/commit/14de77a0122c53e71c73e3f960bfc53a811850ba))
+
 # [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 ### Bug Fixes

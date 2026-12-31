@@ -3,6 +3,16 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/certd/certd/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Bug Fixes
+
+* **2fa:** 重建 TOTP 2FA 安全加固 ([#866](https://github.com/certd/certd/issues/866)) ([2aeb147](https://github.com/certd/certd/commit/2aeb147c4a5c5d717c0f75422a36cfac705deb40))
+
+### Performance Improvements
+
+* 密码爆破通知 ([3d3b6ef](https://github.com/certd/certd/commit/3d3b6ef2f6021f3e685cf47b37ea1a7b9ac3dce6))
+
 # [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 ### Features

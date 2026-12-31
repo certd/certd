@@ -3,6 +3,52 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/certd/certd/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Bug Fixes
+
+* **2fa:** 重建 TOTP 2FA 安全加固 ([#866](https://github.com/certd/certd/issues/866)) ([2aeb147](https://github.com/certd/certd/commit/2aeb147c4a5c5d717c0f75422a36cfac705deb40))
+* 解决缓存导致的权限变更不及时生效问题 ([1d8c32c](https://github.com/certd/certd/commit/1d8c32cc60035bf42bb16f0c77d0ed6a37a48b90))
+* 企业openkey强化基于项目ID的权限校验 ([0d31c81](https://github.com/certd/certd/commit/0d31c816b924dd2dc077a663af2135e9553d7a98))
+* 删除文件存储相关逻辑，优化流水线执行流程和权限校验 ([1d87869](https://github.com/certd/certd/commit/1d87869326cff389c67d5c51dee895cfa9db84e1))
+* 删除证书增删改相关接口和字段处理方法 ([7b13308](https://github.com/certd/certd/commit/7b133085e8d37a1cc5a580b7d61aa588ef8c7264))
+* 修复 ZipWriter 类型报错问题 ([69e3435](https://github.com/certd/certd/commit/69e3435d474f96051cc6c6590e06b0cb15108b28))
+* 修复同步插件列表无法升级的bug ([b636466](https://github.com/certd/certd/commit/b63646613bc4c75a2d95a44899683245804a6df9))
+* 修复CNAME记录检查的逻辑错误，移除冗余判断和日志 ([06f4725](https://github.com/certd/certd/commit/06f4725a4157790238d2b7028c29817ace838fbf))
+* 修复CNAME记录检查时的匹配逻辑错误 ([8f437d7](https://github.com/certd/certd/commit/8f437d79d1c817eef42ac249c74075f9dd51cba7))
+* 重构找回密码接口并添加参数校验 ([9d4fcce](https://github.com/certd/certd/commit/9d4fcce2095f16b256836077a67bb3401c946364))
+* **acme:** follow HTTP-01 redirects per spec in precheck and local ACME server ([#892](https://github.com/certd/certd/issues/892)) ([babb668](https://github.com/certd/certd/commit/babb66827b3e166c51a6e1a8ffc95131078ed905))
+* **aliyun-alb:** use region-suffixed cert id for international CAS endpoints ([#867](https://github.com/certd/certd/issues/867)) ([007d097](https://github.com/certd/certd/commit/007d097f120f587bc5dcb200156e12ccca5ec1f1))
+* **cert:** validate dns-persist-01 records per draft-01 and reuse parent records ([#890](https://github.com/certd/certd/issues/890)) ([7e0e775](https://github.com/certd/certd/commit/7e0e775719932ae9ff82fb71523e1a181a04fa03))
+* **local-ca:** local-ca 修复多个问题 ([#883](https://github.com/certd/certd/issues/883)) ([d345722](https://github.com/certd/certd/commit/d345722f2e6f8ec0099e95c7d80d1d66e216dc2b))
+* **login:** 修复2FA会话测试缓存引用与原子消费 ([#880](https://github.com/certd/certd/issues/880)) ([7dd5110](https://github.com/certd/certd/commit/7dd5110a406e82621213101578c541a38a666792))
+* **next-terminal:** 适配新版API令牌授权并过滤自签证书 ([#897](https://github.com/certd/certd/issues/897)) ([88450a6](https://github.com/certd/certd/commit/88450a64887bd823784e8ea205704402bd977d22))
+* **oss:** 统一S3对象Key处理并加固路径校验 ([#896](https://github.com/certd/certd/issues/896)) ([a17af22](https://github.com/certd/certd/commit/a17af22702a5421a98079963b0b06ec6d06d2d90))
+* **qiniu:** 修复CDN证书部署V2鉴权 ([#875](https://github.com/certd/certd/issues/875)) ([cf45215](https://github.com/certd/certd/commit/cf45215f0fcbb974cf08b82910f9c8b09df06d4a))
+
+### Features
+
+* 新增数据库恢复功能及相关优化 ([60c5cdb](https://github.com/certd/certd/commit/60c5cdbdd5e5c1b3f3ca6fcdc6e0fc1c16ea6cbe))
+* **cert:** 支持通过 AWS ACM 的 ACME 端点申请证书 ([#885](https://github.com/certd/certd/issues/885)) ([26c3aef](https://github.com/certd/certd/commit/26c3aef24849eaeba9f87919b43732aa5fd7c872))
+
+### Performance Improvements
+
+* 拆分公开设置接口，优化登录流程与权限控制 ([475d64b](https://github.com/certd/certd/commit/475d64bd48cfbed1a94c67e635a407946788bb65))
+* 密码爆破通知 ([3d3b6ef](https://github.com/certd/certd/commit/3d3b6ef2f6021f3e685cf47b37ea1a7b9ac3dce6))
+* 完善双因子认证和项目权限管理逻辑，修复漏洞 ([1b9bb3b](https://github.com/certd/certd/commit/1b9bb3bbe1c83f432510ec5e935694123ea7fc04))
+* 新增可疑注册/登录风险识别及管理员通知功能 ([3a9e11e](https://github.com/certd/certd/commit/3a9e11ead9363c2f51fd747bd03f55ce5d2ccff3))
+* 新增用户授权管理模块，重构系统资源路由结构 ([8c97f14](https://github.com/certd/certd/commit/8c97f1449b9ac639fdfd1259fe68a761a6932097))
+* 优化邀请注册管理和数据库备份恢复功能 ([84125d4](https://github.com/certd/certd/commit/84125d4f28ea5e0d88d91bea1a99aa25847369ee))
+* 支持 Server酱 Max 通知推送 ([#862](https://github.com/certd/certd/issues/862)) ([741580d](https://github.com/certd/certd/commit/741580d09788dc394f509c4e1e3d8a0540949a2e))
+* 重构OAuth绑定流程，新增Passkey绑定支持 ([52ecfea](https://github.com/certd/certd/commit/52ecfea32c738f0425bb96b99510696648c7c984))
+* **db-backup:** 系统备份 ([#889](https://github.com/certd/certd/issues/889)) ([0a03a7c](https://github.com/certd/certd/commit/0a03a7cbf0dc44ec1a4974921d22374cae083a74))
+* **db-backup:** 支持备份加密与恢复解密 ([#891](https://github.com/certd/certd/issues/891)) ([bc7d78e](https://github.com/certd/certd/commit/bc7d78ee02da51df541c39fbacdb2f362a5f0209))
+* **notification:** 增加 WxPusher 极简推送通知渠道 ([#886](https://github.com/certd/certd/issues/886)) ([360c30f](https://github.com/certd/certd/commit/360c30f879118a39780c79f372f85fb496d9be4b))
+* **pipeline:** 批量重跑支持仅失败流水线 ([#865](https://github.com/certd/certd/issues/865)) ([79b7768](https://github.com/certd/certd/commit/79b776865ca645829604d051263e6e4587db20ad))
+* **pipeline:** 增加剩余日期筛选 ([#874](https://github.com/certd/certd/issues/874)) ([14de77a](https://github.com/certd/certd/commit/14de77a0122c53e71c73e3f960bfc53a811850ba))
+* **tencent:** 支持ALB证书部署、GA2.0，完善EdgeOne支持 ([#876](https://github.com/certd/certd/issues/876)) ([11490a2](https://github.com/certd/certd/commit/11490a24e094edb3f75d92551dc226ec609834e9))
+* **volcengine:** 自动删除VKE里面已过期的 kubeconfig ([1af6c6b](https://github.com/certd/certd/commit/1af6c6b2ec4b61173401849b6ed4c42a50d2e673))
+
 # [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 ### Bug Fixes

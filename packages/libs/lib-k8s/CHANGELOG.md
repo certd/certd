@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/certd/certd/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Performance Improvements
+
+* **lib-k8s:**  kubeconfig 改成必须使用内联凭据 ([38b7c78](https://github.com/certd/certd/commit/38b7c787fb3f64c75af3fe62744decbfd3bfe582))
+
 # [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 **Note:** Version bump only for package @certd/lib-k8s

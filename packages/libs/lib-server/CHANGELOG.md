@@ -3,6 +3,20 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+# [1.49.0](https://github.com/certd/certd/compare/v1.48.0...v1.49.0) (2026-12-31)
+
+### Bug Fixes
+
+* 企业openkey强化基于项目ID的权限校验 ([0d31c81](https://github.com/certd/certd/commit/0d31c816b924dd2dc077a663af2135e9553d7a98))
+
+### Features
+
+* **cert:** 支持通过 AWS ACM 的 ACME 端点申请证书 ([#885](https://github.com/certd/certd/issues/885)) ([26c3aef](https://github.com/certd/certd/commit/26c3aef24849eaeba9f87919b43732aa5fd7c872))
+
+### Performance Improvements
+
+* 完善双因子认证和项目权限管理逻辑，修复漏洞 ([1b9bb3b](https://github.com/certd/certd/commit/1b9bb3bbe1c83f432510ec5e935694123ea7fc04))
+
 # [1.48.0](https://github.com/certd/certd/compare/v1.47.2...v1.48.0) (2026-12-16)
 
 ### Bug Fixes
