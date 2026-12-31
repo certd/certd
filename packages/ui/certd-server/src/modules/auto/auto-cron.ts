@@ -9,6 +9,7 @@ import { Cron } from "../cron/cron.js";
 import { UserSiteMonitorSetting } from "../mine/service/models.js";
 import { UserSettingsService } from "../mine/service/user-settings-service.js";
 import { SiteInfoService } from "../monitor/index.js";
+import { AdminNotificationService } from "../pipeline/service/admin-notification-service.js";
 import { NotificationService } from "../pipeline/service/notification-service.js";
 import { PipelineService } from "../pipeline/service/pipeline-service.js";
 import { UserService } from "../sys/authority/service/user-service.js";
@@ -46,6 +47,9 @@ export class AutoCron {
 
   @Inject()
   notificationService: NotificationService;
+
+  @Inject()
+  adminNotificationService: AdminNotificationService;
 
   @Inject()
   userService: UserService;
@@ -192,24 +196,17 @@ export class AutoCron {
           logger.warn(title);
           logger.warn(content);
           const url = await this.notificationService.getBindUrl("");
-          const adminUsers = await this.userService.getAdmins();
-          for (const adminUser of adminUsers) {
-            logger.info(`发送vip到期通知给管理员：${adminUser.username}`);
-            await this.notificationService.send(
-              {
-                useDefault: true,
-                logger: logger,
-                body: {
-                  title,
-                  content,
-                  errorMessage: title,
-                  url,
-                  notificationType: NotificationTypes.VipExpireRemind,
-                },
-              },
-              adminUser.id
-            );
-          }
+          logger.info("发送vip到期通知给管理员");
+          await this.adminNotificationService.send({
+            logger,
+            body: {
+              title,
+              content,
+              errorMessage: title,
+              url,
+              notificationType: NotificationTypes.VipExpireRemind,
+            },
+          });
         }
       },
     });

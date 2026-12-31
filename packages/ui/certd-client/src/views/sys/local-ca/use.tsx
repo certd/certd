@@ -10,7 +10,7 @@ import { useProjectStore } from "/@/store/project";
 import LocalCaArchivedRoots from "./archived-roots.vue";
 import LocalCaLeakRevoke from "./components/leak-revoke.vue";
 import { localCaApi } from "./api";
-import { useStepUp } from "./use-step-up";
+import { useStepUp } from "/@/use/use-step-up";
 
 function formatDomainsText(value: any) {
   if (!value) {

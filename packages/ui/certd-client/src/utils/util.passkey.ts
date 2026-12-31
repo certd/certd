@@ -90,3 +90,20 @@ export function serializePasskeyAuthenticationCredential(credential: any) {
   }
   return result;
 }
+
+type PasskeyAuthenticationOptions = Omit<PublicKeyCredentialRequestOptions, "challenge" | "allowCredentials"> & {
+  challenge: string;
+  allowCredentials?: (Omit<PublicKeyCredentialDescriptor, "id"> & { id: string })[];
+};
+
+export async function requestPasskeyAuthentication(options: PasskeyAuthenticationOptions, signal?: AbortSignal) {
+  const publicKey = buildPasskeyAuthenticationPublicKey(options);
+  const credential = await navigator.credentials.get({ publicKey, signal });
+  if (!credential) {
+    return null;
+  }
+  return {
+    credential: serializePasskeyAuthenticationCredential(credential),
+    challenge: options.challenge,
+  };
+}

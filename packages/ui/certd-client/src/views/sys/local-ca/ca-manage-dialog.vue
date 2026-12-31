@@ -64,7 +64,7 @@ import AcmeServiceInner from "./tabs/acme-service-inner.vue";
 import IssuedCerts from "./tabs/issued-certs.vue";
 import EabManager from "./tabs/eab-manager.vue";
 import AcmeAccounts from "./tabs/acme-accounts.vue";
-import { useStepUp } from "./use-step-up";
+import { useStepUp } from "/@/use/use-step-up";
 import { localCaApi } from "./api";
 
 defineOptions({ name: "LocalCaManageDialog" });

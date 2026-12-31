@@ -12,8 +12,11 @@ export class AdminNotificationService {
   @Inject()
   notificationService: NotificationService;
 
-  async send(req: Pick<NotificationSendReq, "logger" | "body">): Promise<void> {
+  async send(req: Pick<NotificationSendReq, "logger" | "body">): Promise<boolean> {
     const admins = await this.userService.getAdmins();
+    if (admins.length === 0) {
+      return false;
+    }
     await Promise.all(
       admins.map(admin =>
         this.notificationService.send(
@@ -29,5 +32,6 @@ export class AdminNotificationService {
         )
       )
     );
+    return true;
   }
 }

@@ -4,17 +4,16 @@ import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
 import { useFormDialog } from "/@/use/use-dialog";
 import { useI18n } from "/src/locales";
 import { createAccessApi } from "/@/views/certd/access/api";
-import { buildPasskeyAuthenticationPublicKey, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { requestPasskeyAuthentication } from "/@/utils/util.passkey";
 
 /**
  * 高危操作二次验证（TOTP 动态验证码 / Passkey），使用公共表单弹窗样式。
- * 验证通过后执行 action 并签发 secret_access token；取消返回 false，不替换原表单对话框。
+ * 取得验证令牌后执行 action。取消返回 false，保留原表单。
  */
 export function useStepUp() {
   const { t } = useI18n();
   const secretAccessApi = createAccessApi("user");
   const { openFormDialog } = useFormDialog();
-  let passkeyAbort: AbortController | null = null;
 
   function translatePasskeyError(e: any): string {
     const name = e?.name || "";
@@ -31,7 +30,7 @@ export function useStepUp() {
     return msg || t("certd.localCa.passkeyFailed");
   }
 
-  async function openStepUp(title: string, warning: string, action: () => Promise<void>, onClosed?: () => void, forceFresh = true): Promise<boolean> {
+  async function openStepUp(title: string, warning: string | undefined, action: () => Promise<void>, onClosed?: () => void, forceFresh = true): Promise<boolean> {
     if (!forceFresh && secretAccessApi.HasSecretAccess()) {
       await action();
       return true;
@@ -40,45 +39,46 @@ export function useStepUp() {
       let settled = false;
       let closeDialog: (() => void) | null = null;
       const passkeyLoading = ref(false);
-      const finish = (ok: boolean) => {
+      const totpLoading = ref(false);
+      const passkeyAbort = new AbortController();
+      const finish = (ok: boolean, close = false) => {
         if (settled) {
           return;
         }
         settled = true;
-        passkeyAbort?.abort();
-        closeDialog?.();
+        passkeyAbort.abort();
+        if (close) {
+          closeDialog?.();
+        }
         onClosed?.();
         resolve(ok);
       };
-      const runAction = async () => {
-        await action();
-        finish(true);
-      };
-      const verifyPasskey = async () => {
-        const options = await secretAccessApi.GeneratePasskeyAuthentication();
-        passkeyAbort?.abort();
-        passkeyAbort = new AbortController();
-        let credential: any;
-        try {
-          credential = await (navigator.credentials as any).get({
-            publicKey: buildPasskeyAuthenticationPublicKey(options),
-            signal: passkeyAbort.signal,
-          });
-        } catch (e: any) {
-          throw new Error(translatePasskeyError(e));
-        }
-        if (!credential) {
-          throw new Error(t("certd.localCa.passkeyCancelled"));
-        }
-        await secretAccessApi.VerifyPasskeySecretAccess(serializePasskeyAuthenticationCredential(credential), options.challenge);
-        await runAction();
-      };
       const handlePasskey = async () => {
+        if (settled || passkeyLoading.value || totpLoading.value) {
+          return;
+        }
         passkeyLoading.value = true;
         try {
-          await verifyPasskey();
+          const options = await secretAccessApi.GeneratePasskeyAuthentication();
+          if (settled) {
+            return;
+          }
+          const proof = await requestPasskeyAuthentication(options, passkeyAbort.signal);
+          if (settled) {
+            return;
+          }
+          if (!proof) {
+            throw new Error(t("certd.localCa.passkeyCancelled"));
+          }
+          await secretAccessApi.VerifyPasskeySecretAccess(proof.credential, proof.challenge);
+          if (!settled) {
+            await action();
+            finish(true, true);
+          }
         } catch (e: any) {
-          notification.error({ message: e?.message || t("certd.localCa.passkeyFailed") });
+          if (!settled) {
+            notification.error({ message: translatePasskeyError(e) });
+          }
         } finally {
           passkeyLoading.value = false;
         }
@@ -86,19 +86,14 @@ export function useStepUp() {
       const dialogPromise = openFormDialog({
         title,
         zIndex: 2000,
-        body: () => <Alert type="warning" showIcon message={warning} class="mb-4" />,
+        body: warning ? () => <Alert type="warning" showIcon message={warning} class="mb-4" /> : undefined,
         wrapper: {
           width: 620,
           slots: {
-            "form-body-bottom": () => <PasskeyVerifyButton loading={passkeyLoading.value} onClick={handlePasskey} />,
+            "form-body-bottom": () => <PasskeyVerifyButton loading={passkeyLoading.value} disabled={totpLoading.value} onClick={handlePasskey} />,
           },
           onClosed() {
-            if (!settled) {
-              settled = true;
-              passkeyAbort?.abort();
-              onClosed?.();
-              resolve(false);
-            }
+            finish(false);
           },
         },
         initialForm: { verifyCode: "" },
@@ -124,16 +119,25 @@ export function useStepUp() {
             },
           },
         },
-        async onSubmit(form: any) {
+        async onSubmit(form: { verifyCode: string }) {
+          if (settled || passkeyLoading.value || totpLoading.value) {
+            return false;
+          }
+          totpLoading.value = true;
           try {
-            await secretAccessApi.VerifySecretAccess(String(form.verifyCode || "").trim());
+            await secretAccessApi.VerifySecretAccess(form.verifyCode.trim());
+            if (settled) {
+              return false;
+            }
             await action();
-            settled = true;
-            onClosed?.();
-            resolve(true);
+            finish(true);
           } catch (e: any) {
-            notification.error({ message: e?.message || t("certd.localCa.passkeyFailed") });
+            if (!settled) {
+              notification.error({ message: e?.message || t("certd.localCa.passkeyFailed") });
+            }
             throw e;
+          } finally {
+            totpLoading.value = false;
           }
         },
       });
@@ -144,13 +148,7 @@ export function useStepUp() {
             closeDialog();
           }
         })
-        .catch(() => {
-          if (!settled) {
-            settled = true;
-            onClosed?.();
-            resolve(false);
-          }
-        });
+        .catch(() => finish(false));
     });
   }
 

@@ -107,7 +107,7 @@ import { useI18n } from "/@/locales";
 import { LanguageToggle } from "/@/vben/layouts";
 import CaptchaInput from "/@/components/captcha/captcha-input.vue";
 import PasskeyVerifyButton from "/@/components/passkey-verify-button/index.vue";
-import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { isPasskeyCancelledError, requestPasskeyAuthentication } from "/@/utils/util.passkey";
 import { useRoute, useRouter } from "vue-router";
 import OauthFooter from "/@/views/framework/oauth/oauth-footer.vue";
 import { notification } from "ant-design-vue";
@@ -237,17 +237,14 @@ const handleTwoFactorPasskeyLogin = async () => {
   }
   twoFactorPasskeyLoading.value = true;
   try {
-    const options: any = await UserApi.generateTwoFactorPasskeyAuthentication({ loginId: twoFactor.loginId });
-    const credential = await (navigator.credentials as any).get({
-      publicKey: buildPasskeyAuthenticationPublicKey(options),
-    });
-    if (!credential) {
+    const options = await UserApi.generateTwoFactorPasskeyAuthentication({ loginId: twoFactor.loginId });
+    const proof = await requestPasskeyAuthentication(options);
+    if (!proof) {
       throw new Error("Passkey验证已取消");
     }
     await userStore.loginByTwoFactorPasskey({
       loginId: twoFactor.loginId,
-      credential: serializePasskeyAuthenticationCredential(credential),
-      challenge: options.challenge,
+      ...proof,
     });
     await continueOauthBinding();
   } catch (e: any) {

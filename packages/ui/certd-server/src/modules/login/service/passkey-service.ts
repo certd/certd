@@ -238,9 +238,7 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       userVerification?: "required" | "preferred" | "discouraged";
     } = {}
   ) {
-    const { rpId } = await this.getRpInfo(ctx);
-    const { generateAuthenticationOptions } = await import("@simplewebauthn/server");
-
+    const purpose = opts.purpose ?? "login";
     const allowCredentials: any[] = [];
     if (opts.userId != null) {
       await this.autoDisableExpiredPasskeys(opts.userId);
@@ -258,6 +256,12 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
       }
     }
 
+    if (purpose === "secretAccess" && allowCredentials.length === 0) {
+      throw new Error("当前账号没有可用 Passkey（未注册或已停用），请先在个人中心使用TOTP验证重新激活");
+    }
+
+    const { rpId } = await this.getRpInfo(ctx);
+    const { generateAuthenticationOptions } = await import("@simplewebauthn/server");
     const options = await generateAuthenticationOptions({
       rpID: rpId,
       timeout: 60000,
@@ -267,7 +271,6 @@ export class PasskeyService extends BaseService<PasskeyEntity> {
 
     // challenge 必须绑定用户和用途，并一次性使用，防止跨场景重放；
     // key中带用途，配合分区限制隔离登录/2FA/查看密钥等场景的容量耗尽影响
-    const purpose = opts.purpose ?? "login";
     securityCache.set(
       `passkey:authentication:${purpose}:${options.challenge}`,
       {

@@ -31,7 +31,7 @@ describe("AdminNotificationService.send", () => {
   it("没有管理员时直接返回", async () => {
     const service = new AdminNotificationService();
     service.userService = { getAdmins: async () => [] } as any;
-    await service.send({ logger, body: { title: "安全提醒", content: "风险详情" } });
+    assert.equal(await service.send({ logger, body: { title: "安全提醒", content: "风险详情" } }), false);
   });
 
   it("发送失败向调用方传递错误，并尝试通知其他管理员", async () => {

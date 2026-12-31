@@ -15,7 +15,7 @@
 import { useI18n } from "/src/locales";
 import LocalCaAcmeConnection from "../components/acme-connection.vue";
 import LocalCaAcmeAccess from "../acme-access.vue";
-import { useStepUp } from "../use-step-up";
+import { useStepUp } from "/@/use/use-step-up";
 
 defineOptions({ name: "LocalCaAcmeServiceInner" });
 

@@ -83,8 +83,8 @@ const tableOptions = reactive<FnCrudState<RiskRecord>>({
   },
   search: {
     columns: {
-      level: { order: 1, component: { name: "a-select", vModel: "value", placeholder: "风险等级", allowClear: true }, width: 125, dict: riskLevelDict },
-      reviewStatus: { order: 2, component: { name: "a-select", vModel: "value", placeholder: "处置状态", allowClear: true }, width: 125, dict: reviewStatusDict },
+      level: { order: 1, component: { name: "a-select", vModel: "value", placeholder: "风险等级", allowClear: true, options: riskLevelDict.getOptions() }, width: 125 },
+      reviewStatus: { order: 2, component: { name: "a-select", vModel: "value", placeholder: "处置状态", allowClear: true, options: reviewStatusDict.getOptions() }, width: 125 },
       keyword: { order: 3, component: { name: "a-input", vModel: "value", placeholder: "搜索 IP、路径或流水线", allowClear: true }, width: 220 },
     },
   },

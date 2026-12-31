@@ -1,4 +1,4 @@
-import { CommonException, Constants, CrudController, PermissionException, SysSettingsService } from "@certd/lib-server";
+import { Constants, CrudController, SysSettingsService } from "@certd/lib-server";
 import { ALL, Body, Controller, Inject, Post, Provide, Query } from "@midwayjs/core";
 import { ApiTags } from "@midwayjs/swagger";
 import { In } from "typeorm";

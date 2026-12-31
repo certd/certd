@@ -39,7 +39,7 @@ import { notification } from "ant-design-vue";
 import { useSettingStore } from "/@/store/settings";
 import { inviteUtils } from "/@/utils/util.invite";
 import { useFormDialog } from "/@/use/use-dialog";
-import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { isPasskeyCancelledError, requestPasskeyAuthentication } from "/@/utils/util.passkey";
 
 const route = useRoute();
 const router = useRouter();
@@ -111,10 +111,9 @@ async function confirmWithPasskey() {
   verifyingPasskey.value = true;
   try {
     const options = await api.GetBindPasskeyOptions(validationCode);
-    const publicKey = buildPasskeyAuthenticationPublicKey(options);
-    const credential = await navigator.credentials.get({ publicKey });
-    if (credential) {
-      await finishBinding({ passkey: { credential: serializePasskeyAuthenticationCredential(credential), challenge: options.challenge } });
+    const proof = await requestPasskeyAuthentication(options);
+    if (proof) {
+      await finishBinding({ passkey: proof });
     }
   } catch (e) {
     if (isPasskeyCancelledError(e)) {

@@ -10,7 +10,7 @@ import { useFs } from "@fast-crud/fast-crud";
 import { useI18n } from "/src/locales";
 import createEabCrudOptions from "../crud-eab";
 import { useLocalCaDialogs } from "../use";
-import { useStepUp } from "../use-step-up";
+import { useStepUp } from "/@/use/use-step-up";
 
 defineOptions({ name: "LocalCaEabManager" });
 

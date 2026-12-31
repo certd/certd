@@ -10,10 +10,9 @@ import { ref, computed, onMounted } from "vue";
 import { useI18n } from "/@/locales";
 import { useSettingStore } from "/@/store/settings";
 import { notification } from "ant-design-vue";
-import { request } from "/src/api/service";
 import * as UserApi from "/src/store/user/api.user";
 import { useUserStore } from "/src/store/user";
-import { buildPasskeyAuthenticationPublicKey, isPasskeyCancelledError, serializePasskeyAuthenticationCredential } from "/@/utils/util.passkey";
+import { isPasskeyCancelledError, requestPasskeyAuthentication } from "/@/utils/util.passkey";
 
 const { t } = useI18n();
 const settingStore = useSettingStore();
@@ -40,24 +39,13 @@ const handlePasskeyLogin = async () => {
 
   loading.value = true;
   try {
-    const optionsResponse: any = await request({
-      url: "/passkey/generateAuthentication",
-      method: "post",
-    });
-    const options = optionsResponse;
-
-    const credential = await (navigator.credentials as any).get({
-      publicKey: buildPasskeyAuthenticationPublicKey(options),
-    });
-
-    if (!credential) {
+    const options = await UserApi.generatePasskeyAuthenticationOptions();
+    const proof = await requestPasskeyAuthentication(options);
+    if (!proof) {
       throw new Error("Passkey认证失败");
     }
 
-    const loginRes: any = await UserApi.loginByPasskey({
-      credential: serializePasskeyAuthenticationCredential(credential),
-      challenge: options.challenge,
-    });
+    const loginRes = await UserApi.loginByPasskey(proof);
 
     await userStore.onLoginSuccess(loginRes);
   } catch (e: any) {

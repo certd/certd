@@ -202,6 +202,19 @@ describe("PasskeyService 活跃时间兼容", () => {
 });
 
 describe("PasskeyService 查看密钥 step-up", () => {
+  it("没有启用的凭据时拒绝生成查看密钥的 challenge", async () => {
+    const service = createService({ autoDisable: false });
+    service.find = async () => [];
+
+    await assert.rejects(
+      () => service.generateAuthenticationOptions({}, { userId: 1, purpose: "secretAccess" }),
+      /当前账号没有可用 Passkey/
+    );
+
+    const login = await service.generateAuthenticationOptions({});
+    assert.deepEqual(login.allowCredentials, []);
+  });
+
   it("challenge 绑定用户和用途，用途/用户不匹配或重复使用都会拒绝", async () => {
     const service = createService();
     const options: any = await service.generateAuthenticationOptions({} as any, {
