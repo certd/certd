@@ -6,6 +6,21 @@ import { AbstractPlusTaskPlugin } from "@certd/plugin-plus";
 import { VolcengineAccess } from "../access.js";
 import { VolcengineClient } from "../ve-client.js";
 
+type VkeService = Awaited<ReturnType<VolcengineClient["getVkeService"]>>;
+
+type KubeconfigFilter = {
+  ClusterIds: string[];
+  Types: ("Public" | "Private")[];
+  Ids?: string[];
+  UserIds?: number[];
+};
+
+type KubeconfigItem = {
+  Id: string;
+  ExpireTime?: string;
+  Kubeconfig?: string;
+};
+
 const regionOptions = [
   { label: "北京", value: "cn-beijing" },
   { label: "上海", value: "cn-shanghai" },
@@ -254,7 +269,7 @@ export class VolcengineDeployToVKE extends AbstractPlusTaskPlugin {
     return await client.getVkeService({ region: this.regionId });
   }
 
-  async getOrCreateKubeconfig(opts: { vkeService: any; userId: number }): Promise<string> {
+  async getOrCreateKubeconfig(opts: { vkeService: VkeService; userId: number }): Promise<string> {
     //  先查询
     const kubeconfig = await this.getKubeconfig(opts);
     //  如果不存在，再创建
@@ -264,7 +279,7 @@ export class VolcengineDeployToVKE extends AbstractPlusTaskPlugin {
     return kubeconfig;
   }
 
-  private async createKubeconfig(opts: { vkeService: any }) {
+  private async createKubeconfig(opts: { vkeService: VkeService }) {
     const { vkeService } = opts;
     const clusterId = this.getClusterId();
     const res = await vkeService.request({
@@ -286,71 +301,96 @@ export class VolcengineDeployToVKE extends AbstractPlusTaskPlugin {
     return config;
   }
 
-  private async getKubeconfig(opts: { vkeService: any; kubeconfigId?: string; userId?: number }) {
+  private async getKubeconfig(opts: { vkeService: VkeService; kubeconfigId?: string; userId?: number }) {
     const { vkeService, kubeconfigId, userId } = opts;
     const clusterId = this.getClusterId();
-    const query: any = {
+    const filter: KubeconfigFilter = {
       ClusterIds: [clusterId],
       Types: [this.kubeconfigType],
     };
     if (kubeconfigId) {
-      query.Ids = [kubeconfigId];
+      filter.Ids = [kubeconfigId];
     }
     if (userId) {
-      query.UserIds = [userId];
+      filter.UserIds = [userId];
     }
-    const res = await vkeService.request({
-      action: "ListKubeconfigs",
-      method: "POST",
-      body: {
-        Filter: query,
-        PageNumber: 1,
-        PageSize: 10,
-      },
-    });
-    let items = res.Result?.Items || res.Items || [];
-    if (items.length === 0) {
-      return null;
-    }
-    const now = new Date();
-    items = items.filter((it: any) => {
-      if (!it.ExpireTime) {
-        return true;
+    const items = await this.listKubeconfigs(vkeService, filter);
+    const now = Date.now();
+    const expiredIds = new Set<string>();
+    const validItems: KubeconfigItem[] = [];
+    for (const item of items) {
+      if (kubeconfigId && item.Id !== kubeconfigId) {
+        continue;
       }
-      const expireTime = new Date(it.ExpireTime);
-      return expireTime > now;
-    });
-    if (items.length === 0) {
+      if (!item.ExpireTime) {
+        validItems.push(item);
+        continue;
+      }
+      const expireTime = Date.parse(item.ExpireTime);
+      if (expireTime > now) {
+        validItems.push(item);
+      } else if (expireTime <= now && item.Id) {
+        expiredIds.add(item.Id);
+      }
+    }
+    if (expiredIds.size > 0) {
+      await this.deleteExpiredKubeconfigs(vkeService, filter, [...expiredIds]);
+    }
+    const item = validItems[0];
+    if (!item) {
       return null;
     }
-
-    const item = items.find((it: any) => it.Id === kubeconfigId) || items[0];
-    const kubeconfig = item?.Kubeconfig;
-    if (!kubeconfig) {
-      throw new Error(`获取VKE Kubeconfig失败：${JSON.stringify(res)}`);
+    if (!item.Kubeconfig) {
+      throw new Error(`获取VKE Kubeconfig失败：凭证 ${item.Id} 缺少 Kubeconfig 内容`);
     }
-    return this.decodeKubeconfig(kubeconfig);
+    return this.decodeKubeconfig(item.Kubeconfig);
   }
 
-  // private async deleteKubeconfig(vkeService: any, kubeconfigId?: string) {
-  //   if (!kubeconfigId) {
-  //     return;
-  //   }
-  //   const clusterId = this.getClusterId();
-  //   try {
-  //     await vkeService.request({
-  //       action: "DeleteKubeconfigs",
-  //       method: "POST",
-  //       body: {
-  //         ClusterId: clusterId,
-  //         Ids: [kubeconfigId],
-  //       },
-  //     });
-  //     this.logger.info(`已删除临时Kubeconfig:${kubeconfigId}`);
-  //   } catch (e) {
-  //     this.logger.warn(`删除临时Kubeconfig失败:${e.message || e}`);
-  //   }
-  // }
+  private async listKubeconfigs(vkeService: VkeService, filter: KubeconfigFilter): Promise<KubeconfigItem[]> {
+    const pageSize = 10;
+    const items: KubeconfigItem[] = [];
+    for (let pageNumber = 1; ; pageNumber++) {
+      const res = await vkeService.request({
+        action: "ListKubeconfigs",
+        method: "POST",
+        body: { Filter: filter, PageNumber: pageNumber, PageSize: pageSize },
+      });
+      const pageItems: KubeconfigItem[] = res.Result?.Items || res.Items || [];
+      items.push(...pageItems);
+      const totalCount = res.Result?.TotalCount ?? res.TotalCount ?? items.length;
+      if (pageItems.length === 0 || pageNumber * pageSize >= totalCount) {
+        return items;
+      }
+    }
+  }
+
+  private async deleteExpiredKubeconfigs(vkeService: VkeService, filter: KubeconfigFilter, ids: string[]) {
+    let deleteError: unknown;
+    try {
+      await vkeService.request({
+        action: "DeleteKubeconfigs",
+        method: "POST",
+        body: { ClusterId: this.getClusterId(), Ids: ids },
+      });
+    } catch (error) {
+      deleteError = error;
+    }
+
+    // 吊销是异步操作，并发清理可能返回 NotFound，最终以复查结果为准。
+    await utils.sleep(5000);
+    try {
+      const remaining = await this.listKubeconfigs(vkeService, { ...filter, Ids: ids });
+      if (remaining.length > 0) {
+        const remainingIds = remaining.map(item => item.Id).join(", ");
+        const detail = deleteError ? `，请求错误：${deleteError}` : "";
+        this.logger.warn(`过期 VKE Kubeconfig 仍可查询到：${remainingIds}${detail}`);
+        return;
+      }
+      this.logger.info(`已确认吊销过期 VKE Kubeconfig：${ids.join(", ")}`);
+    } catch (error) {
+      this.logger.warn(`复查过期 VKE Kubeconfig 吊销结果失败：${error}`);
+    }
+  }
 
   private getClusterId() {
     if (!this.clusterId) {

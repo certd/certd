@@ -1,6 +1,7 @@
 /// <reference types="mocha" />
 
 import assert from "node:assert/strict";
+import { utils } from "@certd/basic";
 
 import { VolcengineDeployToVKE } from "./plugin-deploy-to-vke.js";
 import { CertInfo } from "@certd/plugin-cert";
@@ -57,6 +58,115 @@ describe("VolcengineDeployToVKE", () => {
 
     assert.equal(result, kubeconfig);
   });
+
+  it("revokes expired kubeconfigs across pages and reuses a valid one", async () => {
+    const plugin = new VolcengineDeployToVKE();
+    plugin.clusterId = "cc123";
+    plugin.kubeconfigType = "Public";
+    plugin.logger = { info: () => undefined } as unknown as typeof plugin.logger;
+
+    const kubeconfig = "apiVersion: v1\nclusters: []";
+    const encodedConfig = Buffer.from(kubeconfig).toString("base64");
+    const expiredTime = "2022-05-06T02:49:19Z";
+    const filter = { ClusterIds: ["cc123"], Types: ["Public"], UserIds: [123] };
+    const events: unknown[] = [];
+    const vkeService = {
+      request: async (req: { action: string; method: string; body: { Filter?: { Ids?: string[] }; PageNumber?: number } }) => {
+        events.push(req);
+        if (req.action === "DeleteKubeconfigs") {
+          return {};
+        }
+        if (req.body.Filter?.Ids) {
+          return { Result: { Items: [] } };
+        }
+        if (req.body.PageNumber === 2) {
+          return { Result: { TotalCount: 11, Items: [{ Id: "expired-2", ExpireTime: expiredTime }] } };
+        }
+        const validItems = Array.from({ length: 8 }, (_, index) => ({
+          Id: `valid-${index}`,
+          ExpireTime: "2099-01-01T00:00:00Z",
+          Kubeconfig: encodedConfig,
+        }));
+        return {
+          Result: {
+            TotalCount: 11,
+            Items: [{ Id: "expired-1", ExpireTime: expiredTime }, ...validItems, { Id: "unknown", ExpireTime: "invalid" }],
+          },
+        };
+      },
+    };
+    const originalSleep = utils.sleep;
+    utils.sleep = async (ms: number) => {
+      events.push(ms);
+    };
+    try {
+      assert.equal(await plugin.getOrCreateKubeconfig({ vkeService, userId: 123 }), kubeconfig);
+    } finally {
+      utils.sleep = originalSleep;
+    }
+
+    const ids = ["expired-1", "expired-2"];
+    assert.deepEqual(events, [
+      { action: "ListKubeconfigs", method: "POST", body: { Filter: filter, PageNumber: 1, PageSize: 10 } },
+      { action: "ListKubeconfigs", method: "POST", body: { Filter: filter, PageNumber: 2, PageSize: 10 } },
+      { action: "DeleteKubeconfigs", method: "POST", body: { ClusterId: "cc123", Ids: ids } },
+      5000,
+      { action: "ListKubeconfigs", method: "POST", body: { Filter: { ...filter, Ids: ids }, PageNumber: 1, PageSize: 10 } },
+    ]);
+  });
+
+  for (const deleteError of ["NotFound", "AccessDenied"]) {
+    it(`creates a new kubeconfig after checking a ${deleteError} deletion response`, async () => {
+      const plugin = new VolcengineDeployToVKE();
+      plugin.clusterId = "cc123";
+      plugin.kubeconfigType = "Public";
+      const warnings: string[] = [];
+      plugin.logger = {
+        info: () => undefined,
+        warn: (message: string) => {
+          warnings.push(message);
+        },
+      } as unknown as typeof plugin.logger;
+
+      const kubeconfig = "apiVersion: v1\nclusters: []";
+      const expiredItems = [{ Id: "expired", ExpireTime: "2022-05-06T02:49:19Z" }];
+      const actions: string[] = [];
+      const vkeService = {
+        request: async (req: { action: string; body: { Filter?: { Ids?: string[] } } }) => {
+          actions.push(req.action);
+          if (req.action === "DeleteKubeconfigs") {
+            throw new Error(deleteError);
+          }
+          if (req.action === "CreateKubeconfig") {
+            return { Result: { Id: "new" } };
+          }
+          const ids = req.body.Filter?.Ids;
+          if (ids?.includes("expired") && deleteError === "NotFound") {
+            return { Result: { Items: [] } };
+          }
+          if (ids?.includes("new")) {
+            return { Result: { Items: [{ Id: "new", Kubeconfig: Buffer.from(kubeconfig).toString("base64") }] } };
+          }
+          return { Result: { Items: expiredItems } };
+        },
+      };
+      const originalSleep = utils.sleep;
+      utils.sleep = async () => {};
+      try {
+        assert.equal(await plugin.getOrCreateKubeconfig({ vkeService, userId: 123 }), kubeconfig);
+      } finally {
+        utils.sleep = originalSleep;
+      }
+
+      assert.deepEqual(actions, ["ListKubeconfigs", "DeleteKubeconfigs", "ListKubeconfigs", "CreateKubeconfig", "ListKubeconfigs"]);
+      if (deleteError === "NotFound") {
+        assert.deepEqual(warnings, []);
+      } else {
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /expired.*AccessDenied/);
+      }
+    });
+  }
 
   it("formats Kubernetes forbidden errors with VKE RBAC guidance", () => {
     const plugin = new VolcengineDeployToVKE();
