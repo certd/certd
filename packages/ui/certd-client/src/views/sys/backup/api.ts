@@ -4,6 +4,19 @@ const apiPrefix = "/sys/settings/db-backup";
 
 export type DbBackupEncryption = "none" | "password" | "key" | "unknown";
 
+export type DbBackupEnvelopeSummary = {
+  formatVersion: number;
+  instanceId: string;
+  encryptionMode: "none" | "password" | "key";
+  createdAt: string;
+  keyId: string;
+  publicKeyPem: string;
+  signerTrust: "local" | "trusted" | "unknown";
+  signatureVerified: boolean;
+  payloadVerified: boolean;
+  innerManifestVerified: boolean;
+};
+
 export type DbBackupFileItem = {
   name: string;
   size: number;
@@ -12,6 +25,8 @@ export type DbBackupFileItem = {
   filenameModified?: boolean;
   source?: "local" | "trusted" | "unknown" | "encrypted";
   backupSource?: "timer" | "manual" | "prerestore" | null;
+  format?: "legacy" | "envelope";
+  envelope?: DbBackupEnvelopeSummary;
   taskId?: string;
   status?: "running" | "completed" | "failed";
   error?: string;
@@ -56,6 +71,7 @@ export type DbBackupRestoreOptions = DbBackupCredentialOptions & {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
+  acceptUnknownSignerRisk?: boolean;
   verifyToken: string;
 };
 
@@ -76,6 +92,14 @@ export type DbBackupRestoreResult = {
   filename: string;
   databaseType: string;
   encryption?: "none" | "password" | "key";
+  format?: "legacy" | "envelope";
+  envelopeVerification?: {
+    valid: boolean;
+    verified: boolean;
+    payloadVerified: boolean;
+    info?: Record<string, any>;
+    reason?: string;
+  };
   instanceCheck?: DbBackupInstanceCheck;
   preRestoreBackupFilename?: string;
   preRestoreBackup?: DbBackupPreRestoreBackupResult | null;
@@ -100,6 +124,7 @@ export type DbBackupTask = {
 export type DbBackupSignatureState = {
   status: "valid" | "invalid" | "untrusted" | "unsigned";
   verified: boolean;
+  signatureValid?: boolean;
   signer?: string;
   keyId?: string;
   instanceId?: string;
@@ -125,6 +150,8 @@ export type DbBackupPreviewResult = {
   signature?: DbBackupSignatureState;
   signatureSource?: "local" | "trusted" | "unknown";
   instanceCheck?: DbBackupInstanceCheck;
+  format?: "legacy" | "envelope";
+  envelope?: DbBackupEnvelopeSummary;
 };
 
 export type DbBackupSigningKeyInfo = {

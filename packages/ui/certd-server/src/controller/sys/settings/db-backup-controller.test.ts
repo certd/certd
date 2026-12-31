@@ -177,6 +177,7 @@ describe("SysDbBackupController 恢复数据库", () => {
       pgDumpPath: "/usr/bin/pg_dump",
       overwriteUploads: true,
       acceptInstanceMismatchRisk: true,
+      acceptUnknownSignerRisk: true,
       verifyToken,
     });
     assert.deepEqual(calls.restoreBackup, [
@@ -186,6 +187,7 @@ describe("SysDbBackupController 恢复数据库", () => {
         pgDumpPath: "/usr/bin/pg_dump",
         overwriteUploads: true,
         acceptInstanceMismatchRisk: true,
+        acceptUnknownSignerRisk: true,
       },
     ]);
     assert.equal(res.preRestoreBackupFilename, "Certd_db_backup_prerestore_test.zip");
@@ -276,6 +278,7 @@ describe("SysDbBackupController 加密参数透传", () => {
       pgDumpPath: undefined,
       overwriteUploads: false,
       acceptInstanceMismatchRisk: false,
+      acceptUnknownSignerRisk: false,
       password,
       privateKey,
       privateKeyPassphrase,

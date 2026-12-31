@@ -9,6 +9,7 @@ import type { DbBackupType } from "./common.js";
 import { hashFile, normalizeZipEntryName, withTempDir } from "./common.js";
 import type { DatabaseBackupSummary } from "./database.js";
 import { createBackupManifestSignature, type BackupSigningKey, type BackupManifestSigner } from "./signing.js";
+import { inspectBackupEnvelope, isBackupEnvelope, verifyBackupEnvelope } from "./envelope.js";
 
 export type BackupSource = "timer" | "manual" | "prerestore";
 
@@ -45,7 +46,7 @@ export function buildBackupBaseName(opts: {
 
 export function isStandardBackupFileName(filename: string) {
   const lower = String(filename || "").toLowerCase();
-  return lower.endsWith(".zip") || lower.endsWith(".zip.enc");
+  return lower.endsWith(".zip") || lower.endsWith(".zip.enc") || lower.endsWith(".zip.cdbk") || lower.endsWith(".enc.cdbk");
 }
 
 export type BackupManifestFile = {
@@ -384,6 +385,14 @@ export async function inspectBackupZipEncryption(zipPath: string, opts: { limits
 
 export async function detectBackupEncryption(filePath: string): Promise<BackupEncryptionInfo> {
   try {
+    if (await isBackupEnvelope(filePath)) {
+      try {
+        const info = await inspectBackupEnvelope(filePath);
+        return info.encryptionMode;
+      } catch (e) {
+        return "unknown";
+      }
+    }
     const handle = await fs.promises.open(filePath, "r");
     try {
       const magic = Buffer.alloc(KEY_ARCHIVE_MAGIC.length);
@@ -1066,6 +1075,16 @@ export async function readBackupArchiveManifest(
   filePath: string,
   opts: { password?: string; privateKey?: string; privateKeyPassphrase?: string; limits?: Partial<BackupZipLimits>; timeoutMs?: number } = {}
 ): Promise<any> {
+  if (await isBackupEnvelope(filePath)) {
+    return await withTempDir("certd_backup_envelope_", async tempDir => {
+      const payloadPath = path.join(tempDir, "payload.backup");
+      const verified = await verifyBackupEnvelope(filePath, { extractToPath: payloadPath });
+      if (!verified.valid) {
+        throw new Error(verified.reason || "备份Envelope签名校验失败");
+      }
+      return await readBackupArchiveManifest(payloadPath, opts);
+    });
+  }
   const encryption = await detectBackupEncryption(filePath);
   if (encryption === "unknown") {
     throw new Error("备份文件格式无效或不是支持的备份归档");
@@ -1200,6 +1219,14 @@ export async function assertBackupZipManifestEntry(zipPath: string, opts: { limi
 }
 
 export async function assertBackupArchiveEntry(filePath: string): Promise<void> {
+  if (await isBackupEnvelope(filePath)) {
+    try {
+      await inspectBackupEnvelope(filePath);
+    } catch (e) {
+      throw new Error("目标文件不是有效的备份文件");
+    }
+    return;
+  }
   const encryption = await detectBackupEncryption(filePath);
   if (encryption === "unknown") {
     throw new Error("目标文件不是有效的备份文件");

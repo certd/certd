@@ -82,6 +82,7 @@ export type BackupSignatureStatus = "valid" | "invalid" | "untrusted" | "unsigne
 export type BackupSignatureState = {
   status: BackupSignatureStatus;
   verified: boolean;
+  signatureValid?: boolean;
   signer?: string;
   keyId?: string;
   instanceId?: string;
@@ -260,14 +261,14 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
       matchedKey = true;
       const ok = crypto.verify("sha256", payload, publicKeyPem, signatureBuffer);
       if (ok) {
-        return { status: "valid", verified: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
+        return { status: "valid", verified: true, signatureValid: true, signer: signature.signer, keyId, instanceId: signature.instance_id };
       }
     } catch (e) {
       continue;
     }
   }
   if (matchedKey) {
-    return { status: "invalid", verified: false, keyId: signature.key_id, signer: signature.signer, reason: "备份清单数字签名校验失败，内容可能已被篡改" };
+    return { status: "invalid", verified: false, signatureValid: false, keyId: signature.key_id, signer: signature.signer, reason: "备份清单数字签名校验失败，内容可能已被篡改" };
   }
   if (embeddedPublicKeyPem) {
     try {
@@ -294,10 +295,11 @@ export function verifyBackupManifestSignature(manifest: BackupManifest, trustedP
   return {
     status: "untrusted",
     verified: false,
+    signatureValid: Boolean(embeddedPublicKeyPem),
     keyId: signature.key_id,
     signer: signature.signer,
     instanceId: signature.instance_id,
     publicKeyPem: embeddedPublicKeyPem,
-    reason: `备份签名公钥不受信任（指纹: ${signature.key_id}），请先导入源实例的签名公钥`,
+    reason: `备份签名公钥不受信任（指纹: ${signature.key_id}），请先导入源实例的签名公钥，或在了解风险后显式确认未知来源`,
   };
 }

@@ -17,7 +17,10 @@ import {
   checkBackupInstanceIdentity,
   detectBackupEncryption,
   detectPgDumpAvailable,
+  getSigningPublicKeyId,
   inferBackupSourceFromFilename,
+  inspectBackupEnvelope,
+  isBackupEnvelope,
   isStandardBackupFileName,
   listLocalBackupFiles,
   loadBackupPublicKey,
@@ -28,9 +31,12 @@ import {
   resolveBackupZipLimits,
   restoreDatabaseFromBackup,
   runLocalDatabaseBackup,
+  verifyBackupEnvelope,
   verifyBackupManifestSignature,
+  withTempDir,
 } from "./backup/index.js";
 import type { BackupManifest } from "./backup/archive.js";
+import type { BackupEnvelopeVerifyResult } from "./backup/signing-service.js";
 
 export type DbBackupTaskStatus = "running" | "completed" | "failed";
 
@@ -100,6 +106,33 @@ export type DbBackupRestoreRequest = {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
+  acceptUnknownSignerRisk?: boolean;
+};
+
+export type DbBackupPreviewResult = {
+  needCredential?: boolean;
+  encryption?: "plain" | "password" | "key";
+  manifest?: any;
+  databaseFile?: string | null;
+  filenameModified?: boolean;
+  signature?: any;
+  signatureSource?: "local" | "trusted" | "unknown";
+  instanceCheck?: any;
+  format?: "legacy" | "envelope";
+  envelope?: DbBackupEnvelopeSummary;
+};
+
+export type DbBackupEnvelopeSummary = {
+  formatVersion: number;
+  instanceId: string;
+  encryptionMode: "none" | "password" | "key";
+  createdAt: string;
+  keyId: string;
+  publicKeyPem: string;
+  signerTrust: "local" | "trusted" | "unknown";
+  signatureVerified: boolean;
+  payloadVerified: boolean;
+  innerManifestVerified: boolean;
 };
 
 export type DbBackupScheduleRequest = {
@@ -304,16 +337,70 @@ export class DbBackupSettingService {
     return "trusted";
   }
 
-  private async inspectFileInfo(
-    filePath: string,
-    filename: string,
-    encryption: "none" | "password" | "key" | "unknown",
-    localKeyId?: string | null,
-    trustedPublicKeys?: string[]
-  ) {
+  private getEnvelopeSignerTrustFromInfo(keyId: string, localKeyId?: string | null, trustedPublicKeys?: string[]): "local" | "trusted" | "unknown" {
+    if (localKeyId && keyId === localKeyId) {
+      return "local";
+    }
+    for (const publicKeyPem of trustedPublicKeys || []) {
+      try {
+        if (getSigningPublicKeyId(publicKeyPem) === keyId) {
+          return "trusted";
+        }
+      } catch (e) {
+        continue;
+      }
+    }
+    return "unknown";
+  }
+
+  private buildEnvelopeSummary(result: BackupEnvelopeVerifyResult, innerManifestVerified: boolean): DbBackupEnvelopeSummary | undefined {
+    const info = result.verification.info;
+    if (!info) {
+      return undefined;
+    }
+    return {
+      formatVersion: info.version,
+      instanceId: info.instanceId,
+      encryptionMode: info.encryptionMode,
+      createdAt: info.createdAt,
+      keyId: info.keyId,
+      publicKeyPem: info.publicKeyPem,
+      signerTrust: result.signerTrust,
+      signatureVerified: result.verification.valid,
+      payloadVerified: result.verification.payloadVerified,
+      innerManifestVerified,
+    };
+  }
+
+  private async inspectFileInfo(filePath: string, filename: string, encryption: "none" | "password" | "key" | "unknown", localKeyId?: string | null, trustedPublicKeys?: string[]) {
     let backupSource = inferBackupSourceFromFilename(filename);
+    if (await isBackupEnvelope(filePath)) {
+      try {
+        const info = await inspectBackupEnvelope(filePath);
+        const signerTrust = this.getEnvelopeSignerTrustFromInfo(info.keyId, localKeyId, trustedPublicKeys);
+        return {
+          signatureSource: info.encryptionMode === "none" ? signerTrust : ("encrypted" as const),
+          backupSource,
+          format: "envelope" as const,
+          envelope: {
+            formatVersion: info.version,
+            instanceId: info.instanceId,
+            encryptionMode: info.encryptionMode,
+            createdAt: info.createdAt,
+            keyId: info.keyId,
+            publicKeyPem: info.publicKeyPem,
+            signerTrust,
+            signatureVerified: false,
+            payloadVerified: false,
+            innerManifestVerified: false,
+          },
+        };
+      } catch (e) {
+        return { signatureSource: "unknown" as const, backupSource, format: "envelope" as const };
+      }
+    }
     if (encryption === "password" || encryption === "key") {
-      return { signatureSource: "encrypted" as const, backupSource };
+      return { signatureSource: "encrypted" as const, backupSource, format: "legacy" as const };
     }
     let signatureSource: "local" | "trusted" | "unknown" = "unknown";
     if (encryption === "none") {
@@ -328,7 +415,7 @@ export class DbBackupSettingService {
         signatureSource = "unknown";
       }
     }
-    return { signatureSource, backupSource };
+    return { signatureSource, backupSource, format: "legacy" as const };
   }
 
   async listFiles(req: { dir?: string } = {}) {
@@ -342,7 +429,7 @@ export class DbBackupSettingService {
     for (const file of listed.files) {
       const filePath = path.join(listed.dir, file.name);
       const info = await this.inspectFileInfo(filePath, file.name, file.encryption, localKeyId, trustedPublicKeys);
-      files.push({ ...file, source: info.signatureSource, backupSource: info.backupSource });
+      files.push({ ...file, source: info.signatureSource, backupSource: info.backupSource, format: info.format, envelope: "envelope" in info ? info.envelope : undefined });
     }
     const taskFiles = activeTasks
       .filter(task => !files.some(file => file.name === task.filename))
@@ -418,6 +505,7 @@ export class DbBackupSettingService {
       allowMysqlEngineCheckFailure: false,
       backupSource: "manual",
       signManifest: manifest => this.signingService.signManifest(manifest),
+      signEnvelope: opts => this.signingService.signBackupEnvelope(opts),
       logger,
     });
   }
@@ -449,8 +537,11 @@ export class DbBackupSettingService {
 
   async importBackupFile(req: { filename: string; source: NodeJS.ReadableStream }) {
     const filename = String(req.filename || "").trim();
-    const isEncryptedFile = filename.toLowerCase().endsWith(".zip.enc");
-    const isZipFile = filename.toLowerCase().endsWith(".zip");
+    const lowerFilename = filename.toLowerCase();
+    const isEncryptedFile = lowerFilename.endsWith(".zip.enc");
+    const isZipFile = lowerFilename.endsWith(".zip");
+    const isEnvelopeZipFile = lowerFilename.endsWith(".zip.cdbk");
+    const isEnvelopeEncryptedFile = lowerFilename.endsWith(".enc.cdbk");
     if (
       !filename ||
       filename === "." ||
@@ -461,9 +552,9 @@ export class DbBackupSettingService {
       /[. ]$/.test(filename) ||
       /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(filename) ||
       /[\x00-\x1f\x7f]/.test(filename) ||
-      (!isZipFile && !isEncryptedFile)
+      (!isZipFile && !isEncryptedFile && !isEnvelopeZipFile && !isEnvelopeEncryptedFile)
     ) {
-      throw new Error("备份文件名不合法，仅支持ZIP备份文件");
+      throw new Error("备份文件名不合法，仅支持ZIP或CDBK Envelope备份文件");
     }
 
     const backupDir = await this.resolveConfiguredBackupDir();
@@ -491,7 +582,25 @@ export class DbBackupSettingService {
         throw new Error("上传的备份文件为空");
       }
       const encryption = await detectBackupEncryption(tempPath);
-      if ((isEncryptedFile && encryption !== "key") || (isZipFile && encryption === "key")) {
+      const envelopeContent = await isBackupEnvelope(tempPath);
+      if (envelopeContent) {
+        if (!isEnvelopeZipFile && !isEnvelopeEncryptedFile) {
+          throw new Error("备份文件扩展名与Envelope格式不匹配");
+        }
+        const envelopeInfo = await inspectBackupEnvelope(tempPath);
+        if (isEnvelopeZipFile && envelopeInfo.encryptionMode === "key") {
+          throw new Error("备份文件扩展名与加密格式不匹配");
+        }
+        if (isEnvelopeEncryptedFile && envelopeInfo.encryptionMode !== "key") {
+          throw new Error("备份文件扩展名与加密格式不匹配");
+        }
+        const envelopeVerification = await verifyBackupEnvelope(tempPath);
+        if (!envelopeVerification.valid) {
+          throw new Error(`备份外层签名校验失败：${envelopeVerification.reason || "签名不匹配"}`);
+        }
+      } else if (isEnvelopeZipFile || isEnvelopeEncryptedFile) {
+        throw new Error("备份文件扩展名与Envelope格式不匹配");
+      } else if ((isEncryptedFile && encryption !== "key") || (isZipFile && encryption === "key")) {
         throw new Error("备份文件扩展名与加密格式不匹配");
       }
       await assertBackupArchiveEntry(tempPath);
@@ -523,8 +632,71 @@ export class DbBackupSettingService {
     return { dir: backupDir, filename };
   }
 
-  async previewBackup(req: DbBackupPreviewRequest) {
+  private async previewEnvelopeBackup(file: { filename: string; filePath: string }, req: DbBackupPreviewRequest): Promise<DbBackupPreviewResult> {
+    const inspected = await inspectBackupEnvelope(file.filePath);
+    const encryptionType = inspected.encryptionMode === "none" ? "plain" : inspected.encryptionMode;
+    if ((inspected.encryptionMode === "password" && !req.password) || (inspected.encryptionMode === "key" && !req.privateKey)) {
+      const verified = await this.signingService.verifyBackupEnvelope(file.filePath);
+      if (!verified.verification.valid) {
+        throw new Error(`备份外层签名校验失败（${verified.verification.reason || "签名不匹配"}）`);
+      }
+      return {
+        needCredential: true,
+        encryption: encryptionType as "password" | "key",
+        format: "envelope" as const,
+        envelope: this.buildEnvelopeSummary(verified, false),
+      };
+    }
+    return await withTempDir("certd_db_preview_", async tempDir => {
+      const payloadPath = path.join(tempDir, "payload.backup");
+      const verified = await this.signingService.verifyBackupEnvelope(file.filePath, { extractToPath: payloadPath });
+      if (!verified.verification.valid) {
+        throw new Error(`备份外层签名校验失败（${verified.verification.reason || "签名不匹配"}）`);
+      }
+      const actualEncryption = await detectBackupEncryption(payloadPath);
+      if (actualEncryption === "unknown" || actualEncryption !== inspected.encryptionMode) {
+        throw new Error("备份Envelope声明的加密模式与Payload实际格式不一致");
+      }
+      const manifest = await readBackupArchiveManifest(payloadPath, {
+        password: req.password,
+        privateKey: req.privateKey,
+        privateKeyPassphrase: req.privateKeyPassphrase,
+      });
+      const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
+      const internalSigningKey = await this.signingService.loadExistingSigningKey();
+      const signature = verifyBackupManifestSignature(manifest, trustedSigningPublicKeys);
+      const envelopeInfo = verified.verification.info;
+      const manifestSignature = manifest.signature;
+      if (!manifestSignature) {
+        throw new Error("备份外层签名存在但内部Manifest缺少签名，禁止恢复");
+      }
+      if (manifestSignature.key_id !== envelopeInfo.keyId || manifestSignature.instance_id !== envelopeInfo.instanceId) {
+        throw new Error("备份外层签名与内部Manifest签名的来源身份不一致，禁止恢复");
+      }
+      const instanceCheck = checkBackupInstanceIdentity({
+        current: internalSigningKey ? { instanceId: internalSigningKey.instanceId, keyId: internalSigningKey.keyId } : null,
+        signature: manifest.signature,
+      });
+      return {
+        needCredential: false,
+        encryption: encryptionType as "plain" | "password" | "key",
+        manifest,
+        databaseFile: this.resolveDatabaseFile(manifest),
+        filenameModified: !isStandardBackupFileName(file.filename),
+        signature,
+        signatureSource: this.getSignatureSource(signature, internalSigningKey?.keyId),
+        instanceCheck,
+        format: "envelope" as const,
+        envelope: this.buildEnvelopeSummary(verified, true),
+      };
+    });
+  }
+
+  async previewBackup(req: DbBackupPreviewRequest): Promise<DbBackupPreviewResult> {
     const file = await this.getBackupFileIdentity(req);
+    if (await isBackupEnvelope(file.filePath)) {
+      return await this.previewEnvelopeBackup(file, req);
+    }
     const encryption = await detectBackupEncryption(file.filePath);
     if (encryption === "unknown") {
       throw new Error("备份文件格式无效或不是支持的备份归档");
@@ -533,12 +705,14 @@ export class DbBackupSettingService {
       return {
         needCredential: true,
         encryption: "password" as const,
+        format: "legacy" as const,
       };
     }
     if (encryption === "key" && !req.privateKey) {
       return {
         needCredential: true,
         encryption: "key" as const,
+        format: "legacy" as const,
       };
     }
     const manifest = await readBackupArchiveManifest(file.filePath, {
@@ -563,6 +737,7 @@ export class DbBackupSettingService {
       signature,
       signatureSource: this.getSignatureSource(signature, internalSigningKey?.keyId),
       instanceCheck,
+      format: "legacy" as const,
     };
   }
 
@@ -610,6 +785,7 @@ export class DbBackupSettingService {
         currentSigningInstanceId: existingSigningKey?.instanceId,
         currentSigningKeyId: existingSigningKey?.keyId,
         acceptInstanceMismatchRisk: req.acceptInstanceMismatchRisk === true,
+        acceptUnknownSignerRisk: req.acceptUnknownSignerRisk === true,
         beforeRestore: async () => {
           const signingKey = await this.signingService.ensureSigningKey();
           preRestoreSigningKey = signingKey;
@@ -622,9 +798,17 @@ export class DbBackupSettingService {
             retainDays: 0,
             backupSource: "prerestore",
             signManifest: manifest => this.signingService.signManifest(manifest),
+            signEnvelope: opts => this.signingService.signBackupEnvelope(opts),
             logger,
           });
-          const manifest = await readBackupZipManifest(backup.path);
+          if (await isBackupEnvelope(backup.path)) {
+            const envelopeCheck = await this.signingService.verifyBackupEnvelope(backup.path);
+            if (!envelopeCheck.verification.valid) {
+              await fs.promises.rm(backup.path, { force: true }).catch(() => undefined);
+              throw new Error(`恢复前自动备份外层签名校验失败：${envelopeCheck.verification.reason || "签名不匹配"}`);
+            }
+          }
+          const manifest = await readBackupArchiveManifest(backup.path);
           const signature = verifyBackupManifestSignature(manifest, [signingKey.publicKeyPem]);
           if (!signature.verified) {
             await fs.promises.rm(backup.path, { force: true }).catch(() => undefined);
@@ -662,9 +846,7 @@ export class DbBackupSettingService {
           logger.info(`[db-backup] 已从恢复前自动备份回滚：${failedBackup.filename}`);
         } catch (rollbackError: any) {
           logger.error(`[db-backup] 恢复前自动备份回滚失败，请手动使用 ${failedBackup.filename} 恢复：${rollbackError?.message || rollbackError}`);
-          const criticalError: any = new Error(
-            `${e?.message || e}；自动回滚失败（${rollbackError?.message || rollbackError}），请使用恢复前备份 ${failedBackup.filename} 手动恢复，数据库或上传目录可能处于部分恢复状态`
-          );
+          const criticalError: any = new Error(`${e?.message || e}；自动回滚失败（${rollbackError?.message || rollbackError}），请使用恢复前备份 ${failedBackup.filename} 手动恢复，数据库或上传目录可能处于部分恢复状态`);
           criticalError.restoreCriticalFailure = true;
           throw criticalError;
         }
@@ -907,7 +1089,7 @@ export class DbBackupSettingService {
       if (!entry.isFile()) {
         continue;
       }
-      const isBackupFile = entry.name.endsWith(".dump") || entry.name.endsWith(".zip") || entry.name.endsWith(".zip.enc");
+      const isBackupFile = entry.name.endsWith(".dump") || entry.name.endsWith(".zip") || entry.name.endsWith(".zip.enc") || entry.name.endsWith(".zip.cdbk") || entry.name.endsWith(".enc.cdbk");
       if (!entry.name.startsWith(token) || !isBackupFile) {
         continue;
       }
@@ -952,6 +1134,7 @@ export class DbBackupSettingService {
       allowMysqlEngineCheckFailure: false,
       backupSource: "timer",
       signManifest: manifest => this.signingService.signManifest(manifest),
+      signEnvelope: opts => this.signingService.signBackupEnvelope(opts),
       logger,
     });
     await this.pruneScheduledBackupFiles(backupDir, filePrefix, maxBackupCount);

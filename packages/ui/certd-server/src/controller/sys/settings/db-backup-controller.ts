@@ -195,6 +195,7 @@ export class SysDbBackupController extends BaseController {
         pgDumpPath: body?.pgDumpPath,
         overwriteUploads: body?.overwriteUploads === true,
         acceptInstanceMismatchRisk: body?.acceptInstanceMismatchRisk === true,
+        acceptUnknownSignerRisk: body?.acceptUnknownSignerRisk === true,
       };
       if (body?.password !== undefined) {
         restoreReq.password = body.password;
@@ -209,7 +210,7 @@ export class SysDbBackupController extends BaseController {
     const preRestoreFilename = res.preRestoreBackup?.filename;
     const instanceStatus = res.instanceCheck?.status || "unknown";
     await this.auditLog({
-      content: `从备份恢复数据库：${body?.filename}（类型:${res.manifest.database_type}，加密:${res.encryption || "none"}，签名:${res.signature?.status || "unknown"}，实例身份:${instanceStatus}，实例风险确认:${body?.acceptInstanceMismatchRisk === true ? "已确认" : "未确认"}${preRestoreFilename ? `，恢复前自动备份:${preRestoreFilename}` : ""}）`,
+      content: `从备份恢复数据库：${body?.filename}（类型:${res.manifest.database_type}，加密:${res.encryption || "none"}，签名:${res.signature?.status || "unknown"}，实例身份:${instanceStatus}，实例风险确认:${body?.acceptInstanceMismatchRisk === true ? "已确认" : "未确认"}，未知来源风险确认:${body?.acceptUnknownSignerRisk === true ? "已确认" : "未确认"}${preRestoreFilename ? `，恢复前自动备份:${preRestoreFilename}` : ""}）`,
     });
     const uploads = res.uploads;
     let uploadMessage = "";
@@ -236,6 +237,8 @@ export class SysDbBackupController extends BaseController {
       filename: body?.filename,
       databaseType: res.manifest.database_type,
       encryption: res.encryption,
+      format: res.format,
+      envelopeVerification: res.envelopeVerification,
       instanceCheck: res.instanceCheck,
       preRestoreBackupFilename: preRestoreFilename,
       preRestoreBackup: res.preRestoreBackup,

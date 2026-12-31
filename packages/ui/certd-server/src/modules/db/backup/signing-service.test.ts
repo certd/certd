@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSigningService, DbBackupSigningSetting } from "./signing-service.js";
 import { createBackupSigningKey, verifyBackupManifestSignature } from "./signing.js";
@@ -74,6 +78,47 @@ describe("DbBackupSigningService 系统设置签名密钥", () => {
     assert.equal((listed.local as any).privateKeyPem, undefined);
     assert.equal(JSON.stringify(listed).includes("BEGIN PRIVATE KEY"), false);
     assert.equal(verifyBackupManifestSignature(manifest, await service.getTrustedPublicKeys()).status, "valid");
+  });
+
+  it("Envelope签名来源区分本机、已信任跨实例与未知来源", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "certd-signing-envelope-"));
+    try {
+      const inputPath = path.join(tempDir, "payload.zip");
+      const outputPath = path.join(tempDir, "backup.zip.cdbk");
+      await fs.promises.writeFile(inputPath, crypto.randomBytes(2048));
+      const { service: localService } = createSettingsFixture();
+      await localService.signBackupEnvelope({
+        inputPath,
+        outputPath,
+        encryptionMode: "none",
+        createdAt: "2026-12-31T00:00:00.000Z",
+      });
+      const localVerified = await localService.verifyBackupEnvelope(outputPath);
+      assert.equal(localVerified.verification.valid, true);
+      assert.equal(localVerified.verification.payloadVerified, true);
+      assert.equal(localVerified.signerTrust, "local");
+
+      const { service: remoteService } = createSettingsFixture();
+      const unknownVerified = await remoteService.verifyBackupEnvelope(outputPath);
+      assert.equal(unknownVerified.verification.valid, true);
+      assert.equal(unknownVerified.signerTrust, "unknown");
+
+      const localKey = await localService.loadExistingSigningKey();
+      assert.ok(localKey);
+      await remoteService.importTrustedSigningKey(localKey.publicKeyPem, "remote");
+      const trustedVerified = await remoteService.verifyBackupEnvelope(outputPath);
+      assert.equal(trustedVerified.verification.valid, true);
+      assert.equal(trustedVerified.signerTrust, "trusted");
+
+      const tampered = await fs.promises.readFile(outputPath);
+      tampered[20] ^= 0xff;
+      await fs.promises.writeFile(outputPath, tampered);
+      const invalid = await remoteService.verifyBackupEnvelope(outputPath);
+      assert.equal(invalid.verification.valid, false);
+      assert.equal(invalid.signerTrust, "unknown");
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
   });
 
   it("信任公钥支持导入、备注修改与删除，并保存到同一系统设置", async () => {

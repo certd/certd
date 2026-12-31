@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import dnsSdk from "node:dns";
+import dns from "node:dns";
+import http from "node:http";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
+import acmeAxios from "./axios.js";
+import { createAlpnCertificate } from "./crypto/index.js";
+import { fetchHttpChallenge } from "./http-challenge.js";
 import { createChallengeFn, setWalkFromAuthoritative } from "./verify.js";
 
 declare const describe: any;
 declare const it: any;
+declare const before: any;
+declare const after: any;
 declare const beforeEach: any;
 declare const afterEach: any;
+
 
 describe("dns-persist-01 本地校验", () => {
   const accountUri = "https://ca.example/acct/1";
@@ -97,21 +107,6 @@ describe("dns-persist-01 本地校验", () => {
     await assert.rejects(() => verify("example.com", { ...challenge, accounturi: "https://ca.example/acct/2" }), /accounturi不匹配/);
   });
 });
-import dns from "node:dns";
-import http from "node:http";
-import https from "node:https";
-import type { AddressInfo } from "node:net";
-import acmeAxios from "./axios.js";
-import { createAlpnCertificate } from "./crypto/index.js";
-import { fetchHttpChallenge } from "./http-challenge.js";
-import { createChallengeFn } from "./verify.js";
-
-declare const describe: any;
-declare const it: any;
-declare const before: any;
-declare const after: any;
-declare const beforeEach: any;
-
 const TOKEN = "test-token";
 const KEY_AUTHORIZATION = "test-token.thumbprint";
 const CHALLENGE_PATH = `/.well-known/acme-challenge/${TOKEN}`;

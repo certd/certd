@@ -13,6 +13,7 @@ import {
   type BackupSigningKey,
   type BackupSigningKeyInfo,
 } from "./signing.js";
+import { createBackupEnvelope, verifyBackupEnvelope as verifyBackupEnvelopeFile, type BackupEnvelopeEncryptionMode, type BackupEnvelopeInfo, type BackupEnvelopeVerification } from "./envelope.js";
 
 const TRUSTED_KEY_REMARK_MAX_LENGTH = 200;
 
@@ -33,6 +34,14 @@ export type TrustedSigningKeyRecord = {
   remark?: string;
   createTime?: string;
   updateTime?: string;
+};
+
+export type BackupEnvelopeSignerTrust = "local" | "trusted" | "unknown";
+
+export type BackupEnvelopeVerifyResult = {
+  verification: BackupEnvelopeVerification;
+  signerTrust: BackupEnvelopeSignerTrust;
+  localKeyId?: string;
 };
 
 export class DbBackupSigningSetting extends BaseSettings {
@@ -130,6 +139,43 @@ export class DbBackupSigningService {
   async signManifest(manifest: BackupManifest): Promise<BackupManifestSignature> {
     const signingKey = await this.ensureSigningKey();
     return createBackupManifestSignature(manifest, signingKey);
+  }
+
+  async signBackupEnvelope(opts: { inputPath: string; outputPath: string; encryptionMode: BackupEnvelopeEncryptionMode; createdAt?: string }): Promise<BackupEnvelopeInfo> {
+    const signingKey = await this.ensureSigningKey();
+    return await createBackupEnvelope({
+      inputPath: opts.inputPath,
+      outputPath: opts.outputPath,
+      signingKey,
+      encryptionMode: opts.encryptionMode,
+      createdAt: opts.createdAt,
+    });
+  }
+
+  async verifyBackupEnvelope(filePath: string, opts: { extractToPath?: string; signal?: AbortSignal } = {}): Promise<BackupEnvelopeVerifyResult> {
+    const verification = await verifyBackupEnvelopeFile(filePath, { extractToPath: opts.extractToPath, signal: opts.signal });
+    let signerTrust: BackupEnvelopeSignerTrust = "unknown";
+    let localKeyId: string | undefined;
+    if (verification.valid && verification.info) {
+      const local = await this.loadExistingSigningKey();
+      localKeyId = local?.keyId;
+      if (localKeyId && verification.info.keyId === localKeyId) {
+        signerTrust = "local";
+      } else {
+        const trustedPublicKeys = await this.getTrustedPublicKeys();
+        const matched = trustedPublicKeys.some(publicKeyPem => {
+          try {
+            return getSigningPublicKeyId(publicKeyPem) === verification.info?.keyId;
+          } catch (e) {
+            return false;
+          }
+        });
+        if (matched) {
+          signerTrust = "trusted";
+        }
+      }
+    }
+    return { verification, signerTrust, localKeyId };
   }
 
   private normalizeRemark(remark?: string) {
