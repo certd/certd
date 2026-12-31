@@ -159,10 +159,11 @@ const handleFinish = async (values: any) => {
     toRaw({
       type: forgotPasswordType.value,
       input: formState.input,
+      phoneCode: formState.phoneCode,
       validateCode: formState.validateCode,
       password: formState.password,
       confirmPassword: formState.confirmPassword,
-    }) as any
+    })
   );
 };
 

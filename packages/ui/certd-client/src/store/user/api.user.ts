@@ -25,10 +25,9 @@ export interface SmsLoginReq {
 }
 
 export interface ForgotPasswordReq {
-  forgotPasswordType: string;
+  type: "mobile" | "email";
   input: string;
-  randomStr: string;
-  imgCode: string;
+  phoneCode?: string;
   validateCode: string;
 
   password: string;

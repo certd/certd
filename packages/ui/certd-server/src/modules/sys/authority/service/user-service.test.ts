@@ -39,14 +39,20 @@ describe("UserService.page 角色筛选", () => {
   it("按角色筛选后分页并统计总数", async () => {
     const query = { roleId: 2 };
     const result = await service.page({ query, page: { offset: 1, limit: 1 } });
-    assert.deepEqual(result.records.map(user => user.id), [1]);
+    assert.deepEqual(
+      result.records.map(user => user.id),
+      [1]
+    );
     assert.equal(result.total, 2);
   });
 
   it("将角色与其他用户条件组合", async () => {
     const query = { roleId: 2, status: 1 };
     const result = await service.page({ query, page: { offset: 0, limit: 20 } });
-    assert.deepEqual(result.records.map(user => user.id), [1]);
+    assert.deepEqual(
+      result.records.map(user => user.id),
+      [1]
+    );
     assert.equal(result.total, 1);
   });
 
@@ -59,7 +65,10 @@ describe("UserService.page 角色筛选", () => {
 
   it("省略角色时包含未分配角色的用户", async () => {
     const result = await service.page({ query: { status: 1 }, page: { offset: 0, limit: 20 } });
-    assert.deepEqual(result.records.map(user => user.id), [3, 1]);
+    assert.deepEqual(
+      result.records.map(user => user.id),
+      [3, 1]
+    );
     assert.equal(result.total, 2);
   });
 
@@ -83,6 +92,8 @@ describe("UserService.forgotPassword", () => {
     ...[undefined, null, "", " ", 86, {}, "86:13900000009"].map(phoneCode => ({ phoneCode })),
     ...[undefined, null, "", " ", 123, {}].map(validateCode => ({ validateCode })),
     ...[undefined, null, "", " ", 123, {}].map(password => ({ password, confirmPassword: password })),
+    ...[undefined, null, "", " ", 123, {}].map(confirmPassword => ({ confirmPassword })),
+    ...[undefined, null, "", " ", 123, {}].map(type => ({ type })),
     { type: "username" },
     { type: "email", input: "invalid-email" },
     { input: "139:00000009" },
@@ -98,7 +109,9 @@ describe("UserService.forgotPassword", () => {
         queried = true;
         return { id: 1 } as UserEntity;
       };
-      service.resetPassword = async () => { reset = true; };
+      service.resetPassword = async () => {
+        reset = true;
+      };
       const request = { ...validRequest, ...fields } as unknown as Parameters<UserService["forgotPassword"]>[0];
       await assert.rejects(service.forgotPassword(request));
       assert.equal(queried, false);
@@ -113,21 +126,29 @@ describe("UserService.forgotPassword", () => {
       return { id: 17 } as UserEntity;
     };
     let resetUserId: number | undefined;
-    service.resetPassword = async id => { resetUserId = id; };
+    service.resetPassword = async id => {
+      resetUserId = id;
+    };
     await service.forgotPassword({ ...validRequest, type: "email", input: "user@example.com" });
     assert.equal(resetUserId, 17);
   });
 
   it("区号不匹配时不会重置其他账号", async () => {
     const database = await new DataSource({
-      type: "better-sqlite3", driver: Database, database: ":memory:", entities: [UserEntity], synchronize: true,
+      type: "better-sqlite3",
+      driver: Database,
+      database: ":memory:",
+      entities: [UserEntity],
+      synchronize: true,
     }).initialize();
     try {
       const service = new UserService();
       service.repository = database.getRepository(UserEntity);
       await service.repository.insert({ id: 1, username: "admin", password: "unchanged", passwordVersion: 2, mobile: validRequest.input, phoneCode: "1" });
       let reset = false;
-      service.resetPassword = async () => { reset = true; };
+      service.resetPassword = async () => {
+        reset = true;
+      };
       await assert.rejects(service.forgotPassword(validRequest), /用户不存在/);
       assert.equal(reset, false);
       assert.equal((await service.repository.findOneByOrFail({ id: 1 })).password, "unchanged");
@@ -142,7 +163,7 @@ describe("UserService.forgotPassword", () => {
     let resetUserId: number | undefined;
     service.findOne = async query => {
       findQuery = query;
-      return { id: 17 } as any;
+      return { id: 17 } as UserEntity;
     };
     service.resetPassword = async userId => {
       resetUserId = userId;

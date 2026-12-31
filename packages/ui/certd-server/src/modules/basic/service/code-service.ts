@@ -1,5 +1,5 @@
 ﻿import { cache, isDev, randomNumber, simpleNanoId } from "@certd/basic";
-import { AccessService, AccessSysGetter, CodeErrorException, NotificationTypes, SysSettingsService } from "@certd/lib-server";
+import { AccessService, AccessSysGetter, CodeErrorException, CommonException, NotificationTypes, SysSettingsService } from "@certd/lib-server";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { ISmsService } from "../sms/api.js";
 import { SmsServiceFactory } from "../sms/factory.js";
@@ -38,9 +38,7 @@ export class CodeService {
       verificationCodeLength?: number;
     }
   ) {
-    if (!mobile) {
-      throw new Error("手机号不能为空");
-    }
+    const key = this.buildSmsCodeKey(phoneCode, mobile, opts?.verificationType);
 
     const verificationCodeLength = Math.floor(Math.max(Math.min(opts?.verificationCodeLength || 4, 8), 4));
     const duration = Math.floor(Math.max(Math.min(opts?.duration || 5, 15), 1));
@@ -64,7 +62,6 @@ export class CodeService {
       phoneCode,
     });
 
-    const key = this.buildSmsCodeKey(phoneCode, mobile, opts?.verificationType);
     cache.set(key, smsCode, {
       ttl: duration * 60 * 1000, //5分钟
     });
@@ -122,11 +119,27 @@ export class CodeService {
    */
   async checkSmsCode(opts: { mobile: string; phoneCode: string; smsCode: string; verificationType?: string; throwError: boolean; maxErrorCount?: number }) {
     const key = this.buildSmsCodeKey(opts.phoneCode, opts.mobile, opts.verificationType);
+    if (typeof opts.smsCode !== "string" || !opts.smsCode.trim()) {
+      if (opts.throwError) {
+        throw new CodeErrorException("手机验证码错误");
+      }
+      return false;
+    }
     return this.checkValidateCode("sms", key, opts.smsCode, opts.throwError, opts.maxErrorCount);
   }
 
   buildSmsCodeKey(phoneCode: string, mobile: string, verificationType?: string) {
-    return ["sms", verificationType, phoneCode, mobile].filter(item => !!item).join(":");
+    if (typeof phoneCode !== "string" || !/^\d{1,4}$/.test(phoneCode)) {
+      throw new CommonException("手机区号格式错误");
+    }
+    if (typeof mobile !== "string" || !/^\d{1,20}$/.test(mobile)) {
+      throw new CommonException("手机号格式错误");
+    }
+    if (verificationType !== undefined && (typeof verificationType !== "string" || !verificationType.trim() || verificationType.includes(":"))) {
+      throw new CommonException("验证码用途格式错误");
+    }
+    // 固定字段边界，避免缺失字段或分隔符注入导致验证码绑定到其他身份。
+    return JSON.stringify(["sms", verificationType ?? "", phoneCode, mobile]);
   }
 
   buildEmailCodeKey(email: string, verificationType?: string) {

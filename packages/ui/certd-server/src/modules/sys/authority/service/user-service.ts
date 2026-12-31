@@ -15,9 +15,10 @@ import dayjs from "dayjs";
 import { DbAdapter } from "../../../db/index.js";
 import { simpleNanoId, utils } from "@certd/basic";
 import { OauthBoundService } from "../../../login/service/oauth-bound-service.js";
+import { ForgotPasswordReq } from "../../../login/dto/forgot-password.js";
 
 export type RegisterType = "username" | "mobile" | "email";
-export type ForgotPasswordType = "mobile" | "email";
+export type ForgotPasswordType = ForgotPasswordReq["type"];
 
 export const AdminRoleId = 1;
 
@@ -278,18 +279,13 @@ export class UserService extends BaseService<UserEntity> {
     return newUser;
   }
 
-  async forgotPassword(data: { type: ForgotPasswordType; input?: string; phoneCode?: string; validateCode: string; password: string; confirmPassword: string }) {
-    if (!data.type) {
-      throw new CommonException("找回类型不能为空");
-    }
-    if (data.password !== data.confirmPassword) {
-      throw new CommonException("两次输入的密码不一致");
-    }
-    const where: any = {
-      [data.type]: data.input,
-    };
+  async forgotPassword(data: ForgotPasswordReq) {
+    ForgotPasswordReq.validate(data);
+    let where: { mobile: string; phoneCode: string } | { email: string };
     if (data.type === "mobile") {
-      where.phoneCode = data.phoneCode ?? "86";
+      where = { mobile: data.input, phoneCode: data.phoneCode };
+    } else {
+      where = { email: data.input };
     }
     const user = await this.findOne(where);
     if (!user) {
