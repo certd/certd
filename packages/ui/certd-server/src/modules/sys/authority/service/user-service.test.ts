@@ -69,6 +69,73 @@ describe("UserService.page 角色筛选", () => {
 });
 
 describe("UserService.forgotPassword", () => {
+  const validRequest = {
+    type: "mobile" as const,
+    input: "13900000009",
+    phoneCode: "86",
+    validateCode: "314159",
+    password: "new-password",
+    confirmPassword: "new-password",
+  };
+
+  const invalidFields: Record<string, unknown>[] = [
+    ...[undefined, null, "", " ", 123, {}, []].map(input => ({ input })),
+    ...[undefined, null, "", " ", 86, {}, "86:13900000009"].map(phoneCode => ({ phoneCode })),
+    ...[undefined, null, "", " ", 123, {}].map(validateCode => ({ validateCode })),
+    ...[undefined, null, "", " ", 123, {}].map(password => ({ password, confirmPassword: password })),
+    { type: "username" },
+    { type: "email", input: "invalid-email" },
+    { input: "139:00000009" },
+    { confirmPassword: "different-password" },
+  ];
+
+  for (const fields of invalidFields) {
+    it(`非法找回参数在查询及改密前被拒绝 ${JSON.stringify(fields)}`, async () => {
+      const service = new UserService();
+      let queried = false;
+      let reset = false;
+      service.findOne = async () => {
+        queried = true;
+        return { id: 1 } as UserEntity;
+      };
+      service.resetPassword = async () => { reset = true; };
+      const request = { ...validRequest, ...fields } as unknown as Parameters<UserService["forgotPassword"]>[0];
+      await assert.rejects(service.forgotPassword(request));
+      assert.equal(queried, false);
+      assert.equal(reset, false);
+    });
+  }
+
+  it("邮箱找回仅按已校验的邮箱查询", async () => {
+    const service = new UserService();
+    service.findOne = async query => {
+      assert.deepEqual(query, { email: "user@example.com" });
+      return { id: 17 } as UserEntity;
+    };
+    let resetUserId: number | undefined;
+    service.resetPassword = async id => { resetUserId = id; };
+    await service.forgotPassword({ ...validRequest, type: "email", input: "user@example.com" });
+    assert.equal(resetUserId, 17);
+  });
+
+  it("区号不匹配时不会重置其他账号", async () => {
+    const database = await new DataSource({
+      type: "better-sqlite3", driver: Database, database: ":memory:", entities: [UserEntity], synchronize: true,
+    }).initialize();
+    try {
+      const service = new UserService();
+      service.repository = database.getRepository(UserEntity);
+      await service.repository.insert({ id: 1, username: "admin", password: "unchanged", passwordVersion: 2, mobile: validRequest.input, phoneCode: "1" });
+      let reset = false;
+      service.resetPassword = async () => { reset = true; };
+      await assert.rejects(service.forgotPassword(validRequest), /用户不存在/);
+      assert.equal(reset, false);
+      assert.equal((await service.repository.findOneByOrFail({ id: 1 })).password, "unchanged");
+    } finally {
+      await database.destroy();
+    }
+  });
+
   it("finds mobile accounts by phone code and number", async () => {
     const service = new UserService();
     let findQuery: Record<string, unknown> | undefined;
