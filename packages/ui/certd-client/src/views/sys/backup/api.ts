@@ -71,6 +71,7 @@ export type DbBackupRestoreOptions = DbBackupCredentialOptions & {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
+  acceptUnknownSignerRisk?: boolean;
   verifyToken: string;
 };
 
@@ -123,6 +124,7 @@ export type DbBackupTask = {
 export type DbBackupSignatureState = {
   status: "valid" | "invalid" | "untrusted" | "unsigned";
   verified: boolean;
+  signatureValid?: boolean;
   signer?: string;
   keyId?: string;
   instanceId?: string;

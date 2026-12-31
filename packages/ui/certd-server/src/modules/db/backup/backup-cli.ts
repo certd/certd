@@ -300,9 +300,15 @@ async function verifyEnvelopeFull(options: CliOptions, publicKeys: string[]) {
     if (manifestSignature.status === "invalid" || manifestSignature.status === "unsigned") {
       throw new CliError(`Manifest签名校验失败：${manifestSignature.reason || manifestSignature.status}`, 1);
     }
+    if (!manifest.signature || manifest.signature.key_id !== info.keyId || manifest.signature.instance_id !== info.instanceId) {
+      throw new CliError("备份外层签名与内部Manifest签名的来源身份不一致", 1);
+    }
     const manifestTrusted = manifestSignature.status === "valid";
     if (!manifestTrusted && !options.allowUntrusted) {
       throw new CliError(`Manifest签名公钥不受信任（指纹: ${manifestSignature.keyId || "unknown"}），请通过 --public-key 提供受信任公钥，或显式使用 --allow-untrusted`, 2);
+    }
+    if (!manifestTrusted && manifestSignature.signatureValid !== true) {
+      throw new CliError("Manifest签名无法完成密码学验证，不能使用 --allow-untrusted 继续", 1);
     }
     const report = {
       ...buildEnvelopeReport(info, publicKeys, outerTrusted && manifestTrusted),
@@ -345,6 +351,9 @@ async function verifyLegacy(options: CliOptions, publicKeys: string[]) {
     const manifestTrusted = manifestSignature.status === "valid";
     if (!manifestTrusted && !options.allowUntrusted) {
       throw new CliError(`Manifest签名公钥不受信任（指纹: ${manifestSignature.keyId || "unknown"}），请通过 --public-key 提供受信任公钥，或显式使用 --allow-untrusted`, 2);
+    }
+    if (!manifestTrusted && manifestSignature.signatureValid !== true) {
+      throw new CliError("Manifest签名无法完成密码学验证，不能使用 --allow-untrusted 继续", 1);
     }
     const report: any = {
       format: "legacy",

@@ -220,20 +220,7 @@
         <a-spin :spinning="restoreLoading">
           <template v-if="restorePreview && restorePreview.needCredential">
             <a-alert class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.encryptedBackupTitle')" :description="t('certd.sys.settings.dbBackup.encryptedBackupDesc')" />
-            <a-alert
-              v-if="restorePreview.envelope"
-              class="mb-4"
-              type="success"
-              show-icon
-              :message="t('certd.sys.settings.dbBackup.outerSignatureVerified')"
-              :description="
-                t('certd.sys.settings.dbBackup.outerSignatureVerifiedDesc', {
-                  source: getSignatureSourceLabel(t, restorePreview.envelope.signerTrust),
-                  instanceId: restorePreview.envelope.instanceId,
-                  keyId: restorePreview.envelope.keyId,
-                })
-              "
-            />
+            <a-alert v-if="restoreOuterAlert" class="mb-4" :type="restoreOuterAlert.type" show-icon :message="restoreOuterAlert.message" :description="restoreOuterAlert.description" />
             <BackupCredentialForm v-model:credential="restoreCredential" :encryption="restorePreview.encryption" />
             <div class="db-backup-restore-actions">
               <a-button @click="closeRestoreModal">{{ t("certd.common.cancel") }}</a-button>
@@ -241,23 +228,10 @@
             </div>
           </template>
           <template v-else-if="restorePreview">
-            <a-alert
-              v-if="restorePreview.envelope"
-              class="mb-4"
-              type="success"
-              show-icon
-              :message="t('certd.sys.settings.dbBackup.outerSignatureVerified')"
-              :description="
-                t('certd.sys.settings.dbBackup.outerSignatureVerifiedDesc', {
-                  source: getSignatureSourceLabel(t, restorePreview.envelope.signerTrust),
-                  instanceId: restorePreview.envelope.instanceId,
-                  keyId: restorePreview.envelope.keyId,
-                })
-              "
-            />
+            <a-alert v-if="restoreOuterAlert" class="mb-4" :type="restoreOuterAlert.type" show-icon :message="restoreOuterAlert.message" :description="restoreOuterAlert.description" />
             <a-alert v-else-if="restorePreview.format === 'legacy'" class="mb-4" type="info" show-icon :message="t('certd.sys.settings.dbBackup.legacyBackupNoOuterSignature')" />
             <a-alert v-if="restoreInstanceAlert" class="mb-4" :type="restoreInstanceAlert.type" show-icon :message="restoreInstanceAlert.message" :description="restoreInstanceAlert.description" />
-            <a-alert v-if="restoreSignatureAlert" class="mb-4" type="error" show-icon :message="restoreSignatureAlert.message" :description="restoreSignatureAlert.description" />
+            <a-alert v-if="restoreSignatureAlert" class="mb-4" :type="restoreSignatureAlert.type" show-icon :message="restoreSignatureAlert.message" :description="restoreSignatureAlert.description" />
             <a-alert
               v-if="restorePreview.filenameModified"
               class="mb-4"
@@ -297,6 +271,9 @@
               <div class="db-backup-section-title">{{ t("certd.sys.settings.dbBackup.signaturePublicKey") }}</div>
               <a-textarea class="db-backup-pem-input" :value="restorePreview.signature.publicKeyPem" :rows="4" readonly spellcheck="false" />
               <div v-if="restorePreview.signature?.status === 'untrusted'" class="helper mt-2">{{ t("certd.sys.settings.dbBackup.untrustedKeyImportHelper") }}</div>
+              <div v-if="restorePreview.signature?.status === 'untrusted' && restorePreview.signature?.signatureValid === false" class="helper mt-2">
+                {{ t("certd.sys.settings.dbBackup.untrustedSignatureUnverifiable") }}
+              </div>
             </template>
 
             <div class="db-backup-upload-option">
@@ -305,7 +282,10 @@
               <span class="db-backup-upload-option-label">{{ t("certd.sys.settings.dbBackup.overwriteUploads") }}</span>
               <div class="helper">{{ t("certd.sys.settings.dbBackup.uploadRestoreHelper") }}</div>
             </div>
-            <div v-if="restoreInstanceCheck?.requiresConfirmation" class="db-backup-instance-risk-confirm">
+            <div v-if="restoreUnknownSigner" class="db-backup-instance-risk-confirm">
+              <a-checkbox v-model:checked="acceptUnknownSignerRisk">{{ t("certd.sys.settings.dbBackup.acceptUnknownSignerRisk") }}</a-checkbox>
+            </div>
+            <div v-else-if="restoreInstanceCheck?.requiresConfirmation" class="db-backup-instance-risk-confirm">
               <a-checkbox v-model:checked="acceptInstanceMismatchRisk">{{ t("certd.sys.settings.dbBackup.acceptInstanceMismatchRisk") }}</a-checkbox>
             </div>
             <a-alert class="mt-4" type="warning" show-icon :message="t('certd.sys.settings.dbBackup.preRestoreBackupTip')" />
@@ -934,9 +914,33 @@ const restoreCredential = ref<api.DbBackupCredentialOptions>({
 });
 const overwriteUploads = ref(false);
 const acceptInstanceMismatchRisk = ref(false);
+const acceptUnknownSignerRisk = ref(false);
 const restoreManifest = computed(() => restorePreview.value?.manifest || null);
 const restoreSummary = computed(() => restoreManifest.value?.database_summary || null);
 const restoreInstanceCheck = computed(() => restorePreview.value?.instanceCheck || null);
+const restoreUnknownSigner = computed(() => {
+  const envelope = restorePreview.value?.envelope;
+  if (envelope?.signerTrust === "unknown") {
+    return true;
+  }
+  return restorePreview.value?.signature?.status === "untrusted";
+});
+const restoreOuterAlert = computed(() => {
+  const envelope = restorePreview.value?.envelope;
+  if (!envelope) {
+    return null;
+  }
+  const sourceUnknown = envelope.signerTrust === "unknown";
+  return {
+    type: sourceUnknown ? ("warning" as const) : ("success" as const),
+    message: t(sourceUnknown ? "certd.sys.settings.dbBackup.outerSignatureUnknownSourceTitle" : "certd.sys.settings.dbBackup.outerSignatureVerified"),
+    description: t("certd.sys.settings.dbBackup.outerSignatureVerifiedDesc", {
+      source: getSignatureSourceLabel(t, envelope.signerTrust),
+      instanceId: envelope.instanceId,
+      keyId: envelope.keyId,
+    }),
+  };
+});
 const restoreInstanceAlert = computed(() => {
   const status = restoreInstanceCheck.value?.status;
   if (status === "different") {
@@ -966,18 +970,21 @@ const restoreSignatureAlert = computed(() => {
   const status = restorePreview.value?.signature?.status;
   if (status === "invalid") {
     return {
+      type: "error" as const,
       message: t("certd.sys.settings.dbBackup.signatureInvalidTitle"),
       description: t("certd.sys.settings.dbBackup.signatureInvalidBlockedDesc"),
     };
   }
   if (status === "unsigned") {
     return {
+      type: "error" as const,
       message: t("certd.sys.settings.dbBackup.signatureUnsignedTitle"),
       description: t("certd.sys.settings.dbBackup.signatureUnsignedBlockedDesc"),
     };
   }
   if (status === "untrusted") {
     return {
+      type: "warning" as const,
       message: t("certd.sys.settings.dbBackup.untrustedKeyTitle"),
       description: t("certd.sys.settings.dbBackup.untrustedKeyDesc"),
     };
@@ -985,10 +992,21 @@ const restoreSignatureAlert = computed(() => {
   return null;
 });
 const restoreDisabled = computed(() => {
-  if (restorePreview.value?.signature?.status !== "valid") {
+  const preview = restorePreview.value;
+  if (!preview) {
     return true;
   }
-  if (restoreInstanceCheck.value?.requiresConfirmation === true && !acceptInstanceMismatchRisk.value) {
+  const signatureStatus = preview.signature?.status;
+  if (signatureStatus !== "valid" && signatureStatus !== "untrusted") {
+    return true;
+  }
+  if (signatureStatus === "untrusted" && preview.signature?.signatureValid === false) {
+    return true;
+  }
+  if (restoreUnknownSigner.value && !acceptUnknownSignerRisk.value) {
+    return true;
+  }
+  if (!restoreUnknownSigner.value && restoreInstanceCheck.value?.requiresConfirmation === true && !acceptInstanceMismatchRisk.value) {
     return true;
   }
   return false;
@@ -998,6 +1016,7 @@ function resetRestoreState() {
   restorePreview.value = null;
   overwriteUploads.value = false;
   acceptInstanceMismatchRisk.value = false;
+  acceptUnknownSignerRisk.value = false;
   restoreCredential.value = {
     password: "",
     privateKey: "",
@@ -1018,6 +1037,8 @@ async function runRestorePreview() {
     return;
   }
   restoreLoading.value = true;
+  acceptInstanceMismatchRisk.value = false;
+  acceptUnknownSignerRisk.value = false;
   try {
     const res = await api.PreviewDbBackup({
       dir: activeDir.value,
@@ -1061,6 +1082,7 @@ async function confirmRestore() {
         privateKeyPassphrase: restoreCredential.value.privateKeyPassphrase || undefined,
         overwriteUploads: overwriteUploads.value,
         acceptInstanceMismatchRisk: acceptInstanceMismatchRisk.value,
+        acceptUnknownSignerRisk: acceptUnknownSignerRisk.value,
         verifyToken,
       });
       closeRestoreModal();
@@ -1081,7 +1103,12 @@ async function confirmRestore() {
       restoreRunning.value = false;
     }
   };
-  const stepUpDesc = restoreInstanceCheck.value?.requiresConfirmation ? t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc") : t("certd.sys.settings.dbBackup.restoreStepUpDesc");
+  let stepUpDesc = t("certd.sys.settings.dbBackup.restoreStepUpDesc");
+  if (restoreUnknownSigner.value) {
+    stepUpDesc = t("certd.sys.settings.dbBackup.restoreStepUpUnknownSignerDesc");
+  } else if (restoreInstanceCheck.value?.requiresConfirmation) {
+    stepUpDesc = t("certd.sys.settings.dbBackup.restoreStepUpMismatchDesc");
+  }
   await openStepUp(t("certd.sys.settings.dbBackup.restoreStepUpTitle"), stepUpDesc, doRestore);
 }
 

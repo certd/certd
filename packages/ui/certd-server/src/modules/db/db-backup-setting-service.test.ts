@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { execFileSync } from "node:child_process";
 import { Encryptor, EncryptService } from "@certd/lib-server";
 import { DbBackupSettingService } from "./db-backup-setting-service.js";
-import { DbBackupSigningService, createBackupArchive, createBackupSigningKey, encryptBackupFile, runLocalDatabaseBackup, verifyBackupManifestSignature } from "./backup/index.js";
+import { DbBackupSigningService, createBackupArchive, createBackupEnvelope, createBackupSigningKey, encryptBackupFile, runLocalDatabaseBackup, verifyBackupManifestSignature } from "./backup/index.js";
 
 const logger = { info() {}, warn() {}, error() {} } as any;
 
@@ -1021,6 +1021,190 @@ describe("DbBackupSettingService 系统备份管理", () => {
       assert.equal(fs.existsSync(path.join(dataDir, ".db-restore-journal.json")), false);
     } finally {
       (fs.promises as any).rename = originalRename;
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("未知来源Envelope备份支持一次性确认恢复且不持久化信任公钥", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-unknown-envelope-"));
+    try {
+      const { service, signingService, dbConfig, stored } = createServiceFixture(tempDir);
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const targetDb = path.join(tempDir, "target.sqlite");
+      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'original-local');"]);
+      execFileSync("sqlite3", [targetDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'unknown-source');"]);
+      dbConfig.database = currentDb;
+      const backupDir = path.join(tempDir, "backups");
+      await service.saveBackupDir(backupDir);
+      const localKey = await signingService.ensureSigningKey();
+      const externalKey = createBackupSigningKey();
+      const targetBackup = await runLocalDatabaseBackup({
+        config: { type: "sqlite", database: targetDb },
+        backupDir,
+        withUpload: false,
+        signingKey: externalKey,
+        backupSource: "manual",
+        logger,
+      });
+
+      const preview = await service.previewBackup({ filename: targetBackup.filename });
+      assert.equal(preview.format, "envelope");
+      assert.equal(preview.envelope?.signerTrust, "unknown");
+      assert.equal(preview.signature?.status, "untrusted");
+      assert.equal(preview.signature?.signatureValid, true);
+      assert.equal(preview.instanceCheck?.requiresConfirmation, true);
+
+      await assert.rejects(() => service.restoreBackup({ filename: targetBackup.filename }), /外层签名公钥不受信任/);
+      assert.equal(
+        (await fs.promises.readdir(backupDir)).some(name => /_prerestore_/.test(name)),
+        false
+      );
+
+      const result = await service.restoreBackup({ filename: targetBackup.filename, acceptUnknownSignerRisk: true });
+      assert.equal(result.format, "envelope");
+      assert.equal(result.envelopeVerification?.valid, true);
+      assert.equal(result.signature.status, "untrusted");
+      assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "unknown-source");
+      const signingSetting = JSON.parse(stored.get("sys.db.backup.signingKeys") || "{}");
+      assert.deepEqual(signingSetting.trusted, []);
+      assert.equal(JSON.stringify(signingSetting).includes(externalKey.publicKeyPem), false);
+      assert.equal(signingSetting.local.keyId, localKey.keyId);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("旧格式未知来源备份同样支持一次性确认恢复", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-unknown-legacy-"));
+    try {
+      const { service, signingService, dbConfig, stored } = createServiceFixture(tempDir);
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const targetDb = path.join(tempDir, "target.sqlite");
+      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'original-local');"]);
+      execFileSync("sqlite3", [targetDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'legacy-unknown');"]);
+      dbConfig.database = currentDb;
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await service.saveBackupDir(backupDir);
+      await signingService.ensureSigningKey();
+      const externalKey = createBackupSigningKey();
+      const legacyFilename = "LegacyUnknown_manual_20261231_120000_abcd1234_v1.48.0_SQLite.zip";
+      await createBackupArchive({
+        dumpPath: targetDb,
+        dumpFilename: "target.sqlite",
+        dbType: "sqlite",
+        outputZipPath: path.join(backupDir, legacyFilename),
+        withUpload: false,
+        backupSource: "manual",
+        signingKey: externalKey,
+        logger,
+      });
+
+      const preview = await service.previewBackup({ filename: legacyFilename });
+      assert.equal(preview.format, "legacy");
+      assert.equal(preview.signature?.status, "untrusted");
+      assert.equal(preview.signature?.signatureValid, true);
+      await assert.rejects(() => service.restoreBackup({ filename: legacyFilename }), /签名公钥不受信任/);
+      const result = await service.restoreBackup({ filename: legacyFilename, acceptUnknownSignerRisk: true });
+      assert.equal(result.format, "legacy");
+      assert.equal(result.signature.status, "untrusted");
+      assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "legacy-unknown");
+      const signingSetting = JSON.parse(stored.get("sys.db.backup.signingKeys") || "{}");
+      assert.deepEqual(signingSetting.trusted, []);
+      assert.equal(JSON.stringify(signingSetting).includes(externalKey.publicKeyPem), false);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("外层签名与内部Manifest签名身份不一致时拒绝预览与恢复", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-signer-mismatch-"));
+    try {
+      const { service, signingService, dbConfig } = createServiceFixture(tempDir);
+      const currentDb = path.join(tempDir, "current.sqlite");
+      const targetDb = path.join(tempDir, "target.sqlite");
+      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'safe');"]);
+      execFileSync("sqlite3", [targetDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'should-not-restore');"]);
+      dbConfig.database = currentDb;
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await service.saveBackupDir(backupDir);
+      const localKey = await signingService.ensureSigningKey();
+      const manifestKey = createBackupSigningKey();
+      const envelopeKey = createBackupSigningKey();
+      const rawZipPath = path.join(tempDir, "raw.zip");
+      await createBackupArchive({
+        dumpPath: targetDb,
+        dumpFilename: "target.sqlite",
+        dbType: "sqlite",
+        outputZipPath: rawZipPath,
+        withUpload: false,
+        backupSource: "manual",
+        signingKey: manifestKey,
+        logger,
+      });
+      const filename = "Mismatch_manual_20261231_120000_abcd1234_v1.48.0_SQLite.zip.cdbk";
+      await createBackupEnvelope({
+        inputPath: rawZipPath,
+        outputPath: path.join(backupDir, filename),
+        signingKey: envelopeKey,
+        encryptionMode: "none",
+      });
+
+      await assert.rejects(() => service.previewBackup({ filename }), /来源身份不一致/);
+      await assert.rejects(() => service.restoreBackup({ filename, acceptUnknownSignerRisk: true }), /来源身份不一致/);
+      assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "safe");
+      const backups = await fs.promises.readdir(backupDir);
+      assert.equal(
+        backups.some(name => /_prerestore_/.test(name)),
+        false
+      );
+      assert.equal(localKey.keyId !== envelopeKey.keyId, true);
+    } finally {
+      await fs.promises.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  sqliteIt("外部来源备份恢复失败时仍使用本机恢复前签名密钥自动回滚", async () => {
+    const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "db-backup-setting-unknown-rollback-"));
+    try {
+      const { service, signingService, dbConfig } = createServiceFixture(tempDir);
+      const currentDb = path.join(tempDir, "current.sqlite");
+      execFileSync("sqlite3", [currentDb, "CREATE TABLE sample(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO sample VALUES (1, 'original-local');"]);
+      dbConfig.database = currentDb;
+      const backupDir = path.join(tempDir, "backups");
+      await fs.promises.mkdir(backupDir, { recursive: true });
+      await service.saveBackupDir(backupDir);
+      await signingService.ensureSigningKey();
+      const externalKey = createBackupSigningKey();
+      const corruptDump = path.join(tempDir, "corrupt.sqlite");
+      await fs.promises.writeFile(corruptDump, "not a sqlite database");
+      const corruptFilename = "ExternalCorrupt_manual_20261231_120000_abcd1234_v1.48.0_SQLite.zip.cdbk";
+      const rawZipPath = path.join(tempDir, "external-corrupt.zip");
+      await createBackupArchive({
+        dumpPath: corruptDump,
+        dumpFilename: "corrupt.sqlite",
+        dbType: "sqlite",
+        outputZipPath: rawZipPath,
+        withUpload: false,
+        backupSource: "manual",
+        signingKey: externalKey,
+        logger,
+      });
+      await createBackupEnvelope({
+        inputPath: rawZipPath,
+        outputPath: path.join(backupDir, corruptFilename),
+        signingKey: externalKey,
+        encryptionMode: "none",
+      });
+
+      await assert.rejects(() => service.restoreBackup({ filename: corruptFilename, acceptUnknownSignerRisk: true }), /SQLite备份文件格式无效/);
+      assert.equal(execFileSync("sqlite3", [currentDb, "SELECT val FROM sample WHERE id=1"]).toString().trim(), "original-local");
+      assert.equal(
+        (await fs.promises.readdir(backupDir)).some(name => /_prerestore_/.test(name)),
+        true
+      );
+    } finally {
       await fs.promises.rm(tempDir, { recursive: true, force: true });
     }
   });

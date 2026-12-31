@@ -152,8 +152,8 @@ export class DbBackupSigningService {
     });
   }
 
-  async verifyBackupEnvelope(filePath: string, opts: { extractToPath?: string } = {}): Promise<BackupEnvelopeVerifyResult> {
-    const verification = await verifyBackupEnvelopeFile(filePath, { extractToPath: opts.extractToPath });
+  async verifyBackupEnvelope(filePath: string, opts: { extractToPath?: string; signal?: AbortSignal } = {}): Promise<BackupEnvelopeVerifyResult> {
+    const verification = await verifyBackupEnvelopeFile(filePath, { extractToPath: opts.extractToPath, signal: opts.signal });
     let signerTrust: BackupEnvelopeSignerTrust = "unknown";
     let localKeyId: string | undefined;
     if (verification.valid && verification.info) {

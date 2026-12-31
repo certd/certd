@@ -34,6 +34,39 @@ import {
 import { checkBackupInstanceIdentity, getSigningPublicKeyId, verifyBackupManifestSignature, type BackupInstanceCheck, type BackupSignatureState } from "./signing.js";
 import { isBackupEnvelope, verifyBackupEnvelope, type BackupEnvelopeVerification } from "./envelope.js";
 
+function createRestoreOperationSignal(parent: AbortSignal | undefined, timeoutMs?: number): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const abortFromParent = () => {
+    const reason = parent?.reason;
+    if (reason instanceof Error) {
+      controller.abort(reason);
+      return;
+    }
+    controller.abort(new Error("数据库恢复已取消"));
+  };
+  if (parent?.aborted) {
+    abortFromParent();
+  } else if (parent) {
+    parent.addEventListener("abort", abortFromParent, { once: true });
+  }
+  if (!controller.signal.aborted && timeoutMs !== undefined) {
+    timer = setTimeout(() => {
+      controller.abort(new Error("数据库恢复超时"));
+    }, Math.max(0, timeoutMs));
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      parent?.removeEventListener("abort", abortFromParent);
+    },
+  };
+}
+
 export type RestoreJournalState = "PREPARING" | "DB_RESTORED" | "UPLOAD_COMMITTED" | "COMPLETED" | "CRITICAL";
 
 export type RestoreJournal = {
@@ -359,7 +392,13 @@ export async function openBackupArchive(opts: OpenBackupArchiveOptions): Promise
     if (await isBackupEnvelope(sourcePath)) {
       const envelopeTempDir = await ensureTempDir();
       const payloadPath = path.join(envelopeTempDir, "envelope_payload.backup");
-      const envelopeVerification = await verifyBackupEnvelope(sourcePath, { extractToPath: payloadPath });
+      const operationSignal = createRestoreOperationSignal(opts.signal, opts.timeoutMs);
+      let envelopeVerification: BackupEnvelopeVerification;
+      try {
+        envelopeVerification = await verifyBackupEnvelope(sourcePath, { extractToPath: payloadPath, signal: operationSignal.signal });
+      } finally {
+        operationSignal.cleanup();
+      }
       if (!envelopeVerification.valid || !envelopeVerification.info) {
         throw new Error(`备份外层签名校验失败（${envelopeVerification.reason || "签名不匹配"}）`);
       }
@@ -1360,6 +1399,7 @@ export async function restoreDatabaseFromBackup(opts: {
   currentSigningInstanceId?: string;
   currentSigningKeyId?: string;
   acceptInstanceMismatchRisk?: boolean;
+  acceptUnknownSignerRisk?: boolean;
   beforeRestore?: (manifest: BackupManifest) => Promise<void>;
   logger: ILogger;
   signal?: AbortSignal;
@@ -1394,10 +1434,17 @@ export async function restoreDatabaseFromBackup(opts: {
     let sourceFilePath = opts.filePath;
     let sourceEncryption: BackupEncryption | undefined;
     let envelopeVerification: BackupEnvelopeVerification | undefined;
+    const acceptUnknownSignerRisk = opts.acceptUnknownSignerRisk === true;
+    let envelopeUnknownSignerAccepted = false;
     const envelopeFormat = await isBackupEnvelope(opts.filePath);
     if (envelopeFormat) {
       const payloadPath = path.join(tempDir, "envelope_payload.backup");
-      envelopeVerification = await verifyBackupEnvelope(opts.filePath, { extractToPath: payloadPath });
+      const operationSignal = createRestoreOperationSignal(opts.signal, remainingTimeoutMs());
+      try {
+        envelopeVerification = await verifyBackupEnvelope(opts.filePath, { extractToPath: payloadPath, signal: operationSignal.signal });
+      } finally {
+        operationSignal.cleanup();
+      }
       if (!envelopeVerification.valid || !envelopeVerification.info) {
         throw new Error(`备份外层签名校验失败（${envelopeVerification.reason || "签名不匹配"}），内容可能已被篡改，禁止恢复`);
       }
@@ -1413,13 +1460,17 @@ export async function restoreDatabaseFromBackup(opts: {
           }
         });
       if (!signerTrusted) {
-        throw new Error(`备份外层签名公钥不受信任（指纹: ${envelopeInfo.keyId}），请先在系统设置->备份与恢复->签名公钥管理中导入源实例的签名公钥`);
+        if (!acceptUnknownSignerRisk) {
+          throw new Error(`备份外层签名公钥不受信任（指纹: ${envelopeInfo.keyId}），请先在系统设置->备份与恢复->签名公钥管理中导入源实例的签名公钥，或在明确确认未知来源风险后重试`);
+        }
+        envelopeUnknownSignerAccepted = true;
       }
       const envelopeInstanceCheck = checkBackupInstanceIdentity({
         current: opts.currentSigningInstanceId && opts.currentSigningKeyId ? { instanceId: opts.currentSigningInstanceId, keyId: opts.currentSigningKeyId } : null,
         signature: { instance_id: envelopeInfo.instanceId, key_id: envelopeInfo.keyId },
       });
-      if (envelopeInstanceCheck.requiresConfirmation && opts.acceptInstanceMismatchRisk !== true) {
+      const envelopeInstanceConfirmed = opts.acceptInstanceMismatchRisk === true || envelopeUnknownSignerAccepted;
+      if (envelopeInstanceCheck.requiresConfirmation && !envelopeInstanceConfirmed) {
         const statusLabel: Record<string, string> = {
           different: "备份来自其他实例",
           key_changed: "同实例但签名密钥已变化",
@@ -1445,15 +1496,33 @@ export async function restoreDatabaseFromBackup(opts: {
       timeoutMs: remainingTimeoutMs(),
     });
     const signature = verifyBackupManifestSignature(opened.manifest, opts.trustedSigningPublicKeys || []);
+    if (envelopeVerification?.info) {
+      const envelopeInfo = envelopeVerification.info;
+      const manifestSignature = opened.manifest.signature;
+      if (!manifestSignature) {
+        throw new Error("备份外层签名存在但内部Manifest缺少签名，禁止恢复");
+      }
+      if (manifestSignature.key_id !== envelopeInfo.keyId || manifestSignature.instance_id !== envelopeInfo.instanceId) {
+        throw new Error("备份外层签名与内部Manifest签名的来源身份不一致，禁止恢复");
+      }
+    }
     if (signature.status === "invalid") {
       throw new Error(`备份数字签名校验失败（${signature.reason || "签名不匹配"}），内容可能已被篡改，禁止恢复`);
     }
+    let manifestUnknownSignerAccepted = false;
     if (signature.status === "untrusted") {
-      throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先在系统设置->备份与恢复->签名公钥管理中导入源实例的签名公钥`);
+      if (!acceptUnknownSignerRisk) {
+        throw new Error(`备份签名公钥不受信任（${signature.reason || signature.keyId || ""}），请先在系统设置->备份与恢复->签名公钥管理中导入源实例的签名公钥，或在明确确认未知来源风险后重试`);
+      }
+      if (signature.signatureValid !== true) {
+        throw new Error("备份清单数字签名无法完成密码学验证，即使确认未知来源风险也不允许恢复");
+      }
+      manifestUnknownSignerAccepted = true;
     }
     if (signature.status === "unsigned") {
       throw new Error("备份缺少数字签名，无法验证备份来源，禁止恢复");
     }
+    const unknownSignerAccepted = envelopeUnknownSignerAccepted || manifestUnknownSignerAccepted;
     const instanceCheck = checkBackupInstanceIdentity({
       current:
         opts.currentSigningInstanceId && opts.currentSigningKeyId
@@ -1461,7 +1530,8 @@ export async function restoreDatabaseFromBackup(opts: {
           : null,
       signature: opened.manifest.signature,
     });
-    if (instanceCheck.requiresConfirmation && opts.acceptInstanceMismatchRisk !== true) {
+    const instanceConfirmed = opts.acceptInstanceMismatchRisk === true || unknownSignerAccepted;
+    if (instanceCheck.requiresConfirmation && !instanceConfirmed) {
       const statusLabel: Record<string, string> = {
         different: "备份来自其他实例",
         key_changed: "同实例但签名密钥已变化",

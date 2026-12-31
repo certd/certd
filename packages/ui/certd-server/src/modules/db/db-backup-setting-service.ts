@@ -106,6 +106,7 @@ export type DbBackupRestoreRequest = {
   pgDumpPath?: string;
   overwriteUploads?: boolean;
   acceptInstanceMismatchRisk?: boolean;
+  acceptUnknownSignerRisk?: boolean;
 };
 
 export type DbBackupPreviewResult = {
@@ -664,6 +665,14 @@ export class DbBackupSettingService {
       const trustedSigningPublicKeys = await this.signingService.getTrustedPublicKeys();
       const internalSigningKey = await this.signingService.loadExistingSigningKey();
       const signature = verifyBackupManifestSignature(manifest, trustedSigningPublicKeys);
+      const envelopeInfo = verified.verification.info;
+      const manifestSignature = manifest.signature;
+      if (!manifestSignature) {
+        throw new Error("备份外层签名存在但内部Manifest缺少签名，禁止恢复");
+      }
+      if (manifestSignature.key_id !== envelopeInfo.keyId || manifestSignature.instance_id !== envelopeInfo.instanceId) {
+        throw new Error("备份外层签名与内部Manifest签名的来源身份不一致，禁止恢复");
+      }
       const instanceCheck = checkBackupInstanceIdentity({
         current: internalSigningKey ? { instanceId: internalSigningKey.instanceId, keyId: internalSigningKey.keyId } : null,
         signature: manifest.signature,
@@ -776,6 +785,7 @@ export class DbBackupSettingService {
         currentSigningInstanceId: existingSigningKey?.instanceId,
         currentSigningKeyId: existingSigningKey?.keyId,
         acceptInstanceMismatchRisk: req.acceptInstanceMismatchRisk === true,
+        acceptUnknownSignerRisk: req.acceptUnknownSignerRisk === true,
         beforeRestore: async () => {
           const signingKey = await this.signingService.ensureSigningKey();
           preRestoreSigningKey = signingKey;

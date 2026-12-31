@@ -3,9 +3,21 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { BACKUP_ENVELOPE_FOOTER_MAGIC, BACKUP_ENVELOPE_MAGIC, createBackupEnvelope, inspectBackupEnvelope, isBackupEnvelope, verifyBackupEnvelope } from "./envelope.js";
-import { decodeCborDeterministic, encodeCborDeterministic } from "./envelope-cbor.js";
-import { buildPublicKeyUnprotectedHeader, parseCoseSign1 } from "./envelope-cose.js";
+import {
+  BACKUP_ENVELOPE_FOOTER_MAGIC,
+  BACKUP_ENVELOPE_MAGIC,
+  buildPublicKeyUnprotectedHeader,
+  createBackupEnvelope,
+  decodeCborDeterministic,
+  encodeCborDeterministic,
+  inspectBackupEnvelope,
+  isBackupEnvelope,
+  parseCoseSign1,
+  streamFileRange,
+  verifyBackupEnvelope,
+  verifyCoseSign1,
+} from "./envelope.js";
+import { restoreDatabaseFromBackup } from "./restore.js";
 import { createBackupSigningKey } from "./signing.js";
 
 async function withTempDir(callback: (dir: string) => Promise<void>) {
@@ -45,6 +57,51 @@ async function rewriteCose(filePath: string, mutate: (coseBytes: Buffer) => Buff
   const nextLength = Buffer.alloc(4);
   nextLength.writeUInt32BE(nextCose.length, 0);
   await fs.promises.writeFile(filePath, Buffer.concat([data.subarray(0, payloadEnd), nextLength, nextCose, BACKUP_ENVELOPE_FOOTER_MAGIC]));
+}
+
+function manualCborHead(major: number, value: number): Buffer {
+  const base = major << 5;
+  if (value < 24) {
+    return Buffer.from([base | value]);
+  }
+  if (value <= 0xff) {
+    return Buffer.from([base | 24, value]);
+  }
+  if (value <= 0xffff) {
+    const buffer = Buffer.alloc(3);
+    buffer[0] = base | 25;
+    buffer.writeUInt16BE(value, 1);
+    return buffer;
+  }
+  const buffer = Buffer.alloc(5);
+  buffer[0] = base | 26;
+  buffer.writeUInt32BE(value, 1);
+  return buffer;
+}
+
+function manualCborInt(value: number): Buffer {
+  if (value >= 0) {
+    return manualCborHead(0, value);
+  }
+  return manualCborHead(1, -1 - value);
+}
+
+function manualCborBytes(value: Buffer): Buffer {
+  return Buffer.concat([manualCborHead(2, value.length), value]);
+}
+
+function manualCborText(value: string): Buffer {
+  const bytes = Buffer.from(value, "utf8");
+  return Buffer.concat([manualCborHead(3, bytes.length), bytes]);
+}
+
+function manualCborArray(items: Buffer[]): Buffer {
+  return Buffer.concat([manualCborHead(4, items.length), ...items]);
+}
+
+function manualCborMap(entries: Array<[Buffer, Buffer]>): Buffer {
+  const sorted = [...entries].sort((left, right) => Buffer.compare(left[0], right[0]));
+  return Buffer.concat([manualCborHead(5, sorted.length), ...sorted.flatMap(([key, value]) => [key, value])]);
 }
 
 describe("备份 Envelope 确定性 CBOR 与 COSE", () => {
@@ -203,6 +260,256 @@ describe("备份 Envelope 确定性 CBOR 与 COSE", () => {
           }),
         /超过限制/
       );
+    });
+  });
+
+  it("取消信号中止流式读取与 Envelope 校验，并清理临时提取文件", async () => {
+    await withTempDir(async tempDir => {
+      const { outputPath } = await createTestEnvelope(tempDir, crypto.randomBytes(150 * 1024));
+      const abortedController = new AbortController();
+      abortedController.abort(new Error("用户取消校验"));
+      const preAbortedPath = path.join(tempDir, "pre-aborted.payload");
+      const preAborted = await verifyBackupEnvelope(outputPath, { extractToPath: preAbortedPath, signal: abortedController.signal });
+      assert.equal(preAborted.valid, false);
+      assert.match(preAborted.reason || "", /用户取消校验/);
+      assert.equal(fs.existsSync(preAbortedPath), false);
+
+      const rangePath = path.join(tempDir, "range.bin");
+      await fs.promises.writeFile(rangePath, crypto.randomBytes(256 * 1024));
+      const rangeController = new AbortController();
+      let chunkCount = 0;
+      await assert.rejects(
+        () =>
+          streamFileRange(
+            rangePath,
+            0,
+            256 * 1024,
+            async () => {
+              chunkCount += 1;
+              rangeController.abort(new Error("流式读取已取消"));
+            },
+            rangeController.signal
+          ),
+        /流式读取已取消/
+      );
+      assert.equal(chunkCount, 1);
+
+      const extractPath = path.join(tempDir, "cancel-during-verify.payload");
+      const controller = new AbortController();
+      const originalOpen = fs.promises.open;
+      let abortedDuringWrite = false;
+      (fs.promises as any).open = async (target: any, ...args: any[]) => {
+        const handle = await originalOpen(target, ...args);
+        if (path.resolve(String(target)) !== path.resolve(extractPath)) {
+          return handle;
+        }
+        return new Proxy(handle, {
+          get(obj: any, prop: any) {
+            if (prop === "write") {
+              return async (...writeArgs: any[]) => {
+                const result = await obj.write(...writeArgs);
+                if (!abortedDuringWrite) {
+                  abortedDuringWrite = true;
+                  controller.abort(new Error("校验过程中取消"));
+                }
+                return result;
+              };
+            }
+            const value = obj[prop];
+            return typeof value === "function" ? value.bind(obj) : value;
+          },
+        });
+      };
+      try {
+        const result = await verifyBackupEnvelope(outputPath, { extractToPath: extractPath, signal: controller.signal });
+        assert.equal(result.valid, false);
+        assert.match(result.reason || "", /校验过程中取消/);
+        assert.equal(abortedDuringWrite, true);
+        assert.equal(fs.existsSync(extractPath), false);
+      } finally {
+        (fs.promises as any).open = originalOpen;
+      }
+    });
+  });
+
+  it("解析与验签之间文件被并发修改时拒绝并清理临时提取文件", async () => {
+    await withTempDir(async tempDir => {
+      const { outputPath } = await createTestEnvelope(tempDir, crypto.randomBytes(128 * 1024));
+      const extractPath = path.join(tempDir, "concurrent.payload");
+      const originalOpen = fs.promises.open;
+      let targetOpenCount = 0;
+      let modifying = false;
+      (fs.promises as any).open = async (target: any, ...args: any[]) => {
+        if (path.resolve(String(target)) === path.resolve(outputPath) && !modifying) {
+          targetOpenCount += 1;
+          if (targetOpenCount === 2) {
+            modifying = true;
+            try {
+              const current = await fs.promises.readFile(outputPath);
+              await fs.promises.writeFile(outputPath, Buffer.concat([current, Buffer.from([0])]));
+            } finally {
+              modifying = false;
+            }
+          }
+        }
+        return await originalOpen(target, ...args);
+      };
+      try {
+        const result = await verifyBackupEnvelope(outputPath, { extractToPath: extractPath });
+        assert.equal(result.valid, false);
+        assert.match(result.reason || "", /修改/);
+        assert.equal(fs.existsSync(extractPath), false);
+      } finally {
+        (fs.promises as any).open = originalOpen;
+      }
+    });
+  });
+
+  it("与独立手工构造的 COSE 实现双向交叉验证", async () => {
+    await withTempDir(async tempDir => {
+      const signingKey = createBackupSigningKey();
+      const payload = Buffer.from("independent-cose-payload", "utf8");
+      const payloadPath = path.join(tempDir, "payload.bin");
+      await fs.promises.writeFile(payloadPath, payload);
+      const instanceId = "inst-0123456789abcdef";
+      const createdAt = "2026-12-31T00:00:00.000Z";
+      const kid = crypto
+        .createHash("sha256")
+        .update(crypto.createPublicKey(signingKey.publicKeyPem).export({ type: "spki", format: "der" }))
+        .digest();
+      const labels = ["certd.format_version", "certd.instance_id", "certd.encryption_mode", "certd.payload_length", "certd.created_at"];
+      const protectedBytes = manualCborMap([
+        [manualCborInt(1), manualCborInt(-37)],
+        [manualCborInt(2), manualCborArray(labels.map(label => manualCborText(label)))],
+        [manualCborInt(3), manualCborText("application/vnd.certd.backup-envelope")],
+        [manualCborInt(4), manualCborBytes(kid)],
+        [manualCborText("certd.format_version"), manualCborInt(1)],
+        [manualCborText("certd.instance_id"), manualCborText(instanceId)],
+        [manualCborText("certd.encryption_mode"), manualCborText("none")],
+        [manualCborText("certd.payload_length"), manualCborInt(payload.length)],
+        [manualCborText("certd.created_at"), manualCborText(createdAt)],
+      ]);
+      const jwk = crypto.createPublicKey(signingKey.publicKeyPem).export({ format: "jwk" }) as { n: string; e: string };
+      const unprotectedBytes = manualCborMap([
+        [
+          manualCborText("certd.public_key"),
+          manualCborMap([
+            [manualCborInt(1), manualCborInt(3)],
+            [manualCborInt(-1), manualCborBytes(Buffer.from(jwk.n, "base64url"))],
+            [manualCborInt(-2), manualCborBytes(Buffer.from(jwk.e, "base64url"))],
+          ]),
+        ],
+      ]);
+      const envelopeHeader = Buffer.concat([Buffer.from("CDBKENV1", "ascii"), Buffer.from([0, 1]), Buffer.alloc(8)]);
+      envelopeHeader.writeBigUInt64BE(BigInt(payload.length), 10);
+      const externalAad = Buffer.concat([Buffer.from("CERTD-BACKUP-ENVELOPE-V1", "ascii"), envelopeHeader]);
+      const sigStructure = manualCborArray([manualCborText("Signature1"), manualCborBytes(protectedBytes), manualCborBytes(externalAad), manualCborBytes(payload)]);
+      const signature = crypto.sign("sha256", sigStructure, {
+        key: signingKey.privateKeyPem,
+        padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+        saltLength: 32,
+      });
+      const independentCose = manualCborArray([manualCborBytes(protectedBytes), unprotectedBytes, Buffer.from([0xf6]), manualCborBytes(signature)]);
+      const parsed = await verifyCoseSign1({ coseBytes: independentCose, payloadPath, externalAad });
+      assert.equal(parsed.keyId, signingKey.keyId);
+      assert.equal(parsed.metadata.instanceId, instanceId);
+      assert.equal(parsed.metadata.payloadLength, payload.length);
+      assert.equal(parsed.metadata.encryptionMode, "none");
+      assert.equal(parsed.protectedBytes.equals(protectedBytes), true);
+
+      const envelopePath = path.join(tempDir, "reverse.zip.cdbk");
+      await createBackupEnvelope({ inputPath: payloadPath, outputPath: envelopePath, signingKey, encryptionMode: "none", instanceId, createdAt });
+      const fileBytes = await fs.promises.readFile(envelopePath);
+      const fileHeader = fileBytes.subarray(0, 18);
+      const filePayloadLength = Number(fileHeader.readBigUInt64BE(10));
+      const filePayload = fileBytes.subarray(18, 18 + filePayloadLength);
+      const fileCoseLength = fileBytes.readUInt32BE(18 + filePayloadLength);
+      const fileCose = fileBytes.subarray(18 + filePayloadLength + 4, 18 + filePayloadLength + 4 + fileCoseLength);
+      const ourCose = parseCoseSign1(fileCose);
+      const reverseSigStructure = manualCborArray([
+        manualCborText("Signature1"),
+        manualCborBytes(ourCose.protectedBytes),
+        manualCborBytes(Buffer.concat([Buffer.from("CERTD-BACKUP-ENVELOPE-V1", "ascii"), fileHeader])),
+        manualCborBytes(filePayload),
+      ]);
+      const reverseValid = crypto.verify(
+        "sha256",
+        reverseSigStructure,
+        {
+          key: crypto.createPublicKey(ourCose.publicKeyPem),
+          padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: 32,
+        },
+        ourCose.signature
+      );
+      assert.equal(reverseValid, true);
+    });
+  });
+
+  it("恢复超时或外部取消会中止外层 Envelope 扫描并清理临时目录", async () => {
+    await withTempDir(async tempDir => {
+      const { outputPath } = await createTestEnvelope(tempDir, crypto.randomBytes(128 * 1024));
+      const logger = { info() {}, warn() {}, error() {} } as any;
+      const originalOpen = fs.promises.open;
+      let delayedRead = false;
+      (fs.promises as any).open = async (target: any, ...args: any[]) => {
+        const handle = await originalOpen(target, ...args);
+        if (path.resolve(String(target)) !== path.resolve(outputPath)) {
+          return handle;
+        }
+        return new Proxy(handle, {
+          get(obj: any, prop: any) {
+            if (prop === "read") {
+              return async (...readArgs: any[]) => {
+                if (!delayedRead && readArgs[3] === 18) {
+                  delayedRead = true;
+                  await new Promise(resolve => setTimeout(resolve, 120));
+                }
+                return await obj.read(...readArgs);
+              };
+            }
+            const value = obj[prop];
+            return typeof value === "function" ? value.bind(obj) : value;
+          },
+        });
+      };
+      const beforeTemp = new Set((await fs.promises.readdir(os.tmpdir())).filter(name => name.startsWith("certd_db_restore_")));
+      try {
+        await assert.rejects(
+          () =>
+            restoreDatabaseFromBackup({
+              filePath: outputPath,
+              config: { type: "sqlite", database: path.join(tempDir, "timeout.sqlite") } as any,
+              timeoutMs: 25,
+              logger,
+            }),
+          /数据库恢复超时/
+        );
+        assert.equal(delayedRead, true);
+
+        delayedRead = false;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error("测试取消恢复")), 25);
+        try {
+          await assert.rejects(
+            () =>
+              restoreDatabaseFromBackup({
+                filePath: outputPath,
+                config: { type: "sqlite", database: path.join(tempDir, "cancel.sqlite") } as any,
+                timeoutMs: 5000,
+                signal: controller.signal,
+                logger,
+              }),
+            /测试取消恢复/
+          );
+        } finally {
+          clearTimeout(timer);
+        }
+      } finally {
+        (fs.promises as any).open = originalOpen;
+      }
+      const afterTemp = (await fs.promises.readdir(os.tmpdir())).filter(name => name.startsWith("certd_db_restore_") && !beforeTemp.has(name));
+      assert.deepEqual(afterTemp, []);
     });
   });
 });

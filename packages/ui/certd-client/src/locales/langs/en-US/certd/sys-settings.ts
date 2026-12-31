@@ -403,6 +403,7 @@ export default {
     signatureInvalidTitle: "Backup Signature Verification Failed",
     signatureUnsignedTitle: "Backup Is Not Signed",
     outerSignatureVerified: "Outer signature verified and payload integrity confirmed",
+    outerSignatureUnknownSourceTitle: "Outer signature valid, but backup source is unknown",
     outerSignatureVerifiedDesc: "Source: {source}; instance ID: {instanceId}; key fingerprint: {keyId}",
     legacyBackupNoOuterSignature: "Legacy backup format has no outer signature verification",
     untrustedKeyTitle: "Backup Signing Public Key Is Not Trusted",
@@ -476,16 +477,22 @@ export default {
     restoreStepUpTitle: "Verify Database Restore",
     restoreStepUpDesc: "Complete 2FA or Passkey verification before restoring the database.",
     restoreStepUpMismatchDesc: "The backup instance identity differs from this instance, and system settings or signing keys may be overwritten after restore. Confirm the risk and complete 2FA or Passkey verification.",
+    restoreStepUpUnknownSignerDesc:
+      "The backup source is unknown and its signing public key is not trusted by this instance. System settings or signing keys may be overwritten after restore. Confirm the risk and complete 2FA or Passkey verification.",
     preRestoreBackupTip: "The current database and uploaded files are automatically backed up before restore with the pre-restore backup source; if restore fails, that backup is used to roll back automatically.",
     confirmRestore: "Confirm Restore",
     uploadRestoreTitle: "Uploaded Files Restore Mode",
     overwriteUploads: "Overwrite Current Upload Directory",
     uploadRestoreHelper: "Off: uploaded files are extracted to data/upload-yyyymmdd for manual copying without overwriting data/upload; On: directly overwrite same-name files under data/upload.",
     acceptInstanceMismatchRisk: "I understand the backup instance identity differs from this instance and accept the restore risk",
+    acceptUnknownSignerRisk: "I understand the backup source is unknown (untrusted signing public key) and accept the restore risk",
     previewEmpty: "No backup information to preview",
     retryPreview: "Preview Again",
-    untrustedKeyImportHelper: "Copy the embedded signing public key above, import it as a trusted public key in Signing Public Keys, then preview again.",
-    untrustedKeyDesc: "The backup signing public key does not belong to this instance and is not trusted. Import the source instance signing public key in Signing Public Keys before restoring.",
+    untrustedKeyImportHelper:
+      "Copy the embedded signing public key above and import it as a trusted public key in Signing Public Keys, then preview again; or check Unknown Source Risk Acknowledgement below for a one-time restore.",
+    untrustedKeyDesc:
+      "The backup signing public key does not belong to this instance and is not trusted. Import the source instance signing public key in Signing Public Keys, or check the unknown source risk acknowledgement to restore once.",
+    untrustedSignatureUnverifiable: "The backup manifest signature cannot be cryptographically verified, so it cannot be restored even with unknown source risk acknowledged.",
     instanceCheckDifferentTitle: "Backup Is from Another Instance",
     instanceCheckDifferentDesc:
       "The backup instance identity differs from this instance. After restore, the original system encryption key and signing key may be overwritten by the source database, and restoring the pre-restore backup may require original key material. Continue only if you accept the risk.",
