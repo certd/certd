@@ -140,6 +140,8 @@ export async function loginByPasskey(form: { credential: any; challenge: string 
     url: "/loginByPasskey",
     method: "post",
     data: form,
+    // Passkey 验证失败返回 401，保留登录页的公开设置和其他登录入口。
+    skipLogoutOnUnauthorized: true,
   });
 }
 

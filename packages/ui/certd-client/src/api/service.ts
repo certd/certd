@@ -117,7 +117,8 @@ function createService() {
       }
       error.message += `（ 请求接口：${error.response?.config?.url}）`;
       errorLog(error, error?.response?.config?.showErrorNotify);
-      if (status === 401) {
+      const skipLogoutOnUnauthorized = get(error, "config.skipLogoutOnUnauthorized") === true;
+      if (status === 401 && !skipLogoutOnUnauthorized) {
         const userStore = useUserStore();
         userStore.logout(true, true);
       }

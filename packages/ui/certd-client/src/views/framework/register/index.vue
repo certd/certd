@@ -90,7 +90,7 @@
         </a-tab-pane>
       </a-tabs>
 
-      <a-form-item v-if="registerType !== 'mobile'" has-feedback name="inviteCode" :label="t('certd.auth.register.inviteCode')">
+      <a-form-item v-if="settingsStore.isComm && registerType !== 'mobile'" has-feedback name="inviteCode" :label="t('certd.auth.register.inviteCode')">
         <a-input v-model:value="formState.inviteCode" :placeholder="t('certd.auth.register.inviteCodeOptional')" size="large" autocomplete="off">
           <template #prefix>
             <fs-icon icon="ion:gift-outline"></fs-icon>
