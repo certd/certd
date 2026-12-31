@@ -65,6 +65,11 @@ export abstract class BaseController {
     if (!isEnterprise()) {
       return undefined;
     }
+    const openKeyProjectId = this.ctx.openKey?.projectId;
+    if (typeof openKeyProjectId === "number") {
+      await this.checkProjectPermission(this.getUserId(), openKeyProjectId, permission);
+      return openKeyProjectId;
+    }
     let projectIdStr = this.ctx.headers["project-id"] as string;
     if (!projectIdStr) {
       projectIdStr = this.ctx.request.query["projectId"] as string;

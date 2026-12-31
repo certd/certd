@@ -1,5 +1,6 @@
 import { BaseService, Constants, SysSettingsService } from "@certd/lib-server";
 import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
+import type { IMidwayKoaContext } from "@midwayjs/koa";
 import { InjectEntityModel } from "@midwayjs/typeorm";
 import { Repository } from "typeorm";
 import { ProjectEntity, ProjectMemberItem } from "../entity/project.js";
@@ -10,6 +11,9 @@ const ENTERPRISE_USER_ID = Constants.enterpriseUserId; //企业模式下 企业u
 @Provide()
 @Scope(ScopeEnum.Request, { allowDowngrade: true })
 export class ProjectService extends BaseService<ProjectEntity> {
+  @Inject()
+  ctx?: IMidwayKoaContext;
+
   @InjectEntityModel(ProjectEntity)
   repository: Repository<ProjectEntity>;
 
@@ -170,6 +174,10 @@ export class ProjectService extends BaseService<ProjectEntity> {
     }
 
     if (userId === ENTERPRISE_USER_ID) {
+      // 项目也可能从目标记录或目标资源中取得，必须检查实际鉴权的项目。
+      if (this.ctx?.openKey && this.ctx.openKey.projectId !== projectId) {
+        throw new Error("密钥无权访问该项目");
+      }
       return true;
     }
 

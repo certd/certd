@@ -84,7 +84,10 @@ export class AuthorityMiddleware implements IWebMiddleware {
         }
         //找找openKey
         const openKey = await this.doOpenHandler(ctx);
-        if (!openKey) {
+        if (openKey === undefined) {
+          return;
+        }
+        if (openKey === null) {
           return this.notAuth(ctx);
         }
         if (permission === Constants.per.open) {
@@ -198,9 +201,30 @@ export class AuthorityMiddleware implements IWebMiddleware {
     const openKeyRes = await this.openKeyService.verifyOpenKey(openKey);
     let roles = [];
     if (isEnterprise()) {
-      if (!openKeyRes.projectId || openKeyRes.projectId <= 0) {
-        throw new Error("projectId不能为空");
+      const projectId = openKeyRes.projectId;
+      if (projectId == null || !Number.isSafeInteger(projectId) || projectId <= 0) {
+        throw new Error("密钥未绑定有效项目");
       }
+      const body = ctx.request?.body as { projectId?: unknown } | undefined;
+      const requestedProjectIds: unknown[] = [
+        ctx.headers["project-id"],
+        ctx.request?.query?.projectId,
+        body?.projectId,
+      ];
+      for (const value of requestedProjectIds) {
+        if (value === undefined) {
+          continue;
+        }
+        if (typeof value === "string" && /^[0-9]+$/.test(value) && Number(value) === projectId) {
+          continue;
+        }
+        if (value === projectId) {
+          continue;
+        }
+        this.notScoped(ctx);
+        return undefined;
+      }
+      ctx.projectId = projectId;
       roles = [3];
     } else {
       if (openKeyRes.projectId != null) {
