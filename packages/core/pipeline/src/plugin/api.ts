@@ -1,11 +1,10 @@
-import { domainUtils, HttpClient, HttpRequestConfig, ILogger, logger, utils } from "@certd/basic";
+import { domainUtils, HttpClient, HttpRequestConfig, ILogger, utils } from "@certd/basic";
 import dayjs from "dayjs";
 import { cloneDeep, upperFirst } from "lodash-es";
 import { accessRegistry, IAccessService } from "../access/index.js";
 import { PageSearch } from "../context/index.js";
-import { FileStore } from "../core/file-store.js";
 import { CancelError, IContext, RunHistory, RunnableCollection } from "../core/index.js";
-import { FileItem, FormItemProps, Pipeline, ResultType, Runnable, Step } from "../dt/index.js";
+import { FormItemProps, Pipeline, ResultType, Runnable, Step } from "../dt/index.js";
 import { INotificationService } from "../notification/index.js";
 import { Registrable } from "../registry/index.js";
 import { IPluginConfigService } from "../service/config.js";
@@ -85,7 +84,6 @@ export type ITaskPlugin = {
 
 export type TaskResult = {
   clearLastStatus?: boolean;
-  files?: FileItem[];
   pipelineVars: Record<string, any>;
   pipelinePrivateVars?: Record<string, any>;
 };
@@ -142,8 +140,6 @@ export type TaskInstanceContext = {
   http: HttpClient;
   //下载文件方法
   download: (config: HttpRequestConfig, savePath: string) => Promise<void>;
-  //文件存储
-  fileStore: FileStore;
   //上一次执行结果状态
   lastStatus?: Runnable;
   //用户取消信号
@@ -163,7 +159,7 @@ export type TaskInstanceContext = {
 };
 
 export abstract class AbstractTaskPlugin implements ITaskPlugin {
-  _result: TaskResult = { clearLastStatus: false, files: [], pipelineVars: {}, pipelinePrivateVars: {} };
+  _result: TaskResult = { clearLastStatus: false, pipelineVars: {}, pipelinePrivateVars: {} };
   ctx!: TaskInstanceContext;
   logger!: ILogger;
   http!: HttpClient;
@@ -190,10 +186,6 @@ export abstract class AbstractTaskPlugin implements ITaskPlugin {
 
   clearLastStatus() {
     this._result.clearLastStatus = true;
-  }
-
-  getFiles() {
-    return this._result.files;
   }
 
   checkSignal() {
@@ -270,26 +262,6 @@ export abstract class AbstractTaskPlugin implements ITaskPlugin {
       // @ts-ignore
       this.logger.addSecret(value);
     }
-  }
-
-  randomFileId() {
-    return Math.random().toString(36).substring(2, 9);
-  }
-  saveFile(filename: string, file: Buffer) {
-    const filePath = this.ctx.fileStore.writeFile(filename, file);
-    logger.info(`saveFile:${filePath}`);
-    this._result.files?.push({
-      id: this.randomFileId(),
-      filename,
-      path: filePath,
-    });
-  }
-
-  extendsFiles() {
-    if (this._result.files == null) {
-      this._result.files = [];
-    }
-    this._result.files.push(...(this.ctx.lastStatus?.status?.files || []));
   }
 
   async onInstance(): Promise<void> {

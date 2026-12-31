@@ -62,11 +62,6 @@ export type Trigger = {
   type: string;
 };
 
-export type FileItem = {
-  id: string;
-  filename: string;
-  path: string;
-};
 export type Runnable = {
   id: any;
   title: string;
@@ -170,7 +165,6 @@ export type HistoryResultGroup = {
 export type HistoryResult = {
   inputHash?: string;
   output: any;
-  files?: FileItem[];
   /**
    * 任务状态
    */

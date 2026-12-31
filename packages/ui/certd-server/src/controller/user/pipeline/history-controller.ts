@@ -1,11 +1,7 @@
-import { logger } from "@certd/basic";
 import { CommonException, Constants, CrudController, PermissionException, SysSettingsService } from "@certd/lib-server";
-import { ALL, Body, Controller, Get, Inject, Post, Provide, Query } from "@midwayjs/core";
+import { ALL, Body, Controller, Inject, Post, Provide, Query } from "@midwayjs/core";
 import { ApiTags } from "@midwayjs/swagger";
-import * as fs from "fs";
 import { In } from "typeorm";
-import { UserGrantSetting } from "../../../modules/mine/service/models.js";
-import { UserSettingsService } from "../../../modules/mine/service/user-settings-service.js";
 import { HistoryLogService } from "../../../modules/pipeline/service/history-log-service.js";
 import { HistoryService } from "../../../modules/pipeline/service/history-service.js";
 import { PipelineService } from "../../../modules/pipeline/service/pipeline-service.js";
@@ -31,8 +27,6 @@ export class HistoryController extends CrudController<HistoryService> {
   @Inject()
   sysSettingsService: SysSettingsService;
 
-  @Inject()
-  userSettingsService: UserSettingsService;
 
   getService(): HistoryService {
     return this.service;
@@ -181,65 +175,4 @@ export class HistoryController extends CrudController<HistoryService> {
     return this.ok(logInfo);
   }
 
-  @Post("/files", { description: Constants.per.authOnly, summary: "查询流水线执行文件" })
-  async files(@Query("pipelineId") pipelineId: number, @Query("historyId") historyId: number) {
-    const files = await this.getFiles(historyId, pipelineId);
-    return this.ok(files);
-  }
-
-  private async getFiles(historyId, pipelineId) {
-    let history = null;
-    if (historyId != null) {
-      // nothing
-      history = await this.service.info(historyId);
-    } else if (pipelineId != null) {
-      history = await this.service.getLastHistory(pipelineId);
-    }
-    if (history == null) {
-      throw new CommonException("流水线还未运行过");
-    }
-    const { projectId } = await this.getProjectUserIdRead();
-    if (projectId) {
-      //enterprise模式
-      if (history.projectId !== projectId) {
-        throw new PermissionException("您没有权限下载该流水线证书，请先加入该项目：" + history.projectId);
-      }
-      //有权限下载
-    } else if (history.userId !== this.getUserId()) {
-      // 如果是管理员，检查用户是否有授权管理员查看
-      const isAdmin = await this.isAdmin();
-      if (!isAdmin) {
-        throw new PermissionException();
-      }
-      // 是否允许管理员查看
-      const setting = await this.userSettingsService.getSetting<UserGrantSetting>(history.userId, null, UserGrantSetting, false);
-      if (setting?.allowAdminViewCerts !== true) {
-        //不允许管理员查看
-        throw new PermissionException("该流水线的用户还未授权管理员下载证书，请先让用户在”设置->授权委托“中打开开关");
-      }
-      //允许管理员查看
-    }
-    return await this.service.getFiles(history);
-  }
-
-  @Get("/download", { description: Constants.per.authOnly, summary: "下载流水线执行文件" })
-  async download(@Query("pipelineId") pipelineId: number, @Query("historyId") historyId: number, @Query("fileId") fileId: string) {
-    // 里面有校验权限逻辑
-    const files = await this.getFiles(historyId, pipelineId);
-    const file = files.find(f => f.id === fileId);
-    if (file == null) {
-      throw new CommonException("file not found");
-    }
-    // koa send file
-    // 下载文件的名称
-    // const filename = file.filename;
-    // 要下载的文件的完整路径
-    const path = file.path;
-    logger.info(`download:${path}`);
-    // 以流的形式下载文件
-    this.ctx.attachment(path);
-    this.ctx.set("Content-Type", "application/octet-stream");
-
-    return fs.createReadStream(path);
-  }
 }

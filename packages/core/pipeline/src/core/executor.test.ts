@@ -90,6 +90,21 @@ function createExecutor(pipeline: Pipeline): Executor {
   return executor;
 }
 
+describe("Executor 初始状态", () => {
+  it("执行前清除停用阶段及其子步骤的配置状态", () => {
+    const pipeline = createPipeline();
+    const status = { output: {}, status: ResultType.success, result: ResultType.success, startTime: 1 };
+    pipeline.stages = [{ id: "stage", title: "停用阶段", disabled: true, status, tasks: [{
+      id: "task", title: "任务", steps: [{ id: "step", title: "步骤", type: "TestSkipOutputPlugin", input: {}, status }],
+    }] }] as any;
+
+    const { pipeline: executingPipeline } = createExecutor(pipeline);
+    assert.equal(executingPipeline.stages[0].status, undefined);
+    assert.equal(executingPipeline.stages[0].tasks[0].steps[0].status, undefined);
+    assert.equal(pipeline.stages[0].tasks[0].steps[0].status, status);
+  });
+});
+
 describe("Executor 后置任务", () => {
   beforeEach(() => {
     TestAfterTaskPlugin.calls = [];

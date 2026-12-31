@@ -69,7 +69,7 @@ export class CertInfoFacade {
           autoApplyTemplateId: req.autoApplyTemplateId,
           autoApplyParams: req.autoApplyParams,
         });
-        await this.triggerApplyPipeline({ pipelineId: pipeline.id });
+        await this.triggerApplyPipeline({ pipelineId: pipeline.id, userId, projectId });
       } else {
         throw new CodeException({
           ...Constants.res.openCertNotFound,
@@ -82,7 +82,7 @@ export class CertInfoFacade {
       if (req.autoApply === true) {
         //如果没有找到有效期内的证书，则自动触发一次申请
         const first = matchedList[0];
-        await this.triggerApplyPipeline({ pipelineId: first.pipelineId });
+        await this.triggerApplyPipeline({ pipelineId: first.pipelineId, userId, projectId });
         return;
       } else {
         throw new CodeException({
@@ -181,7 +181,15 @@ export class CertInfoFacade {
     });
   }
 
-  async triggerApplyPipeline(req: { pipelineId: number }) {
+  async triggerApplyPipeline(req: { pipelineId: number; userId: number; projectId?: number }) {
+    if (!req.pipelineId) {
+      throw new CodeException(Constants.res.openCertNotFound);
+    }
+    // 历史证书可能含有非法关联，读取状态和触发执行前先校验流水线归属。
+    const pipelines = await this.pipelineService.getSimplePipelines([req.pipelineId], req.userId, req.projectId);
+    if (pipelines.length === 0) {
+      throw new CodeException(Constants.res.openCertNotFound);
+    }
     //查询流水线状态
     const pipelineStatus = await this.pipelineService.getStatus(req.pipelineId);
     const status = pipelineStatus?.status;

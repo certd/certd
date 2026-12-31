@@ -77,7 +77,7 @@ export class CertInfoController extends CrudController<CertInfoService> {
 
     const records = res.records;
     const pipelineIds = records.map(r => r.pipelineId);
-    const pipelines = await this.pipelineService.getSimplePipelines(pipelineIds);
+    const pipelines = await this.pipelineService.getSimplePipelines(pipelineIds, userId, projectId);
     const pMap = new Map();
     for (const p of pipelines) {
       pMap.set(p.id, p);

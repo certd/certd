@@ -1,4 +1,4 @@
-import { Config, Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
+import { Inject, Provide, Scope, ScopeEnum } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
 import { In, MoreThan, Repository } from "typeorm";
 import { BaseService, PageReq } from "@certd/lib-server";
@@ -6,7 +6,7 @@ import { HistoryEntity } from "../entity/history.js";
 import { PipelineEntity } from "../entity/pipeline.js";
 import { HistoryDetail } from "../entity/vo/history-detail.js";
 import { HistoryLogService } from "./history-log-service.js";
-import { FileItem, FileStore, Pipeline, ResultType, RunnableCollection } from "@certd/pipeline";
+import { Pipeline, ResultType } from "@certd/pipeline";
 
 import dayjs from "dayjs";
 import { DbAdapter } from "../../db/index.js";
@@ -28,9 +28,6 @@ export class HistoryService extends BaseService<HistoryEntity> {
 
   @Inject()
   dbAdapter: DbAdapter;
-
-  @Config("certd")
-  private certdConfig: any;
 
   //@ts-ignore
   getRepository() {
@@ -175,11 +172,6 @@ export class HistoryService extends BaseService<HistoryEntity> {
     }
     let shouldDeleteCount = count - keepCount;
     const maxDeleteCountBatch = 100;
-    // const fileStore = new FileStore({
-    //   rootDir: this.certdConfig.fileRootDir,
-    //   scope: pipelineId + '',
-    //   parent: '0',
-    // });
     while (shouldDeleteCount > 0) {
       const deleteCountBatch = maxDeleteCountBatch > shouldDeleteCount ? shouldDeleteCount : maxDeleteCountBatch;
       const list = await this.repository.find({
@@ -221,20 +213,6 @@ export class HistoryService extends BaseService<HistoryEntity> {
     });
   }
 
-  async getFiles(history: HistoryEntity) {
-    const status: Pipeline = JSON.parse(history.pipeline);
-    const files: FileItem[] = [];
-    RunnableCollection.each([status], runnable => {
-      if (runnable.runnableType !== "step") {
-        return;
-      }
-      if (runnable.status?.files != null) {
-        files.push(...runnable.status.files);
-      }
-    });
-    return files;
-  }
-
   async deleteByIds(ids: number[], userId: number, projectId: number) {
     if (!ids || ids.length === 0) {
       return;
@@ -268,23 +246,6 @@ export class HistoryService extends BaseService<HistoryEntity> {
       pipelineId: id,
     });
 
-    this.deleteFilesByPipelineId(id);
-  }
-
-  deleteFilesByPipelineId(id: number) {
-    if (id == null) {
-      return;
-    }
-    try {
-      const fileStore = new FileStore({
-        rootDir: this.certdConfig.fileRootDir,
-        scope: id + "",
-        parent: "0",
-      });
-      fileStore.deleteByParent(id + "", "");
-    } catch (e) {
-      logger.error("删除文件失败", e);
-    }
   }
 
   async countPerDay(param: { days: number; userId?: any; projectId?: number }) {

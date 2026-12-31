@@ -8,7 +8,6 @@ import { IAccessService } from "../access/index.js";
 import { RegistryItem } from "../registry/index.js";
 import { Decorator } from "../decorator/index.js";
 import { ICnameProxyService, IEmailService, IPluginConfigService, IServiceGetter, IUrlService } from "../service/index.js";
-import { FileStore } from "./file-store.js";
 import { cloneDeep, forEach, merge } from "lodash-es";
 import { INotificationService, PipelineNotificationTypes } from "../notification/index.js";
 import { pipelineEmitter } from "../service/emit.js";
@@ -30,7 +29,6 @@ export type ExecutorOptions = {
   cnameProxyService: ICnameProxyService;
   pluginConfigService: IPluginConfigService;
   urlService: IUrlService;
-  fileRootDir?: string;
   user: UserInfo;
   baseURL?: string;
   sysInfo?: SysInfo;
@@ -55,6 +53,10 @@ export class Executor {
   constructor(options: ExecutorOptions) {
     this.options = options;
     this.pipeline = cloneDeep(options.pipeline);
+    RunnableCollection.initPipelineRunnableType(this.pipeline);
+    RunnableCollection.each([this.pipeline], runnable => {
+      delete runnable.status;
+    });
     this.onChanged = async (history: RunHistory) => {
       await options.onChanged(history);
     };
@@ -327,7 +329,6 @@ export class Executor {
     forEach(define.output, (item: any, key: any) => {
       step.status!.output[key] = instance[key];
     });
-    step.status!.files = instance.getFiles();
     //更新pipeline vars
     if (Object.keys(instance._result.pipelineVars).length > 0) {
       // 判断 pipelineVars 有值时更新
@@ -418,7 +419,6 @@ export class Executor {
       const lastResult = lastStatus?.status?.status;
       if (lastResult != null && lastResult === ResultType.success && !inputChanged) {
         step.status!.output = lastStatus?.status?.output;
-        step.status!.files = lastStatus?.status?.files;
         return { instance, result: ResultType.skip, skipped: true };
       }
     }
@@ -450,11 +450,6 @@ export class Executor {
       urlService: this.options.urlService,
       pipelineContext: this.pipelineContext,
       userContext: this.contextFactory.getContext("user", this.options.user.id),
-      fileStore: new FileStore({
-        scope: this.pipeline.id,
-        parent: this.runtime.id,
-        rootDir: this.options.fileRootDir,
-      }),
       signal: this.abort.signal,
       utils,
       user: this.options.user,

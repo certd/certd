@@ -1,4 +1,4 @@
-import { Config, Inject, Provide, Scope, ScopeEnum, sleep } from "@midwayjs/core";
+import { Inject, Provide, Scope, ScopeEnum, sleep } from "@midwayjs/core";
 import { InjectEntityModel } from "@midwayjs/typeorm";
 import { And, In, MoreThan, Not, Repository } from "typeorm";
 import {
@@ -110,9 +110,6 @@ export class PipelineService extends BaseService<PipelineEntity> {
 
   @Inject()
   cron: Cron;
-
-  @Config("certd")
-  private certdConfig: any;
 
   @Inject()
   urlService: UrlService;
@@ -667,16 +664,6 @@ export class PipelineService extends BaseService<PipelineEntity> {
         select: { id: true },
       });
       const pipelineIds = pipelines.map(pipeline => pipeline.id);
-      let retainedHistories: HistoryEntity[] = [];
-      if (pipelineIds.length > 0) {
-        retainedHistories = await manager.getRepository(HistoryEntity).find({
-          where: {
-            pipelineId: In(pipelineIds),
-            userId: In(protectedUserIds),
-          },
-          select: { pipelineId: true },
-        });
-      }
       const sites = await siteRepository.find({
         where: { userId: targetUserId },
         select: { userId: true, projectId: true },
@@ -691,18 +678,14 @@ export class PipelineService extends BaseService<PipelineEntity> {
       await manager.getRepository(AccessEntity).delete({ userId: targetUserId });
       await pipelineRepository.delete({ userId: targetUserId });
 
-      return { pipelineIds, sites, retainedHistoryPipelineIds: retainedHistories.map(history => history.pipelineId) };
-    })) as { pipelineIds: number[]; sites: SiteInfoEntity[]; retainedHistoryPipelineIds: number[] };
+      return { pipelineIds, sites };
+    })) as { pipelineIds: number[]; sites: SiteInfoEntity[] };
 
-    const retainedHistoryPipelineIds = new Set(cleanup.retainedHistoryPipelineIds);
     for (const pipelineId of cleanup.pipelineIds) {
       const cronPrefix = `pipeline.${pipelineId}.trigger.`;
       const taskNames = this.cron.queue.filter(task => task.name.startsWith(cronPrefix)).map(task => task.name);
       for (const taskName of taskNames) {
         this.cron.remove(taskName);
-      }
-      if (!retainedHistoryPipelineIds.has(pipelineId)) {
-        this.historyService.deleteFilesByPipelineId(pipelineId);
       }
     }
 
@@ -977,7 +960,6 @@ export class PipelineService extends BaseService<PipelineEntity> {
       emailService: this.emailService,
       urlService: this.urlService,
       notificationService: notificationGetter,
-      fileRootDir: this.certdConfig.fileRootDir,
       sysInfo,
       serviceGetter: taskServiceGetter,
     });

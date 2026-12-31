@@ -14,7 +14,6 @@ describe("PipelineService", () => {
   it("keeps selected users, the caller, enterprise data, and system data during user-data cleanup", async () => {
     const service = new PipelineService();
     const deleteQueries: Array<{ entity: string; where: any }> = [];
-    const cleanedPipelineFiles: number[] = [];
     const cancelledHistoryIds: number[] = [];
     let pipelineUserQuery: any;
     let siteUserQuery: any;
@@ -52,9 +51,6 @@ describe("PipelineService", () => {
         activeHistoryUserQuery = options.where.userId;
         return [{ id: 91 }];
       },
-      deleteFilesByPipelineId(id: number) {
-        cleanedPipelineFiles.push(id);
-      },
     } as any;
     service.siteInfoService = {
       clearSiteMonitorJob() {},
@@ -65,7 +61,6 @@ describe("PipelineService", () => {
 
     await service.deleteUserData({ keepUserIds: [22, 22, 1], currentUserId: 1 });
 
-    assert.deepEqual(cleanedPipelineFiles, [55]);
     assert.deepEqual(cancelledHistoryIds, [91]);
     for (const userQuery of [pipelineUserQuery, siteUserQuery, activeHistoryUserQuery, ...deleteQueries.filter(item => item.where.userId).map(item => item.where.userId)]) {
       assert.equal(userQuery.type, "and");
@@ -97,43 +92,6 @@ describe("PipelineService", () => {
 
     await assert.rejects(() => service.deleteUserData({ keepUserIds: [0, -1, 2.5] as any, currentUserId: 1 }), /保留用户ID/);
     assert.equal(repositoryRead, false);
-  });
-
-  it("preserves files for a pipeline that still has a retained user history", async () => {
-    const service = new PipelineService();
-    const cleanedPipelineFiles: number[] = [];
-    const manager = {
-      getRepository(entity: any) {
-        return {
-          async find() {
-            if (entity === PipelineEntity) {
-              return [{ id: 55 }];
-            }
-            if (entity === HistoryEntity) {
-              return [{ pipelineId: 55 }];
-            }
-            return [];
-          },
-          async delete() {},
-        };
-      },
-    };
-
-    service.transaction = async callback => await callback(manager as any);
-    service.cron = { queue: [], remove() {} } as any;
-    service.historyService = {
-      async find() {
-        return [];
-      },
-      deleteFilesByPipelineId(id: number) {
-        cleanedPipelineFiles.push(id);
-      },
-    } as any;
-    service.siteInfoService = { clearSiteMonitorJob() {} } as any;
-
-    await service.deleteUserData({ keepUserIds: [22], currentUserId: 1 });
-
-    assert.deepEqual(cleanedPipelineFiles, []);
   });
 
   it("blocks a pipeline when a matching security ban exists", async () => {
@@ -340,7 +298,6 @@ describe("PipelineService", () => {
       service.historyService = { start: async () => 12 };
       service.userSettingsService = { incrementStatistic: async () => {} };
       service.taskServiceBuilder = { create: () => ({ get: async () => ({}) }) };
-      service.certdConfig = { fileRootDir: "unused" };
       let execution: Promise<unknown>;
       if (wait) {
         execution = service.run({ id: 42, stepId: "ALL" });
